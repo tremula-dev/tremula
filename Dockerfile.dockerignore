@@ -1,0 +1,8 @@
+*
+!pathological
+!object-store
+!taskhive
+**/lib
+**/bin
+**/.git
+**/spec

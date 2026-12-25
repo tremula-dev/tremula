@@ -1,0 +1,291 @@
+require "file_utils"
+require "http/client"
+require "./cluster_helper"
+
+# Runs the actual program, because signals, sudden deaths, and command line options don't
+# show in a single process.
+private class Program
+  class_getter path : String do
+    ENV["TASKHIVE_BIN"]?.try { |path| File.expand_path(path) } || File.tempname("taskhive", "bin").tap do |path|
+      arguments = ["build", "-Dexecution_context", File.join(__DIR__, "../src/cli.cr"), "-o", path]
+      arguments << "--link-flags=-fuse-ld=ld" if {{ flag?(:darwin) }}
+      output = IO::Memory.new
+      Process.run("crystal", arguments, output: output, error: output).success?.should be_true, output.to_s
+      at_exit { File.delete?(path) }
+    end
+  end
+
+  getter port : Int32
+  getter directory : String
+  @process : Process
+
+  # The system must not give the port to a connection before the program listens there. It takes
+  # those from higher numbers.
+  def self.free_port : Int32
+    loop do
+      port = rand(10_000..30_000)
+      TCPServer.new("127.0.0.1", port).close
+      return port
+    rescue Socket::BindError
+    end
+  end
+
+  def self.run(arguments : Array(String)) : {Process::Status, String}
+    output = IO::Memory.new
+    status = Process.run(path, arguments, output: output, error: output)
+    {status, output.to_s}
+  end
+
+  def initialize(arguments : Array(String) = [] of String, @directory : String = Dir.tempdir)
+    @port = Program.free_port
+    @process = Process.new(Program.path, ["--port=#{@port}", "--workers=2"] + arguments, chdir: @directory)
+  end
+
+  def client : TaskHive::Client
+    client : TaskHive::Client? = nil
+    eventually(10.seconds) do
+      client = TaskHive::Client.new("127.0.0.1", @port)
+      true
+    rescue IO::Error
+      false
+    end
+    client.not_nil!
+  end
+
+  def terminate : Process::Status
+    @process.terminate
+    @process.wait
+  end
+
+  # Freezes the process, as if its machine had stopped, but might come back.
+  def freeze(&) : Nil
+    @process.signal(:stop)
+    begin
+      yield
+    ensure
+      @process.signal(:cont)
+    end
+  end
+
+  def kill : Nil
+    @process.terminate(graceful: false)
+    @process.wait
+  end
+
+  def close : Nil
+    kill unless @process.terminated?
+  end
+end
+
+private def with_programs(&)
+  directory = File.tempname("taskhive", "process")
+  Dir.mkdir(directory)
+  programs = Array(Program).new
+  start = ->(more : Array(String)) do
+    program = Program.new(["--store=file://#{directory}", "--slots=32", "--lease-ttl=1000", "--flush-interval=50"] + more, directory)
+    programs << program
+    program
+  end
+  begin
+    yield start
+  ensure
+    programs.each(&.close)
+    FileUtils.rm_rf(directory)
+  end
+end
+
+private def in_sync?(client : TaskHive::Client, nodes : Int32) : Bool
+  topology = client.cluster_topology
+  topology["nodes"].as(Hash(String, TaskHive::Value)).size == nodes &&
+    topology["slots"].as(Array(TaskHive::Value)).all? do |slot|
+      slot = slot.as(Hash(String, TaskHive::Value))
+      !slot["primary"].nil? && slot["in_sync"].as(Array(TaskHive::Value)).size == Math.min(nodes, 2) - 1
+    end
+end
+
+describe "The program" do
+  it "works on its own, without storing anything" do
+    program = Program.new
+    begin
+      client = program.client
+      client.set("a", 1_i64).should be_true
+      expect_raises(TaskHive::ClientError) { client.save }
+      client.close
+      program.terminate.success?.should be_true
+    ensure
+      program.close
+    end
+  end
+
+  it "survives kill -9 of a node, and gives everything back after all of them stopped" do
+    with_programs do |start|
+      nodes = Array.new(3) { start.call([] of String) }
+      clients = nodes.map(&.client)
+      eventually(20.seconds) { in_sync?(clients[0], 3) }
+      200.times { |i| clients[i % 3].set("k#{i}", i.to_i64, consistency: "replicated") }
+
+      nodes[1].kill
+      # Requests wait for the new primaries.
+      200.times { |i| clients[0].get("k#{i}", consistency: "primary").should eq i.to_i64 }
+      eventually(20.seconds) { in_sync?(clients[2], 2) }
+      200.times { |i| clients[2].incr("k#{i}", 1000_i64).should eq i + 1000 }
+
+      # An orderly stop stores what is only in memory.
+      nodes[0].terminate.success?.should be_true
+      nodes[2].terminate.success?.should be_true
+      client = start.call([] of String).client
+      200.times { |i| client.get("k#{i}", consistency: "primary").should eq i + 1000 }
+      clients.each(&.close)
+      client.close
+    end
+  end
+
+  {false, true}.each do |sync|
+    it "loses nothing if all nodes are killed at once and have journals (sync: #{sync})" do
+      journals = File.tempname("taskhive", "journals")
+      with_programs do |start|
+        # The object store gets nothing on its own.
+        options = ->(i : Int32) { ["--flush-interval=3600000", "--journal=#{journals}/#{i}"] + (sync ? ["--journal-sync"] : [] of String) }
+        nodes = Array.new(3) { |i| start.call(options.call(i)) }
+        clients = nodes.map(&.client)
+        eventually(20.seconds) { in_sync?(clients[0], 3) }
+        200.times { |i| clients[i % 3].incr("k#{i}", i.to_i64, consistency: "replicated") }
+        nodes.each(&.kill)
+        clients.each(&.close)
+
+        nodes = Array.new(3) { |i| start.call(options.call(i)) }
+        client = nodes[0].client
+        # It waits for those that have the rest in their journals, rather than giving wrong answers.
+        200.times do |i|
+          value : TaskHive::Value = nil
+          eventually(20.seconds) do
+            value = client.get("k#{i}", consistency: "primary")
+            true
+          rescue TaskHive::ClientError
+            false
+          end
+          value.should eq i
+        end
+        eventually(20.seconds) { in_sync?(client, 3) }
+        client.close
+        nodes.each do |node|
+          began = Time.instant
+          node.terminate.success?.should be_true
+          (Time.instant - began).should be < 4.seconds
+        end
+        Dir.glob("#{journals}/*/*.log").should be_empty
+      end
+    ensure
+      FileUtils.rm_rf(journals) if journals
+    end
+  end
+
+  it "keeps a journal unless it is told not to" do
+    with_programs do |start|
+      program = start.call([] of String)
+      other = start.call(["--no-journal"])
+      eventually { !Dir.glob("#{program.directory}/taskhive-journal/#{program.port}/*.log").empty? }
+      client = program.client
+      client.set("a", 1_i64, consistency: "eventual").should be_true
+      # With the answer, it is safe from that.
+      program.kill
+      client.close
+      other.client.close
+      Dir.children("#{program.directory}/taskhive-journal").should eq [program.port.to_s]
+      again = start.call(["--journal=taskhive-journal/#{program.port}"]).client
+      value : TaskHive::Value = nil
+      eventually(20.seconds) do
+        value = again.get("a", consistency: "primary")
+        value == 1
+      rescue TaskHive::ClientError
+        false
+      end
+      again.close
+    end
+  end
+
+  it "can be stopped while it still waits to join a cluster" do
+    with_programs do |start|
+      nodes = Array.new(3) { start.call(["--lease-ttl=30000", "--no-journal"]) }
+      client = nodes[0].client
+      eventually(20.seconds) { in_sync?(client, 3) }
+      client.close
+      nodes.each(&.kill)
+      # Without journals, only the leases tell that these are gone.
+      node = start.call([] of String)
+      sleep 500.milliseconds
+      node.terminate.success?.should be_true
+    end
+  end
+
+  it "goes on without a frozen node, which must not take writes once it is back" do
+    with_programs do |start|
+      nodes = Array.new(3) { start.call(["--lease-ttl=4000"]) }
+      clients = nodes.map(&.client)
+      eventually(20.seconds) { in_sync?(clients[0], 3) }
+      60.times { |i| clients[0].set("k#{i}", 1_i64, consistency: "replicated") }
+      nodes[1].freeze do
+        began = Time.instant
+        {clients[0], clients[2]}.each do |client|
+          done = Channel(TaskHive::Value | Exception).new
+          60.times do |i|
+            spawn do
+              done.send(client.get("k#{i}"))
+            rescue ex
+              done.send(ex)
+            end
+          end
+          60.times { done.receive.should eq 1_i64 }
+          client.children.size.should eq 60
+        end
+        (Time.instant - began).should be < 10.seconds
+
+        60.times do |i|
+          clients[0].incr("k#{i}").should eq 2
+        end
+      end
+      60.times { |i| clients[1].incr("k#{i}").should eq 3 }
+      60.times { |i| clients[0].get("k#{i}", consistency: "primary").should eq 3_i64 }
+      clients.each(&.close)
+    end
+  end
+
+  it "moves its slots to others before it stops, if asked to" do
+    with_programs do |start|
+      first = start.call(["--drain-on-shutdown", "--node-name=first"])
+      client = first.client
+      50.times { |i| client.set("k#{i}", i.to_i64) }
+      other = start.call(["--node-name=other"]).client
+      eventually(20.seconds) { in_sync?(client, 2) }
+      first.terminate.success?.should be_true
+      50.times { |i| other.get("k#{i}", consistency: "primary").should eq i.to_i64 }
+      nodes = other.cluster_topology["nodes"].as(Hash(String, TaskHive::Value))
+      nodes.map { |_, node| node.as(Hash(String, TaskHive::Value))["name"] }.should eq ["other"]
+      other.close
+      client.close
+    end
+  end
+
+  it "explains mistakes in its options" do
+    {
+      ["--store=nonsense"]                                  => "Expected a store URI",
+      ["--slots=0", "--store=mem://x"]                      => "slots must be from 1",
+      ["--write-consistency=maybe"]                         => "write-consistency must be",
+      ["--eviction=random"]                                 => "Unknown eviction policy",
+      ["--shard-depth=sessions"]                            => "Invalid --shard-depth",
+      ["--config=/nonexistent/file.yml"]                    => "nonexistent",
+      ["--snapshot=x"]                                      => "Invalid option",
+      ["--tls-cert=x"]                                      => "--tls-key",
+      ["--journal=/tmp/x"]                                  => "journal needs a store",
+      ["--journal-sync"]                                    => "journal-sync needs a journal",
+      ["--store=mem://x", "--no-journal", "--journal-sync"] => "journal-sync needs a journal",
+      ["--recovery-wait=-1"]                                => "recovery-wait must be from 0",
+      ["--store=mem://x", "--journal=/dev/null/x"]          => "/dev/null",
+    }.each do |arguments, message|
+      status, output = Program.run(arguments)
+      status.success?.should be_false
+      output.should contain(message)
+      output.lines.size.should eq 1
+    end
+  end
+end

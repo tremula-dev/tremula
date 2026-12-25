@@ -1,0 +1,4 @@
+# The drivers depend on a published object-store; use the local checkout for all of them.
+dependencies:
+  object-store:
+    path: ../object-store/object-store

@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # New vulnerabilities are found in old images, too.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The shards that TaskHive depends on have to be next to it (see shard.yml), so every job checks out
+# all of them.
+env:
+  OBJECT_STORES: object-store object-store-s3 object-store-gcs object-store-azure
+
+defaults:
+  run:
+    shell: bash
+    working-directory: taskhive
+
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-latest
+    container: crystallang/crystal:1.22.3
+    timeout-minutes: 15
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: taskhive
+          persist-credentials: false
+      - &pathological
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/pathological
+          path: pathological
+          persist-credentials: false
+      - &object_stores
+        name: Check out the object stores
+        run: |
+          for name in $OBJECT_STORES; do
+            git clone --depth 1 "https://github.com/object-store-cr/$name" "../object-store/$name"
+          done
+      - name: Format
+        run: crystal tool format --check src spec benchmarks
+      - name: Install ameba
+        working-directory: .
+        run: |
+          git clone --depth 1 --branch v1.6.4 https://github.com/crystal-ameba/ameba ameba
+          cd ameba && shards build --production
+      - name: Lint
+        run: ../ameba/bin/ameba src
+
+  spec:
+    name: Specs
+    runs-on: ubuntu-latest
+    container: crystallang/crystal:1.22.3
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - *pathological
+      - *object_stores
+      - run: shards install
+      - name: Release build
+        run: |
+          mkdir -p bin
+          crystal build src/cli.cr -o bin/taskhive -Dexecution_context --release --no-debug
+      - name: Specs
+        env:
+          TASKHIVE_BIN: bin/taskhive
+        run: crystal spec -Dexecution_context --error-trace
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - *pathological
+      - *object_stores
+      - name: Build
+        working-directory: .
+        run: docker build -t taskhive:ci -f taskhive/Dockerfile .
+      - name: Start
+        run: |
+          docker run -d --name taskhive taskhive:ci
+          sleep 2
+          docker logs taskhive 2>&1 | grep "listening on port 7420"
+          docker rm -f taskhive
+      - name: Scan for vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: taskhive:ci
+          severity-cutoff: high
+          only-fixed: true

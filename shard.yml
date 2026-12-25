@@ -1,0 +1,25 @@
+name: taskhive
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+targets:
+  taskhive:
+    main: src/cli.cr
+
+crystal: '>= 1.22.0'
+
+license: MIT
+
+dependencies:
+  pathological:
+    path: ../pathological
+  object-store:
+    path: ../object-store/object-store
+  object-store-s3:
+    path: ../object-store/object-store-s3
+  object-store-gcs:
+    path: ../object-store/object-store-gcs
+  object-store-azure:
+    path: ../object-store/object-store-azure

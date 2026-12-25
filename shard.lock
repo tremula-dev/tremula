@@ -1,0 +1,23 @@
+# NOTICE: This lockfile contains some overrides from shard.override.yml
+version: 2.0
+shards:
+  object-store: # Overridden
+    path: ../object-store/object-store
+    version: 1.0.0
+
+  object-store-azure:
+    path: ../object-store/object-store-azure
+    version: 1.0.0
+
+  object-store-gcs:
+    path: ../object-store/object-store-gcs
+    version: 1.0.0
+
+  object-store-s3:
+    path: ../object-store/object-store-s3
+    version: 1.0.0
+
+  pathological:
+    path: ../pathological
+    version: 0.1.0
+

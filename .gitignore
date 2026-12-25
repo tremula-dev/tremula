@@ -1,0 +1,8 @@
+/bin/
+/lib/
+/.shards/
+/docs/api/
+/taskhive-journal/
+*.dwarf
+.DS_Store
+.env

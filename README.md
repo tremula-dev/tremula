@@ -1,0 +1,192 @@
+# TaskHive
+
+An in-memory, tree-structured distributed cache and key/value store written in Crystal.
+
+Instead of a flat keyspace, the whole store is one tree, and every command works on a path in it. A session can be one structured object: change a field deep inside it, expire it as a whole, or let its parts expire with it.
+
+> **Status: beta.** The cluster is new. It is tested against killed nodes, network splits, crashes of all nodes, stalled replicas, and object store outages, but not yet in production, and not yet against real S3, Google Cloud Storage, or Azure. See [Limits](#limits).
+
+## What it does
+
+- **Ownership**: expiring or deleting a node of the tree takes everything below it along. TTLs are fixed, or restart whenever anything below is accessed (`idle_ttl_ms`), which is what sessions need.
+- **Changes inside structured data**: `incr`, `toggle`, `merge`, `list.push`, `set.add`, and so on work at any depth. Batches with guards are atomic, `if_version` gives optimistic concurrency, and `lease.*` gives locks with fencing tokens.
+- **Data types at any path**: maps, lists, sets, sorted sets, streams with consumer groups, Bloom filters, HyperLogLogs, time series, and bitmaps.
+- **Subscriptions**: follow a stream, watch a subtree, or get a query's new result when it changes, on the same connection as everything else. A client that misses something is told so.
+- **Cluster**: all data is in memory on a primary and at least one replica. Any node takes any request. An object store has everything too, and is the only other thing a cluster needs.
+- **Protocol**: CBOR in 8-byte frames, specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) with test vectors.
+- **Operations**: memory limits with eviction, ACLs by path prefix, TLS for clients and between nodes, `/healthz`, `/readyz`, Prometheus `/metrics`, and an interactive shell.
+
+## Quick start
+
+```shell
+shards install
+crystal build src/cli.cr -o bin/taskhive -Dexecution_context --release --no-debug
+```
+
+On macOS with Homebrew's Crystal, add `--link-flags="-fuse-ld=ld"` if `lld` can't link.
+
+A cache on its own, without any persistence:
+
+```shell
+./bin/taskhive --port 7420 --shard-depth sessions=2 --max-memory 1000000000 --eviction allkeys-lru
+./bin/taskhive shell --port 7420
+```
+
+From Crystal:
+
+```crystal
+client = TaskHive::Client.new("127.0.0.1", 7420)
+client.set("sessions.s1", {"user" => "ada".as(TaskHive::Value), "views" => 0_i64.as(TaskHive::Value)}, idle_ttl_ms: 1_800_000_i64)
+client.incr("sessions.s1.views")
+client.get("sessions.s1.user") # => "ada"
+```
+
+### A cluster
+
+Nodes that use the same object store form a cluster. There is nothing else to configure, and no list of members:
+
+```shell
+./bin/taskhive --port 7420 --store file:///tmp/hive --shard-depth sessions=2
+./bin/taskhive --port 7421 --store file:///tmp/hive
+./bin/taskhive --port 7422 --store file:///tmp/hive
+```
+
+`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, and `--advertise-host` with an address that the other nodes can reach. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
+
+One node with a store works too. Its data survives restarts.
+
+All options can be in a YAML file (`--config`), with underscores and, for times, the unit in the name: `flush_interval_ms`. See `--help`.
+
+## How the cluster works
+
+- **Slots.** Data is divided into 256 slots by ownership root: the first key of a path, or the first two below `sessions` with `--shard-depth sessions=2`. Everything below an ownership root stays together.
+- **Primaries and replicas.** Each slot has a primary, which applies its writes, and `--replication-factor` minus one replicas, two copies in total by default. Slots are spread evenly, and move when nodes come and go. A node takes over a slot only after it has all of its data.
+- **Replication.** The primary sends each write to the replicas at once. Whatever comes up while a message is on its way goes with the next one, so that this keeps up with any load.
+- **Object store.** Every second, a primary stores its new writes in one object for all its slots, and every 5 minutes, complete copies of the slots that changed. If all copies in memory are lost, slots are loaded from there.
+- **Who is in charge.** Slot assignments are in a numbered *manifest*. With three or more nodes, a majority of them elects each new one in memory (Paxos), and it is stored in the object store right after that. With one or two, whoever creates it in the object store first decides.
+- **Failover.** A write that can't reach its primary makes the nodes check that primary at once, and they ping each other every 10 ms in any case. If a majority finds that a node refuses connections or is silent for `--failover-timeout` (60 ms), it elects new primaries for its slots. These have all confirmed writes in memory already, so they start right away. This doesn't wait for the object store, or for any lease.
+- **Never two primaries.** A primary needs a permit from a majority, renewed with every ping and valid for half the failover timeout. Nodes that vote to replace it first let the permits they gave it run out. So a primary that was only cut off or frozen has stopped before the next one starts. Leases in the object store do the same job when most nodes are lost at once, or with only two nodes.
+- **Two copies again.** A slot that has lost its replica gets a *backup* in the same election: another node that keeps all writes that aren't in the object store yet. Together with the object store it has everything, so writes are confirmed from memory again at once, not only after the backup has loaded the whole slot.
+
+### Surviving crashes of all nodes
+
+Copies in memory protect against the failure of single nodes. So that writes also survive if all nodes crash at the same moment, each node keeps a *journal* in a local directory. A write is in there before its client gets the answer, and before a replica confirms it.
+
+When a node starts again, it first makes sure that everything in its journal is in the object store, and gives the primaries what they lack. The journal is a buffer, not a copy of the data: what the object store has is deleted from it, so it normally takes a few dozen megabytes.
+
+The directory is `taskhive-journal/PORT` below the working directory, unless `--journal` names another one. It has to be the same after a restart, and each node needs its own. The Docker image uses `/var/lib/taskhive`, so mount a volume there. `--no-journal` turns the journal off, for machines without a disk that survives a restart. Without `--store` there is none.
+
+**If only some nodes come back.** If all nodes that had the latest writes of a slot are down, the others wait for one of them to be started again, for up to `--recovery-wait` (60 seconds). After that, they go on with what the object store has, which can lack the writes of the last second. These are added as soon as a node that has them is back. A longer wait makes it less likely that anybody sees old data, a shorter one ends the outage sooner. Nobody waits for nodes that were stopped properly, that have been started again, or that have no journal.
+
+**Power failures.** By default, the journal covers crashes of the program, but not of the whole machine, which may lose what the operating system hasn't written to the disk yet. With `--journal-sync`, a write also waits for the disk of its primary. That is much slower. These are three nodes on one busy laptop, which share its SSD:
+
+| | 1 client | 32 clients |
+|---|---:|---:|
+| `--no-journal` | 0.2 ms per write | about 80,000 writes/s |
+| with a journal (default) | 0.2 ms per write | about 53,000 to 68,000 writes/s |
+| `--journal-sync` | 8 ms per write | about 900 to 1,000 writes/s |
+
+If the disk fails, the node goes on without the journal, reports `journal_healthy` as 0, and catches up when the disk works again.
+
+A journal also makes restarts faster after a crash: nobody has to wait for the leases of the former runs to end.
+
+### Consistency
+
+Each write can say what to wait for, or leave it to `--write-consistency`:
+
+| `consistency` | Replies when | Lost if |
+|---|---|---|
+| `eventual` | the primary has applied it, and has it in its journal | the primary crashes in that moment and doesn't come back |
+| `replicated` (default) | every replica in sync has it, too, or the object store if there is no such replica | all copies crash before the next upload, about a second, and none of them comes back with its journal |
+| `durable` | the object store has it, too | the object store loses it |
+
+Reads are answered by primaries and replicas. A replica is normally behind by a network round trip, and doesn't answer once it is more than a second behind. A client always sees its own writes if it stays with one node or uses `ClusterClient`. `consistency: "primary"` gives the latest state in any case.
+
+```crystal
+client.set("orders.o1", order, consistency: "durable")
+client.get("orders.o1", consistency: "primary")
+```
+
+Writes aren't rejected because of the state of the cluster. A write to a slot without a primary waits until there is one, normally for less than 100 ms, and a write that can't be confirmed waits until it can. If a node fails while it handles a write, the node that the client is connected to sends the write to the next primary. Each write has an id that is stored with the data, so a primary recognises what it already has, and nothing is applied twice.
+
+`ClusterClient` does the same if the node it is connected to fails. A plain `Client` loses its connection in that case, and can't know what became of the writes that had no reply; to repeat them safely, give them a [`write_id`](docs/PROTOCOL.md#write-ids). Writes that make no sense or aren't allowed, such as `incr` on a text, still get an error, and so does `noeviction` when the memory is full.
+
+### When something fails
+
+| What | What happens |
+|---|---|
+| A node crashes | Its replicas take over. Writes to its slots, and `primary` reads, wait for about 40 to 70 ms, or up to about 150 ms on machines with far more work than cores. `eventual` reads are answered by replicas, through any node |
+| A node hangs, or nobody can reach it | The same after `--failover-timeout`, so for about 60 to 100 ms. When it responds again, it gets its data from the others and takes its share of the slots back |
+| One of two nodes fails | The other one takes over as soon as the object store has recorded it. That adds a few round trips to the object store: hardly any time with `file://`, but possibly more than 100 ms with S3 |
+| Most nodes fail at once | The others can't know whether they are cut off themselves, so they wait until the leases end, about 13 seconds with the default `--lease-ttl 10000`. Then they take over |
+| A node is stopped with SIGTERM | It stores its writes and gives up its lease, so others take over at once. With `--drain-on-shutdown`, it moves its slots away first |
+| A node can't reach the object store, but others can | It hands its slots over before its lease ends |
+| The object store is unreachable for all | Everything goes on until the leases end. Then writes wait until it is back, and `eventual` reads continue. Nothing in memory is lost |
+| The network splits | One side goes on, and nothing is lost: see [below](#when-the-network-splits) |
+| All nodes crash | The next ones to start load everything from the object store and the journals. If nodes are missing that had the latest writes of a slot, everything waits for them, but [no longer than a minute](#surviving-crashes-of-all-nodes) |
+
+### When the network splits
+
+At most one side accepts writes to a slot at any time, so there are never two versions of the data. Clients on the other side wait, and get their answers when the connection is back. `eventual` reads continue there, from copies that get older.
+
+| What | What happens |
+|---|---|
+| A part with most nodes is left | It goes on after about 100 ms. The others stop before that, and after a quarter of a second store everything they have. Slots whose copies were all on the smaller side go on as soon as that is done |
+| No part has a majority, such as two halves, or three parts | All stop and store what they have. Then the object store decides which one goes on, normally within a second, and with a preference for the largest |
+| Two nodes can't reach each other, but others can reach both | Both stay. They talk through a third node, and their slots get replicas that they can reach |
+| Messages arrive in one direction only | A node that can't answer is replaced after about four times the failover timeout |
+| The smaller side can't reach the object store either | Slots with a copy on the larger side go on. Those with all copies on the smaller side wait until its leases end, about 13 seconds. Then they go on with what was stored, and the rest is added when the nodes are back |
+| No part has a majority, and none can reach the object store | Writes and `primary` reads wait until one of the two is back. `eventual` reads continue |
+
+The last case can't be avoided: no part can find out whether another one goes on, so if one did, two could, and there would be two versions of the data. An odd number of nodes, and nodes in three places instead of two, make it unlikely.
+
+A node that was cut off can have writes that the others went on without: `eventual` ones that it accepted in the last moment, or, if it had all copies of a slot and couldn't reach the object store, everything since it last could. It keeps them, and gives them to the new primary when it is back. Increments, list and stream entries, and everything else that adds something are always added. A `set` or `del` is only made up for if nobody has changed the same place since. If somebody has, the later change stays, as if the two had come in that order. The metrics `salvaged_writes` and `conflicting_writes` tell how often that happens.
+
+## Paths
+
+A path is a dot-separated list of keys, each made of letters, digits, `_`, and `-`, so UUIDs and numeric ids work: `sessions.550e8400-e29b-41d4-a716-446655440000.cart`. Reads can go on with a `pathological` expression, such as `cart[?(@.qty > 1)].sku`. Keys with other characters, such as email addresses, can be stored inside a map but not addressed.
+
+## Limits
+
+- `replicated` writes of the last second or so are lost if all nodes with a copy crash at once and their disks are lost, too, or if they have no journal; use `durable` where that matters. With `eventual`, one such node is enough. After a power failure, `--journal-sync` is needed as well. Reads can see a write shortly before it is confirmed.
+- A node that pauses for longer than `--failover-timeout`, for example on an overloaded machine, is replaced although it is alive. No write is lost by that, but slots move back and forth. Raise the timeout if the log often says that nodes "don't respond" and they were fine; writes then wait longer after a real failure.
+- Until a node that was cut off is back, writes that only it has are missing. For confirmed ones, that takes a split that isolates all copies of a slot, from the object store as well, for longer than the leases last. If these nodes crash before they are back, such writes are missing until they are started again, and lost if their journals are. `durable` writes aren't affected, and nor are `replicated` ones with a copy on the side that goes on.
+- If a node returns after more than an hour with increments or list and stream entries of which it doesn't know that they were confirmed, their clients may have repeated them somewhere else. They are left out, and `abandoned_writes` counts them.
+- Writes wait when there are 256 MB of them that the object store doesn't have yet, because it is slower than the clients or can't be reached.
+- For failover without the object store, run at least three nodes. Two copies are enough to survive one failure after the other, but not two within the same moment; use `--replication-factor 3` for that.
+- TaskHive hasn't been released yet. All nodes of a cluster have to be of the same version, and what one version has stored may not be readable by the next.
+- A write can wait for as long as an outage lasts. Set `write_timeout` on `ClusterClient` for a limit; what becomes of the write is unknown after that. A node only keeps a limited number of writes waiting (1024 for each connection, 100,000 altogether) and reads no more from its clients until there is room. Waiting writes are in the memory of the node that received them, so if that node crashes, only the client can repeat them.
+- Repeated writes are recognised for an hour after the last write of the same client to the slot.
+- With only one node, or `--replication-factor 1`, every `replicated` write waits for the object store. Many writes share one upload, but on S3 each upload takes tens of milliseconds and costs money. `--write-consistency eventual` uploads once a second. If a node fails within moments after it got a slot, the others wait for its lease to end, because it may have had writes that aren't stored.
+- Batches are atomic within one slot, which means below one ownership root. Nothing is atomic across slots.
+- An ownership root can't be larger than what one node can hold, nor be busier than one node can handle.
+- The shard depth of a namespace can only be changed while it is empty, and the number of slots never.
+- Saving a complete copy of a slot, or sending one to a new replica, pauses that slot while it is encoded.
+- After a crash, a node without a journal that comes back alone waits for its own old lease to end before it takes writes.
+- `--max-memory` counts replicas as well. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
+- Without `--acl`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other.
+- Clients exist only for Crystal so far.
+
+## Benchmarks
+
+`benchmarks/bench.cr` runs separate server processes and a mixed session workload: 50% nested `get`, 20% `incr`, 15% nested `set`, 10% `stream.add`, 5% filter queries, in batches of 32. These numbers are from an 18-core Mac that was busy with other work at the time, so expect more on an idle one, but use them only as a rough guide:
+
+| Scenario | Throughput |
+|---|---:|
+| One server, 32 clients, 10,000 sessions | about 600,000 ops/s |
+| One server, 64 clients, 10,000 sessions | about 900,000 ops/s |
+| 3 nodes, 2 copies, 24 `ClusterClient`s | about 200,000 ops/s |
+| 3 nodes, 2 copies, 24 `ClusterClient`s, one operation at a time | about 57,000 ops/s, p50 0.4 ms |
+
+An earlier version reached 1.5 to 1.8 million ops/s on one server when the machine was idle. Side by side under the same load, this version is as fast.
+
+## Development
+
+```shell
+crystal spec -Dexecution_context # on macOS, add --link-flags="-fuse-ld=ld"
+crystal tool format --check
+ameba src
+crystal run benchmarks/bench.cr --release -Dexecution_context # needs bin/taskhive
+```
+
+The [Dockerfile](Dockerfile) explains how to build an image. The [workflow](.github/workflows/ci.yml) runs all of this on Linux, and scans the image for vulnerabilities. It needs `pathological` in a public repository of the same owner, because it checks that out next to this one. `spec/cluster_failover_spec.cr`, `spec/cluster_failure_spec.cr`, and `spec/cluster_writes_spec.cr` have the failure scenarios, and `spec/process_spec.cr` runs and kills real processes.

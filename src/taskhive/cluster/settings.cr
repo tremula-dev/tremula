@@ -1,0 +1,63 @@
+require "./manifest"
+
+module TaskHive
+  module Cluster
+    # How a node takes part in a cluster. The first group of settings is only used by the
+    # node that creates the cluster; after that, they are in the manifest.
+    class Settings
+      property slots : Int32 = 256
+      property default_depth : Int32 = 1
+      property depth_rules : Hash(String, Int32) = Hash(String, Int32).new
+      # How long a node may go on after it last managed to renew its lease in the object store.
+      # This only matters if so many nodes fail at once that the others have no majority.
+      property lease_ttl : Time::Span = 10.seconds
+      # How long a node may be silent until others take over from it. A node whose connections
+      # are closed is replaced in about half of that time.
+      property failover_timeout : Time::Span = Manifest::DEFAULT_FAILOVER_MS.milliseconds
+
+      # The number of nodes that hold each slot in memory, including the primary. Nil
+      # keeps what the cluster uses already, or 2 for a new one.
+      property replication_factor : Int32? = nil
+
+      # How often writes are copied to the object store.
+      property flush_interval : Time::Span = 1.second
+      # How often a slot that has changed gets a new snapshot, which lets go of its log.
+      property checkpoint_interval : Time::Span = 5.minutes
+      # How often an idle primary contacts its replicas.
+      property heartbeat : Time::Span = 250.milliseconds
+      # A replica that hasn't replied for this long no longer holds up writes.
+      property replica_timeout : Time::Span = 2.seconds
+      # How far behind the primary a replica may be and still serve reads.
+      property max_staleness : Time::Span = 1.second
+      # How long a read waits for a slot to become available. Writes wait for as long as it
+      # takes, but nodes ask each other again after this time.
+      property request_timeout : Time::Span = 5.seconds
+      # How often a node looks for a new manifest and considers changes to it.
+      property poll_interval : Time::Span = 1.second
+      # The memory for writes that are kept for replicas and the object store. If the object store
+      # can't keep up, new writes wait.
+      property max_log_bytes : Int64 = 256_i64 * 1024 * 1024
+      # Where to keep writes until they are in the object store, so that they survive the end of the
+      # process. Nil to keep them in memory only.
+      property journal : String? = nil
+      # If all nodes that have the latest writes of a slot are down, but have journals: how long the
+      # slot waits for one of them, after their leases are over. After that, it goes on with what the
+      # object store has, and gets the rest when they are back.
+      property recovery_wait : Time::Span = 1.minute
+      # Whether they have to survive the end of the machine, too.
+      property? journal_sync : Bool = false
+      # What writes wait for unless they say something else.
+      property write_consistency : String = "replicated"
+
+      def initialize
+      end
+    end
+
+    # Milliseconds on a clock that is never adjusted.
+    def self.clock : Int64
+      (Time.instant - EPOCH).total_milliseconds.to_i64 + 1
+    end
+
+    EPOCH = Time.instant
+  end
+end
