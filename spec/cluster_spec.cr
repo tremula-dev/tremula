@@ -231,6 +231,54 @@ describe "A cluster" do
       end
     end
 
+    it "stores writes at once, even if nobody waits for that" do
+      with_cluster(2, lease_ttl: 10.seconds) do |cluster|
+        client = cluster.client(cluster.servers[0])
+        client.set("warm", 1_i64)
+        times = (0...20).map do |i|
+          sleep 40.milliseconds
+          client.set("k#{i}", i.to_i64)
+          started = Time.instant
+          eventually { cluster.servers.none? { |server| cluster.node(server).slots.any?(&.unsaved?) } }
+          Time.instant - started
+        end
+        # With 20 ms between two looks.
+        times.sort[10].should be < 100.milliseconds
+      end
+    end
+
+    it "keeps the number of objects low" do
+      with_cluster(1, lease_ttl: 10.seconds) do |cluster|
+        client = cluster.client(cluster.servers[0])
+        200.times { |i| client.incr("k#{i % 20}", consistency: "durable") }
+        eventually(10.seconds) { cluster.store.list("log/").size <= 64 && !cluster.store.list("pack/").empty? }
+        cluster.servers[0].abort
+        cluster.add
+        cluster.settle
+        reader = cluster.client(cluster.servers[1])
+        20.times { |i| reader.get("k#{i}", consistency: "primary").should eq 10 }
+      end
+    end
+
+    it "can be fenced off after an upload has failed" do
+      with_cluster(1, lease_ttl: 10.seconds) do |cluster|
+        server = cluster.servers[0]
+        client = cluster.client(server)
+        client.set("a", 1_i64, consistency: "durable")
+        failures = Atomic(Int32).new(0)
+        cluster.stores[server].before_create = ->(name : String) do
+          if name.starts_with?("log/") && failures.add(1) < 3
+            raise ObjectStore::Error.new("disk full")
+          end
+        end
+        client.set("b", 1_i64, consistency: "durable").should be_true
+        failures.get.should be > 3
+        # Others take the next number to fence it off, so there may not be any gaps.
+        numbers = cluster.store.list("log/").map(&.rpartition('/')[2].to_i64).sort!
+        numbers.should eq (1_i64..numbers.size.to_i64).to_a
+      end
+    end
+
     it "waits until the object store confirms a write" do
       with_cluster(1, lease_ttl: 10.seconds) do |cluster|
         server = cluster.servers[0]

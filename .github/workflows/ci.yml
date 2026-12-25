@@ -91,7 +91,7 @@ jobs:
         run: docker build -t taskhive:ci -f taskhive/Dockerfile .
       - name: Start
         run: |
-          docker run -d --name taskhive taskhive:ci
+          docker run -d --name taskhive taskhive:ci --allow-unauthenticated
           sleep 2
           docker logs taskhive 2>&1 | grep "listening on port 7420"
           docker rm -f taskhive

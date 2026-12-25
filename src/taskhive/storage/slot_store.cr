@@ -20,6 +20,8 @@ module TaskHive
 
       SNAPSHOTS = "snap/"
       SEGMENTS  = "log/"
+      # Many small segments of a node in one object.
+      PACKS = "pack/"
       # Enough for the header of nearly every segment.
       HEAD_BYTES = 32 * 1024
       # How many objects are read at the same time.
@@ -99,6 +101,88 @@ module TaskHive
         @storage.create(name, bytes) || @storage.get?(name) == bytes
       end
 
+      # The most that is put in one object.
+      MAX_PACK_BYTES = 16 * 1024 * 1024
+      PACK_PARALLEL  = 8
+
+      # Puts the segments of a node after the given number together, so that there aren't too many
+      # objects to read for whoever loads its slots. The latest one has to stay, because its number
+      # matters, and so does what says that a node has stopped, or was fenced off. Returns the number of
+      # the last one that it has looked at.
+      def pack(node : String, after : Int64) : Int64
+        names = @storage.list("#{SEGMENTS}#{node}/")[0...-1]? || return after
+        names.select! { |name| number_of(name) > after }
+        packed = Array(String).new
+        sections = Array(Section).new
+        size = 0
+        names.each_slice(PACK_PARALLEL) do |some|
+          loaded = Hash(String, Bytes?).new
+          mutex = Mutex.new
+          each_parallel(some) do |name|
+            bytes = @storage.get?(name)
+            mutex.synchronize { loaded[name] = bytes }
+          end
+          some.each do |name|
+            # It may have been collected.
+            bytes = loaded[name] || next
+            found = SlotStore.decode_sections(bytes)
+            next if found.empty?
+            if size + bytes.size > MAX_PACK_BYTES
+              write_pack(node, packed, sections)
+              packed.clear
+              sections.clear
+              size = 0
+            end
+            size += bytes.size
+            packed << name
+            sections.concat(found)
+          end
+        end
+        write_pack(node, packed, sections)
+        names.last?.try { |name| number_of(name) } || after
+      end
+
+      private def write_pack(node : String, names : Array(String), sections : Array(Section)) : Nil
+        return if names.size < 2
+        # If it exists, this was interrupted the last time, and it has at least the same.
+        @storage.create("#{PACKS}#{node}/#{names.first.rpartition('/')[2]}-#{names.last.rpartition('/')[2]}", encode_segment(merge(sections), fence: false))
+        # Whoever doesn't find these any more finds the pack.
+        @storage.delete(names)
+      end
+
+      # Joins sections that continue each other.
+      private def merge(sections : Array(Section)) : Array(Section)
+        merged = Array(Section).new
+        # Where the latest section of each slot is.
+        latest = Hash(Int32, Int32).new
+        sections.each do |section|
+          before = latest[section.slot]?.try { |index| merged[index] }
+          if before && before.term == section.term && before.base == section.base && section.first == before.last + 1
+            before.entries.concat(section.entries)
+          else
+            latest[section.slot] = merged.size
+            merged << section
+          end
+        end
+        merged
+      end
+
+      private def number_of(name : String) : Int64
+        name.rpartition('/')[2].to_i64
+      end
+
+      # The sections of a segment, or only those of the given slots.
+      protected def self.decode_sections(bytes : Bytes, slots : Set(Int32)? = nil) : Array(Section)
+        headers, size = decode_segment(bytes)
+        return Array(Section).new if headers.empty? || (slots && headers.none? { |header| slots.includes?(header.slot) })
+        bodies = Wire::Codec.decode_value(bytes[size..]).as(Array(Value))
+        headers.zip(bodies).compact_map do |header, body|
+          next if slots && !slots.includes?(header.slot)
+          entries = body.as(Array(Value)).map_with_index { |raw, offset| Cluster::Entry.from_value(header.first + offset, raw) }
+          Section.new(header.slot, header.term, header.base, header.first, entries)
+        end
+      end
+
       # What the node said when it stopped, if that is the last thing it has written.
       def withdrawal(node : String) : Value
         number = last_segment(node)
@@ -144,59 +228,78 @@ module TaskHive
       private class Outdated < Error
       end
 
+      # What was stored in each term, by sequence number.
+      private alias StoredEntries = Hash(Int64, Hash(Int64, Cluster::Entry))
+
+      # What the segments have of some slots.
+      private class Found
+        # The segments that have been read.
+        getter names = Set(String).new
+        getter bases = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new }
+        # The first entry that the primary of each term stored.
+        getter firsts = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new(Int64::MAX) }
+        getter entries = Hash(Int32, StoredEntries).new { |hash, slot| hash[slot] = StoredEntries.new }
+
+        def initialize(@slots : Set(Int32))
+          @mutex = Mutex.new
+        end
+
+        def synchronize(& : -> T) : T forall T
+          @mutex.synchronize { yield }
+        end
+
+        def add(name : String, sections : Array(Section)) : Nil
+          synchronize do
+            @names << name
+            sections.each do |section|
+              next unless @slots.includes?(section.slot)
+              bases[section.slot][section.term] = section.base
+              firsts[section.slot][section.term] = Math.min(firsts[section.slot][section.term], section.first)
+              stored = entries[section.slot][section.term] ||= Hash(Int64, Cluster::Entry).new
+              section.entries.each { |entry| stored[entry.seq] = entry }
+            end
+          end
+        end
+      end
+
       # Finds the latest confirmed state of the given slots.
       def recover(slots : Set(Int32)) : Hash(Int32, Recovered)
-        5.times do
-          return try_recover(slots)
+        found = Found.new(slots)
+        10.times do
+          return try_recover(slots, found)
         rescue Outdated
-          # Something was replaced by a newer snapshot while this was reading it.
+          # Something was replaced while this was reading it. What has been read doesn't have to be read
+          # again, so this doesn't take as long the next time.
         end
         raise Error.new("The object store changes too quickly to recover from it")
       end
 
-      # What was stored in each term, by sequence number.
-      private alias StoredEntries = Hash(Int64, Hash(Int64, Cluster::Entry))
-
-      private def try_recover(slots : Set(Int32)) : Hash(Int32, Recovered)
-        # In this order, whatever is missing from the segments is in a snapshot that is seen.
+      private def try_recover(slots : Set(Int32), found : Found) : Hash(Int32, Recovered)
+        # In this order, whatever is missing from the segments is in a pack or a snapshot that is seen.
         segment_names = @storage.list(SEGMENTS)
+        segment_names.concat(@storage.list(PACKS))
         snapshots = Hash(Int32, Array(Snapshot)).new { |hash, slot| hash[slot] = Array(Snapshot).new }
         @storage.list(SNAPSHOTS).each do |name|
           snapshot = Snapshot.parse(name) || next
           snapshots[snapshot.slot] << snapshot if slots.includes?(snapshot.slot)
         end
+        snapshots.each { |slot, list| list.each { |snapshot| found.bases[slot][snapshot.term] = snapshot.base } }
 
-        bases = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new }
-        # The first entry that the primary of each term stored.
-        firsts = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new(Int64::MAX) }
-        snapshots.each { |slot, list| list.each { |snapshot| bases[slot][snapshot.term] = snapshot.base } }
-        entries = Hash(Int32, StoredEntries).new { |hash, slot| hash[slot] = StoredEntries.new }
-
-        mutex = Mutex.new
-        each_parallel(segment_names) do |name|
-          bytes = @storage.get?(name) || raise Outdated.new
-          headers, size = SlotStore.decode_segment(bytes)
-          next unless headers.any? { |header| slots.includes?(header.slot) }
-          bodies = Wire::Codec.decode_value(bytes[size..]).as(Array(Value))
-          mutex.synchronize do
-            headers.each_with_index do |header, i|
-              next unless slots.includes?(header.slot)
-              bases[header.slot][header.term] = header.base
-              firsts[header.slot][header.term] = Math.min(firsts[header.slot][header.term], header.first)
-              stored = entries[header.slot][header.term] ||= Hash(Int64, Cluster::Entry).new
-              bodies[i].as(Array(Value)).each_with_index do |raw, offset|
-                entry = Cluster::Entry.from_value(header.first + offset, raw)
-                stored[entry.seq] = entry
-              end
-            end
+        missing = Atomic(Bool).new(false)
+        each_parallel(segment_names.reject { |name| found.names.includes?(name) }) do |name|
+          if bytes = @storage.get?(name)
+            found.add(name, SlotStore.decode_sections(bytes, slots))
+          else
+            missing.set(true)
           end
         end
+        raise Outdated.new if missing.get
 
         result = Hash(Int32, Recovered).new
         each_parallel(slots.to_a) do |slot|
-          known, first, saved, found = mutex.synchronize { {bases[slot], firsts[slot], snapshots[slot], entries[slot]} }
-          recovered = assemble(slot, known, first, saved, found)
-          mutex.synchronize { result[slot] = recovered }
+          known, first, saved, entries = found.synchronize { {found.bases[slot], found.firsts[slot], snapshots[slot], found.entries[slot]} }
+          recovered = assemble(slot, known, first, saved, entries)
+          found.synchronize { result[slot] = recovered }
         end
         result
       end
@@ -247,7 +350,8 @@ module TaskHive
       # of the nodes in `alive` stays, because its number still matters.
       def collect_garbage(alive : Enumerable(String), & : -> Array(Int64)) : Int32
         snapshots = @storage.list(SNAPSHOTS).compact_map { |name| Snapshot.parse(name) }
-        names = @storage.list(SEGMENTS)
+        segments = @storage.list(SEGMENTS)
+        names = segments + @storage.list(PACKS)
         names_set = names.to_set
         @headers.select! { |name, _| names_set.includes?(name) }
         mutex = Mutex.new
@@ -269,7 +373,7 @@ module TaskHive
           best = newest[snapshot.slot]?
           best && (snapshot.term < best.term || (snapshot.term == best.term && snapshot.seq < best.seq))
         end.map(&.name)
-        latest = names.group_by { |name| name.lchop(SEGMENTS).rpartition('/')[0] }.compact_map { |node, all| all.last if alive.includes?(node) }.to_set
+        latest = segments.group_by { |name| name.lchop(SEGMENTS).rpartition('/')[0] }.compact_map { |node, all| all.last if alive.includes?(node) }.to_set
         @headers.each do |name, headers|
           replaced = headers.all? do |header|
             best = newest[header.slot]?

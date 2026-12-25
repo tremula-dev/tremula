@@ -154,7 +154,10 @@ module TaskHive
         # A write that has been applied needs no more room.
         return Slot::REFUSED if limited && !slot.written?(id) && !room?(now)
         outcome = slot.write(request, now, id)
-        wake_replicators if outcome.changed
+        if outcome.changed
+          wake_replicators
+          flush_soon
+        end
         @engine.trim_memory(now) if limited
         outcome
       end
@@ -309,6 +312,7 @@ module TaskHive
 
         if applied.any? { |_, outcome| outcome.changed }
           wake_replicators
+          flush_soon
           path = request.path || "."
           @broker.publish_mutation(path, request.op) if @broker.subscription_count > 0
         end

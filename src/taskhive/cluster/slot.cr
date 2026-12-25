@@ -645,6 +645,11 @@ module TaskHive
         synchronize { @role.primary? && (alone? ? !@waiters.empty? : @waiters.any?(&.durable?)) }
       end
 
+      # Whether this primary has writes that aren't in the object store.
+      def unsaved? : Bool
+        @role.primary? && @log.last_seq > @stored
+      end
+
       # --- As a replica ---
 
       # Whether this copy and the object store together have everything that the primary of

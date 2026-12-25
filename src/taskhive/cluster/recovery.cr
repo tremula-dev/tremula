@@ -54,8 +54,12 @@ module TaskHive
           batch << section
           size += section.entries.sum(&.bytes)
           next if size < MAX_SEGMENT_BYTES && index < sections.size - 1
-          @segments += 1
-          @store.write_segment(@id, @segments, batch)
+          # What is there already may be from an attempt that seemed to fail, with other writes.
+          @flushing.synchronize do
+            until write_next(@id) { |number| @store.write_segment(@id, number, batch) }
+              @segments = @store.last_segment(@id)
+            end
+          end
           size = 0_i64
           batch = Array(Storage::SlotStore::Section).new
         end

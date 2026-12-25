@@ -18,6 +18,8 @@ module TaskHive
     property max_connections : Int32 = 0
     property idle_timeout_s : Int32? = nil
     property acls : Array(String) = Array(String).new
+    # Whether to start without `acls` even if other machines can connect.
+    property allow_unauthenticated : Bool = false
     property tls_cert : String? = nil
     property tls_key : String? = nil
 
@@ -35,7 +37,7 @@ module TaskHive
     property advertise_port : Int32? = nil
     property replication_factor : Int32? = nil
     property write_consistency : String = "replicated"
-    property flush_interval_ms : Int64 = 1_000_i64
+    property flush_interval_ms : Int64 = 20_i64
     property checkpoint_interval_s : Int64 = 300_i64
     property drain_on_shutdown : Bool = false
     # A directory of its own for each node, for writes that aren't in the object store yet. By
@@ -63,6 +65,12 @@ module TaskHive
       when "volatile-ttl" then EvictionPolicy::VolatileTTL
       else                     raise ArgumentError.new("Unknown eviction policy: #{@eviction}")
       end
+    end
+
+    # Raises if everybody on the network could read and write everything.
+    def check_access : Nil
+      return if !acls.empty? || allow_unauthenticated || local?
+      raise ArgumentError.new("everybody who can reach #{host}:#{port} could read and write everything. Use --acl to give out tokens, or --allow-unauthenticated if the network is safe")
     end
 
     def cluster_settings : Cluster::Settings

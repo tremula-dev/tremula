@@ -179,7 +179,7 @@ configure do
     parser.on("--advertise-port=PORT", "Port that other nodes and clients reach this node at") { |v| config.advertise_port = v.to_i }
     parser.on("--replication-factor=N", "Nodes that hold each slot in memory, including the primary (default: 2)") { |v| config.replication_factor = v.to_i }
     parser.on("--write-consistency=LEVEL", "What writes wait for by default: eventual | replicated | durable (default: #{config.write_consistency})") { |v| config.write_consistency = v }
-    parser.on("--flush-interval=MS", "How often writes are copied to the object store (default: #{config.flush_interval_ms})") { |v| config.flush_interval_ms = v.to_i64 }
+    parser.on("--flush-interval=MS", "Least time between two uploads to the object store. Writes that come up in the meantime share the next one (default: #{config.flush_interval_ms})") { |v| config.flush_interval_ms = v.to_i64 }
     parser.on("--checkpoint-interval=SECS", "How often changed slots are saved as a whole (default: #{config.checkpoint_interval_s})") { |v| config.checkpoint_interval_s = v.to_i64 }
     parser.on("--journal=DIR", "Local directory of this node for writes that aren't in the object store yet, so that they survive if all nodes crash (default with --store: taskhive-journal/PORT)") do |v|
       config.journal = v
@@ -200,6 +200,7 @@ configure do
       config.peer_tls_ca = v
     end
     parser.on("--acl=SPEC", "Prefix ACL token: TOKEN:NAME:PREFIX=rwsa,... (repeatable)") { |v| config.acls << v }
+    parser.on("--allow-unauthenticated", "Start without --acl even if other machines can connect") { config.allow_unauthenticated = true }
     parser.on("--tls-cert=FILE", "TLS certificate PEM file") { |v| config.tls_cert = v }
     parser.on("--tls-key=FILE", "TLS private key PEM file") { |v| config.tls_key = v }
     parser.on("-v", "--version", "Show version") do
@@ -217,8 +218,9 @@ server, admin_http = configure do
   auth = TaskHive::Security::AuthManager.new
   config.acls.each { |spec| auth.add_rule_spec(spec) }
 
+  config.check_access
   if config.acls.empty? && !config.local?
-    Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl to change that, and --tls-cert to encrypt it" }
+    Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl to change that" }
   end
 
   tls_context : OpenSSL::SSL::Context::Server? = nil

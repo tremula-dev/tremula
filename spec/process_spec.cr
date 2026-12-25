@@ -268,7 +268,7 @@ describe "The program" do
 
   it "warns if everybody can connect, and nobody has to authenticate" do
     [
-      {["--host=0.0.0.0"], true},
+      {["--host=0.0.0.0", "--allow-unauthenticated"], true},
       {["--host=0.0.0.0", "--acl=secret:app:*=rw"], false},
       {["--host=127.0.0.1"], false},
     ].each do |arguments, warns|
@@ -299,6 +299,7 @@ describe "The program" do
       ["--store=mem://x", "--no-journal", "--journal-sync"] => "journal-sync needs a journal",
       ["--recovery-wait=-1"]                                => "recovery-wait must be from 0",
       ["--store=mem://x", "--journal=/dev/null/x"]          => "/dev/null",
+      ["--host=0.0.0.0", "--port=0"]                        => "--allow-unauthenticated",
     }.each do |arguments, message|
       status, output = Program.run(arguments)
       status.success?.should be_false

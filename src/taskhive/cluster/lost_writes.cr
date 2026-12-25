@@ -113,6 +113,7 @@ module TaskHive
         raise try_again(slot) unless result.outcome.accepted
         if result.applied > 0
           wake_replicators
+          flush_soon
           @engine.trim_memory(now) if @engine.budget.limit > 0
           @salvaged_writes.add(result.applied.to_i64)
           @conflicting_writes.add(result.conflicts.to_i64)

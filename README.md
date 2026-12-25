@@ -51,7 +51,7 @@ Nodes that use the same object store form a cluster. There is nothing else to co
 ./bin/taskhive --port 7422 --store file:///tmp/hive
 ```
 
-`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, and `--advertise-host` with an address that the other nodes can reach. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
+`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, `--host 0.0.0.0`, and `--advertise-host` with an address that the other nodes can reach. If other machines can connect, TaskHive only starts with `--acl`, or with `--allow-unauthenticated` for a network where everybody may read and write everything. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
 
 One node with a store works too. Its data survives restarts.
 
@@ -62,7 +62,7 @@ All options can be in a YAML file (`--config`), with underscores and, for times,
 - **Slots.** Data is divided into 256 slots by ownership root: the first key of a path, or the first two below `sessions` with `--shard-depth sessions=2`. Everything below an ownership root stays together.
 - **Primaries and replicas.** Each slot has a primary, which applies its writes, and `--replication-factor` minus one replicas, two copies in total by default. Slots are spread evenly, and move when nodes come and go. A node takes over a slot only after it has all of its data.
 - **Replication.** The primary sends each write to the replicas at once. Whatever comes up while a message is on its way goes with the next one, so that this keeps up with any load.
-- **Object store.** Every second, a primary stores its new writes in one object for all its slots, and every 5 minutes, complete copies of the slots that changed. If all copies in memory are lost, slots are loaded from there.
+- **Object store.** A primary uploads a write as soon as its replicas have it. Whatever comes up during an upload, or within `--flush-interval` (20 ms) after it, shares the next one, in one object for all slots of the node. Each node packs its small objects into larger ones, and every 5 minutes it stores complete copies of the slots that changed. If all copies in memory are lost, slots are loaded from there.
 - **Who is in charge.** Slot assignments are in a numbered *manifest*. With three or more nodes, a majority of them elects each new one in memory (Paxos), and it is stored in the object store right after that. With one or two, whoever creates it in the object store first decides.
 - **Failover.** A write that can't reach its primary makes the nodes check that primary at once, and they ping each other every 10 ms in any case. If a majority finds that a node refuses connections or is silent for `--failover-timeout` (60 ms), it elects new primaries for its slots. These have all confirmed writes in memory already, so they start right away. This doesn't wait for the object store, or for any lease.
 - **Never two primaries.** A primary needs a permit from a majority, renewed with every ping and valid for half the failover timeout. Nodes that vote to replace it first let the permits they gave it run out. So a primary that was only cut off or frozen has stopped before the next one starts. Leases in the object store do the same job when most nodes are lost at once, or with only two nodes.
@@ -76,7 +76,7 @@ When a node starts again, it first makes sure that everything in its journal is 
 
 The directory is `taskhive-journal/PORT` below the working directory, unless `--journal` names another one. It has to be the same after a restart, and each node needs its own. The Docker image uses `/var/lib/taskhive`, so mount a volume there. `--no-journal` turns the journal off, for machines without a disk that survives a restart. Without `--store` there is none.
 
-**If only some nodes come back.** If all nodes that had the latest writes of a slot are down, the others wait for one of them to be started again, for up to `--recovery-wait` (60 seconds). After that, they go on with what the object store has, which can lack the writes of the last second. These are added as soon as a node that has them is back. A longer wait makes it less likely that anybody sees old data, a shorter one ends the outage sooner. Nobody waits for nodes that were stopped properly, that have been started again, or that have no journal.
+**If only some nodes come back.** If all nodes that had the latest writes of a slot are down, the others wait for one of them to be started again, for up to `--recovery-wait` (60 seconds). After that, they go on with what the object store has, which can lack the writes whose upload hadn't finished. These are added as soon as a node that has them is back. A longer wait makes it less likely that anybody sees old data, a shorter one ends the outage sooner. Nobody waits for nodes that were stopped properly, that have been started again, or that have no journal.
 
 **Power failures.** By default, the journal covers crashes of the program, but not of the whole machine, which may lose what the operating system hasn't written to the disk yet. With `--journal-sync`, a write also waits for the disk of its primary. That is much slower. These are three nodes on one busy laptop, which share its SSD:
 
@@ -97,7 +97,7 @@ Each write can say what to wait for, or leave it to `--write-consistency`:
 | `consistency` | Replies when | Lost if |
 |---|---|---|
 | `eventual` | the primary has applied it, and has it in its journal | the primary crashes in that moment and doesn't come back |
-| `replicated` (default) | every replica in sync has it, too, or the object store if there is no such replica | all copies crash before the next upload, about a second, and none of them comes back with its journal |
+| `replicated` (default) | every replica in sync has it, too, or the object store if there is no such replica | all copies crash before the upload is done, normally some tens of milliseconds, and none of them comes back with its journal |
 | `durable` | the object store has it, too | the object store loses it |
 
 Reads are answered by primaries and replicas. A replica is normally behind by a network round trip, and doesn't answer once it is more than a second behind. A client always sees its own writes if it stays with one node or uses `ClusterClient`. `consistency: "primary"` gives the latest state in any case.
@@ -148,7 +148,7 @@ A path is a dot-separated list of keys, each made of letters, digits, `_`, and `
 
 ## Limits
 
-- `replicated` writes of the last second or so are lost if all nodes with a copy crash at once and their disks are lost, too, or if they have no journal; use `durable` where that matters. With `eventual`, one such node is enough. After a power failure, `--journal-sync` is needed as well. Reads can see a write shortly before it is confirmed.
+- `replicated` writes whose upload hasn't finished are lost if all nodes with a copy crash at once and their disks are lost, too, or if they have no journal; use `durable` where that matters. With `eventual`, one such node is enough. After a power failure, `--journal-sync` is needed as well. Reads can see a write shortly before it is confirmed.
 - A node that pauses for longer than `--failover-timeout`, for example on an overloaded machine, is replaced although it is alive. No write is lost by that, but slots move back and forth. Raise the timeout if the log often says that nodes "don't respond" and they were fine; writes then wait longer after a real failure.
 - Until a node that was cut off is back, writes that only it has are missing. For confirmed ones, that takes a split that isolates all copies of a slot, from the object store as well, for longer than the leases last. If these nodes crash before they are back, such writes are missing until they are started again, and lost if their journals are. `durable` writes aren't affected, and nor are `replicated` ones with a copy on the side that goes on.
 - If a node returns after more than an hour with increments or list and stream entries of which it doesn't know that they were confirmed, their clients may have repeated them somewhere else. They are left out, and `abandoned_writes` counts them.
@@ -157,14 +157,15 @@ A path is a dot-separated list of keys, each made of letters, digits, `_`, and `
 - TaskHive hasn't been released yet. All nodes of a cluster have to be of the same version, and what one version has stored may not be readable by the next.
 - A write can wait for as long as an outage lasts. Set `write_timeout` on `ClusterClient` for a limit; what becomes of the write is unknown after that. A node only keeps a limited number of writes waiting (1024 for each connection, 100,000 altogether) and reads no more from its clients until there is room. Waiting writes are in the memory of the node that received them, so if that node crashes, only the client can repeat them.
 - Repeated writes are recognised for an hour after the last write of the same client to the slot.
-- With only one node, or `--replication-factor 1`, every `replicated` write waits for the object store. Many writes share one upload, but on S3 each upload takes tens of milliseconds and costs money. `--write-consistency eventual` uploads once a second. If a node fails within moments after it got a slot, the others wait for its lease to end, because it may have had writes that aren't stored.
+- With only one node, or `--replication-factor 1`, every `replicated` write waits for the object store. Many writes share one upload, but on S3 each upload takes tens of milliseconds and costs money. `--write-consistency eventual` doesn't wait for that. If a node fails within moments after it got a slot, the others wait for its lease to end, because it may have had writes that aren't stored.
 - Batches are atomic within one slot, which means below one ownership root. Nothing is atomic across slots.
 - An ownership root can't be larger than what one node can hold, nor be busier than one node can handle.
 - The shard depth of a namespace can only be changed while it is empty, and the number of slots never.
 - Saving a complete copy of a slot, or sending one to a new replica, pauses that slot while it is encoded.
 - After a crash, a node without a journal that comes back alone waits for its own old lease to end before it takes writes.
 - `--max-memory` counts replicas as well. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
-- Without `--acl`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other.
+- A node that is written to all the time uploads up to about 20 to 50 objects per second, depending on how long an upload takes. Where requests cost money, that adds up: at $5 per million, 30 per second are about $13 a day for each node. `--flush-interval 1000` limits it to one per second, but then `replicated` writes are only in memory and in the journals for that long. `durable` writes never wait for the interval.
+- With `--allow-unauthenticated`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other.
 - Clients exist only for Crystal so far.
 
 ## Benchmarks

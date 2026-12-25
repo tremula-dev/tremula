@@ -55,7 +55,9 @@ module TaskHive
       @replicators = Hash(String, Replicator).new
       @upstreams = Hash(String, Upstream).new
       @log_budget = LogBudget.new
+      # The number of the latest segment, and which node it is of.
       @segments = 0_i64
+      @segments_of = ""
       @adopting = Mutex.new(:reentrant)
       # Held while slots are given to other nodes.
       @managing = Mutex.new(:reentrant)
@@ -138,6 +140,7 @@ module TaskHive
         spawn_loop("management") { manage }
         spawn_loop("loading") { load_slots }
         spawn_loop("flush") { flush_regularly }
+        spawn_loop("packing") { pack_regularly }
         spawn_loop("checkpoint") { checkpoint_regularly }
         spawn_loop("sweep") { sweep }
         spawn_loop("touch") { forward_touches }
@@ -287,7 +290,6 @@ module TaskHive
           @id = NodeInfo.new_id(@name)
           @lease = Lease.new(@storage, @id, @manifest.lease_ttl_ms)
           @epoch = 0_i64
-          @segments = 0_i64
           @unsettled = nil
           @blocked.clear
           @replicators.each_value(&.close)
@@ -673,16 +675,80 @@ module TaskHive
       # --- Saving to the object store ---
 
       private def flush_regularly : Nil
-        await(@flush_requests, @settings.flush_interval)
-        flush
-        # Whoever waits for this has the replicas confirm the write in the meantime.
-        while !@closed && @lease.valid? && @slots.any?(&.awaits_store?)
-          sleep 2.milliseconds
+        await(@flush_requests, 1.second)
+        # New writes don't have to ask while this goes on anyway.
+        @flush_requested.set(true)
+        gap = MIN_FLUSH_GAP
+        loop do
+          before = @segments
           flush
+          trim
+          break if @closed || !@lease.valid?
+          if @slots.any?(&.awaits_store?)
+            # Whoever waits for this has the replicas confirm the write in the meantime.
+            sleep MIN_FLUSH_GAP
+          elsif @slots.any?(&.unsaved?)
+            # What came up during an upload shares the next one. If there was nothing to upload yet, the
+            # replicas will confirm the writes in a moment.
+            gap = @segments == before ? Math.min(gap * 2, @settings.flush_interval) : @settings.flush_interval
+            await(@flush_requests, gap)
+          else
+            gap = MIN_FLUSH_GAP
+            @flush_requested.set(false)
+            break if @slots.none?(&.unsaved?)
+            @flush_requested.set(true)
+          end
         end
       ensure
+        @flush_requested.set(false)
+        trim
+      end
+
+      MIN_FLUSH_GAP = 1.millisecond
+      # Whether the next upload comes without another request.
+      @flush_requested = Atomic(Bool).new(false)
+
+      # Uploads what has just been written as soon as possible.
+      @[AlwaysInline]
+      private def flush_soon : Nil
+        return if @flush_requested.get(:relaxed) || @flush_requested.swap(true)
+        signal(@flush_requests)
+      end
+
+      TRIM_INTERVAL_MS = 200
+      @trimmed_at = 0_i64
+
+      # Lets go of what the object store has.
+      private def trim : Nil
+        now = Cluster.clock
+        return if now - @trimmed_at < TRIM_INTERVAL_MS && @log_budget.used <= @settings.max_log_bytes
+        @trimmed_at = now
         trim_logs
         @disk.try { |disk| trim_journal(disk) }
+      end
+
+      # From this many new segments on, they are packed.
+      PACK_SIZE = 64
+      # Up to which segment of which node that has been done.
+      @packed = {"", 0_i64}
+
+      # Keeps the number of objects in the object store low.
+      private def pack_regularly : Nil
+        pause(1.second)
+        return if @closed || !@lease.valid?
+        node = @id
+        packed = @packed[0] == node ? @packed[1] : 0_i64
+        return if @segments_of != node || @segments - packed <= PACK_SIZE
+        @packed = {node, @store.pack(node, packed)}
+      end
+
+      # Writes the next segment. Only called with `@flushing`. The number is only used up once that has
+      # worked, because a gap would keep others from fencing off this node.
+      private def write_next(node : String, & : Int64 -> Bool) : Bool
+        number = (@segments_of == node ? @segments : 0_i64) + 1
+        written = yield number
+        @segments, @segments_of = number, node
+        written
       end
 
       MAX_SEGMENT_BYTES = 16_i64 * 1024 * 1024
@@ -698,8 +764,7 @@ module TaskHive
             node = @id
             sections, more = collect_sections(all)
             return note_settled(epoch) if sections.empty?
-            @segments += 1
-            return fenced(node) unless @store.write_segment(node, @segments, sections)
+            return fenced(node) unless write_next(node) { |number| @store.write_segment(node, number, sections) }
             # Otherwise, someone else may have loaded the slots before this was there.
             return unless @lease.valid? && node == @id
             sections.each { |section| @slots[section.slot].stored!(section.term, section.last, settled: !all) }
@@ -716,7 +781,7 @@ module TaskHive
       private def fenced(node : String) : Nil
         @control.relist
         adopt
-        @segments = @store.last_segment(node)
+        @segments, @segments_of = @store.last_segment(node), node
       end
 
       # Stops, so that others can go on. Everything is in the object store after that, and says so.
@@ -736,8 +801,7 @@ module TaskHive
           loop do
             # There is a new decision to follow, and maybe another reason to stop.
             raise Error.new("There is a newer manifest than #{epoch}") unless @manifest.epoch == epoch && node == @id
-            @segments += 1
-            break if @store.write_withdrawal(node, @segments, statement)
+            break if write_next(node) { |number| @store.write_withdrawal(node, number, statement) }
             # Someone has taken over other slots, and still has to know this.
             fenced(node)
           end
@@ -826,8 +890,7 @@ module TaskHive
           node = @id
           # The last thing in the object store has to be that it has stopped.
           return false if @council.withdrawn?
-          @segments += 1
-          return true if @store.write_segment(node, @segments, Array(Storage::SlotStore::Section).new)
+          return true if write_next(node) { |number| @store.write_segment(node, number, Array(Storage::SlotStore::Section).new) }
           fenced(node)
           false
         end
@@ -868,7 +931,9 @@ module TaskHive
             @broker.publish_mutation(path, "expired") if @broker.subscription_count > 0
           end
         end
-        wake_replicators if changed
+        return unless changed
+        wake_replicators
+        flush_soon
       end
 
       # Restarts idle expiries as soon as a read calls for it.

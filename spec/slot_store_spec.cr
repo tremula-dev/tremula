@@ -4,6 +4,16 @@ require "../src/taskhive"
 private alias SlotStore = TaskHive::Storage::SlotStore
 private alias Entry = TaskHive::Cluster::Entry
 
+# Lets something happen before a list is returned.
+private class MeddlingStore < ObjectStore::MemoryObjectStore
+  property on_list : Proc(String, Nil)?
+
+  def list(prefix : String? = nil) : Array(String)
+    @on_list.try(&.call(prefix || ""))
+    super
+  end
+end
+
 private def storage : TaskHive::Storage::ObjectStorage
   TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
 end
@@ -93,6 +103,48 @@ describe TaskHive::Storage::SlotStore do
     recovered(store, 2).should eq({"two", 1_i64, [] of String})
   end
 
+  it "packs segments, but not what others need to fence off a node" do
+    objects = storage
+    store = SlotStore.new(objects)
+    100.times { |i| store.write_segment("a", i.to_i64 + 1, [section(1, 1_i64, 0_i64, entries(1_i64, i + 1..i + 1))]) }
+    store.write_segment("b", 1_i64, [section(2, 1_i64, 0_i64, entries(1_i64, 1..1))])
+    before = recovered(store, 1)
+    store.pack("a", 0_i64).should eq 99
+    objects.list("log/").should eq ["log/a/000000000100", "log/b/000000000001"]
+    objects.list("pack/").should eq ["pack/a/000000000001-000000000099"]
+    recovered(store, 1).should eq before
+    before[2].size.should eq 100
+
+    # There is nothing left to do.
+    store.pack("a", 99_i64).should eq 99
+    store.pack("b", 0_i64).should eq 0
+    store.pack("c", 0_i64).should eq 0
+    store.fence("a")
+    store.write_segment("a", 101_i64, [section(1, 1_i64, 0_i64, entries(1_i64, 101..101))]).should be_false
+
+    # A snapshot replaces a pack, too.
+    store.write_snapshot(1, 1_i64, 99_i64, 0_i64, 1_i64, "all")
+    store.collect_garbage(["a", "b"]) { [1_i64, 1_i64, 1_i64] }.should eq 1
+    objects.list("pack/").should be_empty
+    recovered(store, 1).should eq({"all", 99_i64, ["1/100"]})
+  end
+
+  it "recovers while others pack what it is reading" do
+    memory = MeddlingStore.new
+    store = SlotStore.new(TaskHive::Storage::ObjectStorage.new(memory))
+    100.times { |i| store.write_segment("n#{i % 5}", i // 5 + 1_i64, [section(i % 5, 1_i64, 0_i64, entries(1_i64, i // 5 + 1..i // 5 + 1))]) }
+    # Something has gone whenever this has just listed it.
+    nodes = (0...5).to_a
+    memory.on_list = ->(prefix : String) do
+      nodes.shift?.try { |node| store.pack("n#{node}", 0_i64) } if prefix == "snap/"
+      nil
+    end
+    recovered = store.recover((0...5).to_set)
+    # What had been read before didn't have to be found again.
+    nodes.should eq [2, 3, 4]
+    recovered.values.map(&.entries.size).should eq [20] * 5
+  end
+
   it "fences off a node, whose next segment fails" do
     storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     store = TaskHive::Storage::SlotStore.new(storage)
@@ -144,7 +196,7 @@ describe TaskHive::Storage::SlotStore do
       extra = false
 
       60.times do
-        case rng.rand(11)
+        case rng.rand(12)
         when 0..4
           rng.rand(1..3).times { history << term }
         when 5, 6
@@ -160,6 +212,8 @@ describe TaskHive::Storage::SlotStore do
           extra = false
         when 8
           store.collect_garbage([] of String) { [term] }
+        when 11
+          store.pack("n", 0_i64)
         when 9
           # A replica that lacks some writes becomes the primary, and fails before any of its own
           # are confirmed. Another one that has everything goes on.

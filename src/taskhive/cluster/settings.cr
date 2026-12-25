@@ -19,8 +19,9 @@ module TaskHive
       # keeps what the cluster uses already, or 2 for a new one.
       property replication_factor : Int32? = nil
 
-      # How often writes are copied to the object store.
-      property flush_interval : Time::Span = 1.second
+      # Writes are copied to the object store at once, but the next upload only starts this long after
+      # the previous one. Writes share it if they came up in the meantime.
+      property flush_interval : Time::Span = 20.milliseconds
       # How often a slot that has changed gets a new snapshot, which lets go of its log.
       property checkpoint_interval : Time::Span = 5.minutes
       # How often an idle primary contacts its replicas.

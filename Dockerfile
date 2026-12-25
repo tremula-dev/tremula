@@ -26,7 +26,8 @@ RUN useradd --system --user-group taskhive \
 USER taskhive
 WORKDIR /var/lib/taskhive
 VOLUME /var/lib/taskhive
-# This listens on all interfaces, because nothing could connect otherwise. Without `--acl`, everybody
-# who can reach the port can read and write everything, so only publish it with that and TLS.
+# This listens on all interfaces, because nothing could connect otherwise. It only starts
+# with `--acl`, or with `--allow-unauthenticated` if everybody who can reach the port may read and write
+# everything. Use TLS as well if the network isn't trusted.
 EXPOSE 7420
 ENTRYPOINT ["taskhive", "--host", "0.0.0.0"]
