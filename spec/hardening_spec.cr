@@ -203,3 +203,14 @@ describe "TLS" do
     end
   end
 end
+
+describe TaskHive::Config do
+  it "knows whether others can connect" do
+    config = TaskHive::Config.new
+    config.local?.should be_true
+    {"127.0.0.1" => true, "127.1.2.3" => true, "::1" => true, "localhost" => true, "0.0.0.0" => false, "::" => false, "10.0.0.1" => false, "example.com" => false}.each do |host, local|
+      config.host = host
+      config.local?.should eq local
+    end
+  end
+end

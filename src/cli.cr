@@ -217,6 +217,10 @@ server, admin_http = configure do
   auth = TaskHive::Security::AuthManager.new
   config.acls.each { |spec| auth.add_rule_spec(spec) }
 
+  if config.acls.empty? && !config.local?
+    Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl to change that, and --tls-cert to encrypt it" }
+  end
+
   tls_context : OpenSSL::SSL::Context::Server? = nil
   if cert = config.tls_cert
     raise ArgumentError.new("Both --tls-cert and --tls-key are required for TLS") unless config.tls_key

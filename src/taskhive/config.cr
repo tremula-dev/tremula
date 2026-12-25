@@ -96,6 +96,11 @@ module TaskHive
       settings
     end
 
+    # Whether only programs on this machine can connect.
+    def local? : Bool
+      host == "localhost" || Socket::IPAddress.parse_v4_fields?(host).try(&.first.==(127)) || host == "::1"
+    end
+
     # A store in memory ends with the process, so there is nothing to come back to.
     private def default_journal : String?
       File.join("taskhive-journal", port.to_s) unless store.nil? || store.try(&.starts_with?("mem:"))

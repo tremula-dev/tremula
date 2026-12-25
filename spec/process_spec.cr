@@ -36,9 +36,9 @@ private class Program
     {status, output.to_s}
   end
 
-  def initialize(arguments : Array(String) = [] of String, @directory : String = Dir.tempdir)
+  def initialize(arguments : Array(String) = [] of String, @directory : String = Dir.tempdir, output : Process::Stdio = Process::Redirect::Close)
     @port = Program.free_port
-    @process = Process.new(Program.path, ["--port=#{@port}", "--workers=2"] + arguments, chdir: @directory)
+    @process = Process.new(Program.path, ["--port=#{@port}", "--workers=2"] + arguments, chdir: @directory, output: output, error: output)
   end
 
   def client : TaskHive::Client
@@ -263,6 +263,24 @@ describe "The program" do
       nodes.map { |_, node| node.as(Hash(String, TaskHive::Value))["name"] }.should eq ["other"]
       other.close
       client.close
+    end
+  end
+
+  it "warns if everybody can connect, and nobody has to authenticate" do
+    [
+      {["--host=0.0.0.0"], true},
+      {["--host=0.0.0.0", "--acl=secret:app:*=rw"], false},
+      {["--host=127.0.0.1"], false},
+    ].each do |arguments, warns|
+      output = IO::Memory.new
+      program = Program.new(arguments, output: output)
+      begin
+        program.client.close
+        program.terminate.success?.should be_true
+      ensure
+        program.close
+      end
+      output.to_s.includes?("can read and write everything").should eq warns
     end
   end
 
