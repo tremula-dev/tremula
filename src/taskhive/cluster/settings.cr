@@ -9,7 +9,7 @@ module TaskHive
       property default_depth : Int32 = 1
       property depth_rules : Hash(String, Int32) = Hash(String, Int32).new
       # How long a node may go on after it last managed to renew its lease in the object store.
-      # This only matters if so many nodes fail at once that the others have no majority.
+      # This matters if no node is left that has a say, and all others have to start over.
       property lease_ttl : Time::Span = 10.seconds
       # How long a node may be silent until others take over from it. A node whose connections
       # are closed is replaced in about half of that time.
@@ -30,25 +30,30 @@ module TaskHive
       property replica_timeout : Time::Span = 2.seconds
       # How far behind the primary a replica may be and still serve reads.
       property max_staleness : Time::Span = 1.second
-      # How long a read waits for a slot to become available. Writes wait for as long as it
-      # takes, but nodes ask each other again after this time.
+      # How long a read waits for a slot to become available. For writes, nodes ask each other again
+      # after this time.
       property request_timeout : Time::Span = 5.seconds
+      # A write fails if it needs the object store, and that couldn't be reached for this long.
+      property store_timeout : Time::Span = 2.seconds
+      # A write fails if it can't be confirmed within this time for any other reason, such as a network
+      # split that leaves this node without a way to the primary.
+      property write_timeout : Time::Span = 15.seconds
       # How often a node looks for a new manifest and considers changes to it.
       property poll_interval : Time::Span = 1.second
       # The memory for writes that are kept for replicas and the object store. If the object store
       # can't keep up, new writes wait.
       property max_log_bytes : Int64 = 256_i64 * 1024 * 1024
       # Where to keep writes until they are in the object store, so that they survive the end of the
-      # process. Nil to keep them in memory only.
+      # process. Nil to keep them in memory only. Durable writes don't need this.
       property journal : String? = nil
       # If all nodes that have the latest writes of a slot are down, but have journals: how long the
-      # slot waits for one of them, after their leases are over. After that, it goes on with what the
-      # object store has, and gets the rest when they are back.
-      property recovery_wait : Time::Span = 1.minute
+      # slot waits for one of them, after their leases are over. Normally it doesn't. It goes on with
+      # what the object store has, which includes all durable writes, and gets the rest when they are back.
+      property recovery_wait : Time::Span = Time::Span.zero
       # Whether they have to survive the end of the machine, too.
       property? journal_sync : Bool = false
       # What writes wait for unless they say something else.
-      property write_consistency : String = "replicated"
+      property write_consistency : String = "durable"
 
       def initialize
       end

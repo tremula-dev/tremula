@@ -160,3 +160,42 @@ describe TaskHive::Cluster::Manifest do
     decoded.voters.should be_empty
   end
 end
+
+describe TaskHive::Cluster::Council::Contact do
+  # How long a node counts as silent that was last heard `before` ms before this one was held up
+  # `times` times in a row, each time for `gap` ms.
+  silence = ->(before : Int64, gap : Int64, times : Int32) do
+    contact = TaskHive::Cluster::Council::Contact.new(0_i64)
+    now = before
+    times.times do
+      now += gap
+      contact.excuse(now, gap, tolerance: 20_i64, timeout: 60_i64)
+    end
+    contact.silence(now)
+  end
+
+  it "doesn't blame others for a pause of this node" do
+    silence.call(10_i64, 5000_i64, 1).should eq 0
+    silence.call(10_i64, 50_i64, 1).should eq 0
+    silence.call(10_i64, 30_i64, 5).should eq 0
+  end
+
+  it "notices failures even if this node is held up all the time" do
+    silence.call(0_i64, 25_i64, 60).should be >= 900
+    silence.call(0_i64, 100_i64, 60).should be >= 900
+  end
+
+  it "doesn't take a silent node for one that responds" do
+    silence.call(200_i64, 5000_i64, 1).should eq 220
+  end
+
+  it "starts over when the node is heard again" do
+    contact = TaskHive::Cluster::Council::Contact.new(0_i64)
+    contact.excuse(5000_i64, 4000_i64, tolerance: 20_i64, timeout: 60_i64)
+    contact.silence(5000_i64).should eq 1020
+    contact.renew(5001_i64)
+    contact.silence(5011_i64).should eq 10
+    contact.excuse(5050_i64, 39_i64, tolerance: 20_i64, timeout: 60_i64)
+    contact.silence(5050_i64).should eq 0
+  end
+end

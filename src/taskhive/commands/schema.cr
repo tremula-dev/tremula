@@ -202,6 +202,9 @@ module TaskHive
       define "cluster.scatter", path: :forbidden, value: :array, opts: {
         "slots" => Kind::Array, "ids" => Kind::Array, "epoch" => Kind::Int, "primary" => Kind::Bool,
       }, required: ["epoch"]
+      define "cluster.write", path: :forbidden, value: :array, opts: {
+        "slot" => Kind::Int, "consistency" => Kind::Text,
+      }, required: ["slot", "consistency"]
       define "cluster.relay", path: :forbidden, value: :array, opts: {"to" => Kind::Text}, required: ["to"]
       define "cluster.ping", path: :forbidden, opts: {
         "from" => Kind::Text, "to" => Kind::Text, "epoch" => Kind::Int, "permit" => Kind::Bool, "heard" => Kind::Map,
@@ -213,7 +216,7 @@ module TaskHive
       define "cluster.accept", path: :forbidden, value: :any, opts: {
         "to" => Kind::Text, "epoch" => Kind::Int, "ballot" => Kind::Array, "bound" => Kind::Bool,
       }, required: ["to", "epoch", "ballot"]
-      define "cluster.manifest", path: :forbidden, value: :any, value_optional: true, opts: {"stored" => Kind::Bool}
+      define "cluster.manifest", path: :forbidden, value: :any, value_optional: true
       define "replica.append", path: :forbidden, value: :array, opts: {
         "from" => Kind::Text, "epoch" => Kind::Int, "echo" => Kind::Int, "complete" => Kind::Bool,
       }, required: ["from", "epoch", "echo", "complete"]

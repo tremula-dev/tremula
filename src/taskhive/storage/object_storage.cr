@@ -66,29 +66,75 @@ module TaskHive
       end
 
       def get?(name : String) : Bytes?
-        @store.get_if_exists("#{@prefix}#{name}")
+        attempt { @store.get_if_exists("#{@prefix}#{name}") }
       end
 
       # Up to `size` bytes from the start of an object, or nil if there is none.
       def head?(name : String, size : Int32) : Bytes?
-        @store.get_range("#{@prefix}#{name}", 0_i64, size.to_i64)
-      rescue ObjectStore::NotFoundError | File::NotFoundError
-        nil
+        attempt do
+          @store.get_range("#{@prefix}#{name}", 0_i64, size.to_i64)
+        rescue ObjectStore::NotFoundError | File::NotFoundError
+          nil
+        end
       end
 
       # Returns false if the object exists already. After an error it may or may not have
       # been created, and may even appear later.
       def create(name : String, data : Bytes) : Bool
-        @store.put_if_absent("#{@prefix}#{name}", data)
+        attempt { @store.put_if_absent("#{@prefix}#{name}", data) }
       end
 
       # The names that start with `prefix`, sorted.
       def list(prefix : String) : Array(String)
-        @store.list("#{@prefix}#{prefix}").map(&.lchop(@prefix)).sort!
+        attempt { @store.list("#{@prefix}#{prefix}") }.map(&.lchop(@prefix)).sort!
       end
 
       def delete(names : Array(String)) : Nil
-        @store.delete_many(names.map { |name| "#{@prefix}#{name}" }) unless names.empty?
+        attempt { @store.delete_many(names.map { |name| "#{@prefix}#{name}" }) } unless names.empty?
+      end
+
+      # --- Whether it can be reached ---
+
+      @health = Mutex.new
+      @succeeded_at = Time.instant
+      # When the first request started that failed since the last one that worked.
+      @failing_since : Time::Instant?
+      # When each request started that has no answer yet.
+      @open = Hash(Int64, Time::Instant).new
+      @requests = 0_i64
+
+      # For how long nothing has worked, though it was tried. A request without an answer counts from
+      # its start, unless others work in the meantime.
+      def outage : Time::Span
+        @health.synchronize do
+          # They are in the order in which they started.
+          trouble = {@failing_since, @open.first_value?}.each.compact_map(&.itself).min? || return Time::Span.zero
+          Time.instant - Math.max(trouble, @succeeded_at)
+        end
+      end
+
+      private def attempt(&)
+        started = Time.instant
+        number = @health.synchronize do
+          @open[@requests += 1] = started
+          @requests
+        end
+        worked = false
+        begin
+          result = yield
+          worked = true
+          result
+        ensure
+          @health.synchronize do
+            @open.delete(number)
+            if worked
+              @succeeded_at = Time.instant
+              @failing_since = nil
+            else
+              @failing_since ||= started
+            end
+          end
+        end
       end
     end
   end

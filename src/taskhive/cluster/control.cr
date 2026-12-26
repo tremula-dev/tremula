@@ -13,12 +13,12 @@ module TaskHive
     # Publishes and follows the manifests of a cluster.
     #
     # There is only one manifest N+1, which is what makes a change based on N safe: of several
-    # nodes that try, one succeeds, and the others start over from its result. With three or
-    # more voters, a majority of them decides which one it is (`Council`). It is in effect at
-    # once, and in the object store soon after that, but always before N+2 is decided. So a
-    # node that only knows the object store can be behind by one.
+    # nodes that try, one succeeds, and the others start over from its result. It is always the one
+    # that is created in the object store first, and nothing is in effect before that. So a node that
+    # can reach the object store knows all there is to know.
     #
-    # Otherwise, it is the one that is created in the object store first.
+    # With three or more voters, a majority of them agrees on it before that (`Council`). This makes
+    # sure that whoever loses something by it has stopped by then.
     class Control
       PREFIX = "manifest/"
       # How many manifests are always kept.
@@ -73,44 +73,38 @@ module TaskHive
       # Called whenever there is a new manifest.
       property on_install : Proc(Nil)?
 
-      # The latest epoch that is certainly in the object store.
-      @stored_epoch : Atomic(Int64)
-      @storing = Mutex.new
-
       # A node that hasn't looked for longer than this could try to create a manifest that has
       # been deleted long ago.
       MAX_BLIND_MS = 120_000
 
       def initialize(@storage : Storage::ObjectStorage, @manifest : Manifest)
         @listed_at = Cluster.clock
-        @stored_epoch = Atomic(Int64).new(@manifest.epoch)
+      end
+
+      # For how many milliseconds this node hasn't been able to reach the object store.
+      def outage : Int64
+        @storage.outage.total_milliseconds.to_i64
       end
 
       def manifest : Manifest
         @manifest
       end
 
-      # Puts a manifest that was decided into effect, unless there is a newer one.
-      def install(manifest : Manifest, stored : Bool) : Nil
+      # Puts a manifest from the object store into effect, unless there is a newer one.
+      def install(manifest : Manifest) : Nil
         newer = @mutex.synchronize do
           next false unless manifest.epoch > @manifest.epoch
           @manifest = manifest
           true
         end
-        @stored_epoch.max(manifest.epoch) if stored
         @on_install.try(&.call) if newer
-      end
-
-      # Whether all that is in effect is also in the object store.
-      def stored? : Bool
-        @stored_epoch.get >= @manifest.epoch
       end
 
       # Catches up with the manifests of others. Returns the current one.
       def refresh : Manifest
         return relist if Cluster.clock - @listed_at > 60_000
         while bytes = @storage.get?(Control.name(@manifest.epoch + 1))
-          install(Manifest.decode(bytes), stored: true)
+          install(Manifest.decode(bytes))
         end
         @manifest
       end
@@ -119,7 +113,7 @@ module TaskHive
       def relist : Manifest
         latest = Control.latest(@storage) || raise Error.new("The cluster manifest is gone")
         @listed_at = Cluster.clock
-        install(latest, stored: true)
+        install(latest)
         @manifest
       end
 
@@ -127,7 +121,6 @@ module TaskHive
       def reload : Manifest
         latest = Control.latest(@storage) || raise Error.new("The cluster manifest is gone")
         @listed_at = Cluster.clock
-        @stored_epoch.set(latest.epoch)
         @mutex.synchronize { @manifest = latest }
       end
 
@@ -135,25 +128,19 @@ module TaskHive
       # The block runs again if another node publishes first. Returns the manifest in
       # effect, which includes the change unless the block returned false.
       #
-      # Unless told not to `wait`, this returns once the change is in the object store. With
-      # `once`, it doesn't try again if another node was faster.
-      def update(wait : Bool = true, once : Bool = false, & : Manifest -> Bool) : Manifest
+      # With `once`, it doesn't try again if another node was faster.
+      def update(once : Bool = false, & : Manifest -> Bool) : Manifest
         attempt = 0
         loop do
           relist if Cluster.clock - @listed_at > MAX_BLIND_MS
           base = @manifest
-          store(base)
           draft = base.copy
           return base unless yield draft
           sign(draft, base)
           if base.voters.size >= MIN_COUNCIL && (council = @council)
             decided = council.decide(base, draft)
-            install(decided, stored: false)
-            council.announce(decided, stored: false)
-            if decided.author == draft.author
-              wait ? store(decided) : store_later(decided)
-              return decided
-            end
+            # The others may have agreed on something else before this.
+            return decided if publish_first(decided) && decided.author == draft.author
           else
             @council.try(&.end_permits(base, draft))
             return draft if publish_first(draft)
@@ -164,6 +151,16 @@ module TaskHive
         end
       end
 
+      # Publishes a change that nobody loses anything by, so nobody else has to agree. Returns false if
+      # there is nothing to change, or if another node was faster.
+      def change_own(& : Manifest -> Bool) : Bool
+        base = relist
+        draft = base.copy
+        return false unless yield draft
+        sign(draft, base)
+        publish_first(draft)
+      end
+
       # From this many voters on, a majority is left when one of them fails.
       MIN_COUNCIL = 3
 
@@ -171,11 +168,14 @@ module TaskHive
       # that no others can: because they have withdrawn, have agreed to it, or are in `gone`,
       # which means that their leases were ended. The object store decides instead. Nodes in
       # `gone` are removed.
-      def arbitrate(gone : Set(String) = Set(String).new, & : Manifest -> Nil) : Manifest
+      #
+      # With `after`, the voters that can't be reached don't matter either, but only if that is still
+      # the latest manifest. Otherwise, there is a majority somewhere that goes on.
+      def arbitrate(gone : Set(String) = Set(String).new, after : Int64? = nil, & : Manifest -> Nil) : Manifest
         council = @council || raise Error.new("This node has no council")
-        store(@manifest)
         base = relist
-        draft = council.seal(base, gone)
+        raise NoQuorum.new("Others have gone on with manifest #{base.epoch}") if after && base.epoch != after
+        draft = council.seal(base, gone, force: !after.nil?)
         if draft.nil?
           draft = base.copy
           Planner.bury(draft, gone) unless gone.empty?
@@ -199,42 +199,12 @@ module TaskHive
           relist
           return false
         end
-        install(draft, stored: true)
-        @council.try(&.announce(draft, stored: true))
+        install(draft)
+        @council.try(&.announce(draft))
         true
       end
 
-      # Makes sure that a manifest that is in effect is in the object store.
-      private def store(manifest : Manifest) : Nil
-        return if @stored_epoch.get >= manifest.epoch
-        @storing.synchronize do
-          return if @stored_epoch.get >= manifest.epoch
-          unless publish(manifest)
-            existing = @storage.get?(Control.name(manifest.epoch))
-            # Others can only have decided something else after the lease of this node ended.
-            if existing && Manifest.decode(existing).author != manifest.author
-              raise Lease::Revoked.new("Manifest #{manifest.epoch} was replaced by another one")
-            end
-          end
-          @stored_epoch.max(manifest.epoch)
-        end
-        @council.try(&.announce(manifest, stored: true))
-      end
-
-      private def store_later(manifest : Manifest) : Nil
-        Background.start do
-          store(manifest)
-        rescue ex
-          # It is tried again before anything that depends on it.
-          Log.warn { "Storing manifest #{manifest.epoch}: #{ex.message}" }
-        end
-      end
-
-      # Tries again to store what is in effect, if that failed or its author is gone.
-      def store_current : Nil
-        store(@manifest)
-      end
-
+      # Returns false if there is another one with this number.
       private def publish(draft : Manifest) : Bool
         name = Control.name(draft.epoch)
         bytes = draft.encode
@@ -243,8 +213,7 @@ module TaskHive
           sleep (50 << attempt).milliseconds if failure
           begin
             return true if @storage.create(name, bytes)
-            # It may have been created by an attempt of ours that seemed to fail.
-            return false if failure.nil?
+            # It may be the same one, from an attempt that seemed to fail, or from another node.
             existing = @storage.get?(name) || return false
             return Manifest.decode(existing).author == draft.author
           rescue ex

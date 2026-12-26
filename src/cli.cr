@@ -190,6 +190,8 @@ configure do
       config.journal_enabled = false
     end
     parser.on("--journal-sync", "Wait for the disk, so that they also survive a power failure") { config.journal_sync = true }
+    parser.on("--store-timeout=MS", "Writes that need the object store fail once it couldn't be reached for this long (default: #{config.store_timeout_ms})") { |v| config.store_timeout_ms = v.to_i64 }
+    parser.on("--write-timeout=MS", "Writes that can't be confirmed for any other reason fail after this time (default: #{config.write_timeout_ms})") { |v| config.write_timeout_ms = v.to_i64 }
     parser.on("--recovery-wait=SECS", "How long slots wait for a node with their latest writes in its journal, if all that have them are down (default: #{config.recovery_wait_s})") { |v| config.recovery_wait_s = v.to_i64 }
     parser.on("--lease-ttl=MS", "How long a node goes on without the object store. Fixed once a cluster exists (default: #{config.lease_ttl_ms})") { |v| config.lease_ttl_ms = v.to_i64 }
     parser.on("--failover-timeout=MS", "How long a node may be silent until others take over from it. Fixed once a cluster exists (default: #{config.failover_timeout_ms})") { |v| config.failover_timeout_ms = v.to_i64 }

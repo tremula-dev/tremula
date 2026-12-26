@@ -126,6 +126,8 @@ module TaskHive
       private def connect_council : Nil
         @control.council = @council
         @council.slots = @slots
+        @council.patient = recovery_wait > 0
+        @council.max_outage = Math.min(@settings.store_timeout.total_milliseconds.to_i64, @manifest.lease_ttl_ms) // 2
         @council.store = @store
         @council.on_withdraw = -> { withdraw }
         @council.on_silent = ->(id : String) { @peers.drop(id) }
@@ -140,6 +142,7 @@ module TaskHive
         spawn_loop("management") { manage }
         spawn_loop("loading") { load_slots }
         spawn_loop("flush") { flush_regularly }
+        spawn_loop("deadlines") { watch_writes }
         spawn_loop("packing") { pack_regularly }
         spawn_loop("checkpoint") { checkpoint_regularly }
         spawn_loop("sweep") { sweep }
@@ -429,7 +432,7 @@ module TaskHive
 
       # :nodoc:
       def current_manifest : Wire::Request
-        Council.manifest_request(@manifest, @control.stored?)
+        Council.manifest_request(@manifest)
       end
 
       # :nodoc:
@@ -474,7 +477,6 @@ module TaskHive
       private def manage_slots : Nil
         return if @closed || !@joined
         @control.refresh
-        @control.store_current
         adopt
         settle
         return unless @lease.valid?
@@ -484,10 +486,10 @@ module TaskHive
       end
 
       # Publishes a change, puts it into effect, and tells the others.
-      private def change(wait : Bool = true, once : Bool = false, & : Manifest -> Bool) : Nil
+      private def change(once : Bool = false, & : Manifest -> Bool) : Nil
         before = @control.manifest.epoch
         begin
-          @control.update(wait, once) { |draft| yield draft }
+          @control.update(once) { |draft| yield draft }
         rescue ex : Control::UnknownOutcome
           @unsettled = before
           raise ex
@@ -597,7 +599,7 @@ module TaskHive
 
       private def transfer(copies : Array(Planner::Copy)) : Nil
         me = @id
-        change(wait: false, once: true) do |draft|
+        change(once: true) do |draft|
           copies = copies.select do |copy|
             assignment = draft.slots[copy.slot]
             assignment.primary == me && assignment.in_sync.includes?(copy.node)
@@ -649,7 +651,6 @@ module TaskHive
         # Nodes that were taken over from may not know that yet, and must not confirm writes
         # any more that wouldn't be found here.
         manifest = @control.manifest
-        @control.store_current
         manifest.nodes.each_value { |node| @store.fence(node.id) if node.suspended && node.id != @id }
         @store.recover(loading.keys.to_set).each do |id, recovered|
           slot = @slots[id]
@@ -759,8 +760,7 @@ module TaskHive
         @flushing.synchronize do
           epoch = @epoch
           loop do
-            # Terms are only used here once they can't be given to another node again.
-            return unless @lease.valid? && @control.stored?
+            return unless @lease.valid?
             node = @id
             sections, more = collect_sections(all)
             return note_settled(epoch) if sections.empty?
@@ -787,7 +787,6 @@ module TaskHive
       # Stops, so that others can go on. Everything is in the object store after that, and says so.
       private def withdraw : Nil
         epoch = @manifest.epoch
-        @control.store_current
         @slots.each { |slot| checkpoint(slot, @manifest.failover_ms) if slot.role.primary? && slot.snapshot_needed? }
         # There are no more writes from here on, until there is another manifest.
         statement = @council.retire(epoch)
@@ -877,7 +876,7 @@ module TaskHive
           return false if Cluster.clock > deadline || !slot.role.primary? || slot.term != term
           sleep 5.milliseconds
         end
-        return false unless @lease.valid? && @control.stored?
+        return false unless @lease.valid?
         @store.write_snapshot(slot.id, term, seq, base, last_term, state)
         return false unless @lease.valid? && (slot.stored >= seq || unfenced?)
         slot.snapshot!(term, seq)
@@ -1088,8 +1087,6 @@ module TaskHive
       # `urgent`, it doesn't wait for the latter.
       private def sign_off(urgent : Bool) : Bool
         @control.refresh
-        # Nothing can be stored before the manifest it depends on.
-        @control.store_current
         adopt
         load_assigned
         # Nobody else has these. This node may be the primary they are for, which doesn't take
@@ -1196,11 +1193,10 @@ module TaskHive
 
       private def receive_manifest(request : Wire::Request) : Value
         if bytes = request.value
-          @council.learn(Manifest.decode(bytes.as(Bytes)), request.opts.try(&.["stored"]?) == true)
+          @control.install(Manifest.decode(bytes.as(Bytes)))
           return @control.manifest.epoch
         end
-        manifest = @control.manifest
-        [manifest.encode, @control.stored?] of Value
+        @control.manifest.encode
       end
 
       private def receive_load(request : Wire::Request) : Value

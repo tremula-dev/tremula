@@ -111,7 +111,7 @@ For operations that can write, it says what has to happen before the reply:
 | `replicated` | also applied by every replica that is in sync or, if there is none, stored in the object store |
 | `durable` | also stored in the object store |
 
-The default is up to the server's configuration, and normally `replicated`. An operation inside a
+The default is up to the server's configuration, and normally `durable`. An operation inside a
 batch can't have its own; the option belongs on the batch.
 
 For operations that only read:
@@ -128,12 +128,24 @@ writes that aren't confirmed yet, and which a crash can still undo.
 A server that isn't part of a cluster rejects `replicated` and `durable` writes.
 
 A write that can't be carried out or confirmed at the moment, because a node has failed for example,
-is not an error. The reply comes once it is done, however long that takes. Requests on the same
-connection for the same slot are carried out in the order they were sent, including reads. Those for
-other slots don't wait, so replies can arrive in a different order. A server may stop reading from a
+is not an error yet. The reply comes once another node has taken over and the write is done. It only
+fails
+
+- with `NOSTORE` if it needs the object store, but that can't be reached. That is any `durable` write, a
+  `replicated` one without a replica, and every write to a slot whose primary is gone. The server decides
+  how long to try, 2 seconds by default. After that, further writes fail at once
+- with `TIMEOUT` if it couldn't be confirmed for another reason, such as a network split, after 15 seconds
+  by default
+
+Unless the message says that it had no effect, a write that has failed may still take effect. To find out, or
+to make sure of it, repeat it with the same `write_id`.
+
+Requests on the same
+connection for the same slot are carried out in the order they were sent, including reads, even if some
+have to be repeated because a node fails. Those for other slots don't wait, so replies can arrive in a different order. A server may stop reading from a
 connection while many of its writes are waiting.
 
-Reads that need the primary fail with `TRYAGAIN` if there is none for several seconds. A write only
+Reads that need the primary fail with `TRYAGAIN` if there is none for several seconds. A write
 fails with `TRYAGAIN` if the node is shutting down; like after a lost connection, it is unknown then
 if it took effect.
 
@@ -192,6 +204,8 @@ usable.
 | `BUSYGROUP` | The consumer group already exists |
 | `NOGROUP` | No such consumer group |
 | `TRYAGAIN` | There is no primary at the moment. See [Consistency](#consistency) |
+| `NOSTORE` | The object store can't be reached, so the write isn't persistent. See [Consistency](#consistency) |
+| `TIMEOUT` | The write couldn't be confirmed in time. See [Consistency](#consistency) |
 | `NOREPLICAS` | The server isn't part of a cluster, so there can't be `replicated` writes |
 | `TOOBIG` | The result doesn't fit in a frame |
 | `ERR` | Anything else |
@@ -472,11 +486,12 @@ reached, they ask each other for a read with the `consistency` `outdated`, which
 | Operation | Path | Value | Options | Result |
 |---|---|---|---|---|
 | `cluster.scatter` | - | array | `slots` array, `ids` array, `epoch` int (required), `primary` bool | `{slots, value}`: the slots it worked for, and their combined result. The value is a request. Reads have `slots`, writes have `ids` instead: `[slot, write_id]` for each slot |
+| `cluster.write` | - | array | `slot` int (required), `consistency` text (required) | the results of the first writes: `[true, result]` or `[false, code, detail]` for each. The value has a pair of a request and its `write_id` for each write, all of the same client. The primary carries them out in this order. It stops after one that changed nothing, since it doesn't remember those, or when it stops being the primary. The sender repeats the rest |
 | `cluster.relay` | - | array | `to` text (required) | the result of the request in the value, which the receiver passes on to the node `to`. For nodes that can't reach each other directly |
-| `cluster.ping` | - | - | `from` text (required), `to` text (required), `epoch` int (required), `permit` bool (required), `heard` map (required), `settled` int (required) | `{epoch, permit, healthy, heard}`. Nodes need permits from a majority to act as primaries. `heard` maps each other node to the ms since it last showed that it is alive, or to -1 if nothing runs at its address. `settled` is the last manifest for which everything the sender confirmed before it is stored |
+| `cluster.ping` | - | - | `from` text (required), `to` text (required), `epoch` int (required), `permit` bool (required), `heard` map (required), `settled` int (required) | `{epoch, permit, healthy, heard}`. `healthy` is whether the receiver can reach the object store. Nodes need permits from a majority to act as primaries. `heard` maps each other node to the ms since it last showed that it is alive, or to -1 if nothing runs at its address. `settled` is the last manifest for which everything the sender confirmed before it is stored |
 | `cluster.prepare` | - | - | `to` text (required), `epoch` int (required), `ballot` array (required), `seal` bool | `{status}`: `ok`, `ahead`, `behind`, `ineligible`, or `outbid` (with the `round`). If the node has accepted a manifest for this epoch, there are its ballot as `accepted` and the `manifest`, too. First phase of electing manifest `epoch` |
 | `cluster.accept` | - | any | `to` text (required), `epoch` int (required), `ballot` array (required), `bound` bool | `{status}`, as above, or `early` if permits have to run out first (with the time in ms as `wait`). Second phase. The value is the manifest. `bound` says that another node had accepted it already, so nothing else can be decided: the nodes that lose something by it get no more permits, even if they are back |
-| `cluster.manifest` | - | any? | `stored` bool | `[manifest, stored]`: the one in effect, and whether it is in the object store. If there is a value, which is a manifest that was elected, the epoch in effect instead |
+| `cluster.manifest` | - | any? | - | the manifest in effect. If there is a value, which is a newer manifest from the object store, the epoch in effect instead |
 | `replica.append` | - | array | `from` text (required), `epoch` int (required), `echo` int (required), `complete` bool (required) | `{at, epoch, slots}`. The value has a `[slot, term, prev_seq, prev_term, stored, writes, journal, since, committed]` for each slot. With `journal`, a node that has no copy keeps just the writes after `stored`. `since` is the manifest since which the receiver has had its copy without a break; a receiver that knows of another one doesn't confirm anything. `committed` is up to where all copies have the writes |
 | `replica.salvage` | - | array | `slot` int (required), `term` int (required), `seq` int (required), `seqs` array (required), `confirmed` int | bool: whether the primary has them now. The value has writes that a slot went on without, and `seqs` their numbers. With an empty array, whether the primary has the write `seq` of `term`. Up to `confirmed`, clients were certainly told that the writes were done |
 | `replica.load` | - | any | `from` text (required), `slot` int (required), `term` int (required), `transfer` int (required), `part` int (required), `parts` int (required), `seq` int (required), `last_term` int (required), `stored` int (required), `since` int (required) | text: `ok`, `retry`, or `stale`. The value is a part of a complete copy of a slot. Put together, the parts are `[data, tail]`: `tail` has the latest writes, which may not be stored yet |
@@ -490,12 +505,38 @@ A node is replaced if a majority of the voters hasn't heard it for the failover 
 fails between two nodes replaces nobody. These two send their requests through a third one, and don't
 keep copies of the same slots any more.
 
+If a node was held up itself, for example on an overloaded machine, it doesn't count that time as silence of
+the others. But nor does it forget how long they had been silent before.
+
 A node that hasn't had permits from a majority for four times the failover timeout *withdraws*. It stops
 answering for its slots, gives up its vote for the next manifest, stores everything it has, and then
 writes a segment to the object store that says so, with the last manifest it had accepted. When the
 voters that have withdrawn, sealed their votes, or lost their leases are so many that the rest is no
 majority, no manifest can be elected any more, and a part that is left creates the next one in the object
 store. Only one can succeed. If anything may have been elected before, it proposes that again.
+
+Nodes that have crashed can't say that they have stopped. After 15 times the failover timeout, a part that
+has withdrawn no longer waits for them, provided that the object store has no newer manifest. If there were a
+majority elsewhere that can reach the object store, it would have replaced this part by then.
+
+A node that was suspended has no say, so it can't do that. If it can't reach any voter for as long, it lifts
+its own suspension in the object store. If the others are still there, they suspend it again as soon as they
+see that. Otherwise, it goes on as above after the same time. The more often it was wrong, the longer it waits
+before it tries again, up to a minute.
+
+This is safe because nothing is in effect before it is in the object store:
+
+- There is only one object for each manifest. An election just makes sure that the nodes that lose something
+  have stopped before it is created.
+- A `durable` write is confirmed by a segment. Segments of a node are numbered without gaps, and can't be
+  overwritten. Before a slot is loaded from the object store, the next number of every suspended node is
+  taken. So a node that doesn't know yet that it was replaced fails to store anything, and looks for the
+  latest manifest.
+
+A majority that can't reach the object store while another part can may confirm `replicated` writes until its
+leases end, and answer `primary` reads. These writes are added afterwards, as described below.
+
+A node that responds, but says that it isn't `healthy`, is replaced by the others if most of them are.
 
 ##### Which copies count
 
@@ -506,7 +547,7 @@ which are there because messages can arrive late:
 |---|---|
 | `held_since` | for each node with a copy, since when it has had it without a break. A confirmation from before doesn't count, because the node may have dropped its copy in the meantime |
 | `backed_since` | since when the backups are the backups. They only vouch for writes that they got after that |
-| `alone_since` | since when the primary has had the only copy, or 0. Nobody can take over from it until everything is stored, which its `settled` tells, or until its lease is over |
+| `alone_since` | since when the primary has had the only copy, or 0. Nobody can take over from it until everything is stored, which its `settled` tells, or until its lease is over, or until it has been silent for 15 times the failover timeout |
 
 When a slot is loaded from the object store, there can be several writes with the same number. Those that
 were *stored* in the latest term count, whatever term they were made in, since a primary stores again

@@ -69,26 +69,29 @@ private def under_load(cluster : TestCluster, & : Load ->) : Nil
 end
 
 describe "Failover" do
-  it "waits neither for the object store nor for a lease" do
+  it "waits for one request to the object store, but not for a lease" do
     waits = Array.new(3) do
       longest = 0.0
       with_cluster(3, lease_ttl: 10.seconds) do |cluster|
-        cluster.stores.each_value(&.delay = 500.milliseconds)
+        cluster.stores.each_value(&.delay = 100.milliseconds)
         under_load(cluster) do |load|
           longest = load.longest_wait(1.second) { cluster.servers[1].abort }
         end
       end
       longest
     end
-    # Normally, it is less than 100. Other programs can slow it down, though not every time.
-    waits.min.should be < 400
+    # Normally, it is less than 200. Other programs can slow it down, though not every time.
+    waits.min.should be < 500
   end
 
-  it "doesn't need the object store at all" do
+  it "replaces nobody without the object store" do
     with_cluster(3, lease_ttl: 10.seconds) do |cluster|
       under_load(cluster) do |load|
+        epoch = cluster.manifest.epoch
         cluster.without_store do
-          load.longest_wait(1.second) { cluster.servers[1].abort }.should be < 700
+          cluster.servers[1].abort
+          sleep 700.milliseconds
+          cluster.alive.each { |server| cluster.node(server).manifest.epoch.should eq epoch }
         end
       end
       cluster.settle
@@ -139,12 +142,15 @@ describe "Failover" do
     end
   end
 
-  it "goes on after most nodes were lost at once, when their leases are over" do
-    with_cluster(3, replication_factor: 3) do |cluster|
+  it "goes on after most nodes were lost at once, without waiting for their leases" do
+    with_cluster(3, replication_factor: 3, lease_ttl: 6.seconds) do |cluster|
       client = cluster.client(cluster.servers[0])
       50.times { |i| client.set("k#{i}", i.to_i64) }
       cluster.servers[1..].each(&.abort)
+      started = Time.instant
       50.times { |i| client.incr("k#{i}").should eq i + 1 }
+      # Normally, it is about 1 second.
+      (Time.instant - started).should be < 6.seconds
       cluster.settle
     end
   end

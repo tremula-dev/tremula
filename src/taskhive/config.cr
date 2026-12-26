@@ -36,7 +36,7 @@ module TaskHive
     property advertise_host : String? = nil
     property advertise_port : Int32? = nil
     property replication_factor : Int32? = nil
-    property write_consistency : String = "replicated"
+    property write_consistency : String = "durable"
     property flush_interval_ms : Int64 = 20_i64
     property checkpoint_interval_s : Int64 = 300_i64
     property drain_on_shutdown : Bool = false
@@ -45,7 +45,9 @@ module TaskHive
     property journal : String? = nil
     property journal_enabled : Bool = true
     property journal_sync : Bool = false
-    property recovery_wait_s : Int64 = 60_i64
+    property recovery_wait_s : Int64 = 0_i64
+    property store_timeout_ms : Int64 = 2_000_i64
+    property write_timeout_ms : Int64 = 15_000_i64
     # Whether nodes connect to each other with TLS, and the CA that signed their
     # certificates if it isn't one the system knows.
     property peer_tls : Bool = false
@@ -85,12 +87,16 @@ module TaskHive
       replication_factor.try { |factor| check(factor, "replication-factor", 1..16) }
 
       check(recovery_wait_s, "recovery-wait", 0..86_400)
+      check(store_timeout_ms, "store-timeout", 100..3_600_000)
+      check(write_timeout_ms, "write-timeout", 100..86_400_000)
       raise ArgumentError.new("journal needs a store") if journal && !store
       raise ArgumentError.new("journal-sync needs a journal") if journal_sync && !(store && journal_enabled)
 
       settings = Cluster::Settings.new
       settings.journal = journal || default_journal if journal_enabled
       settings.recovery_wait = recovery_wait_s.seconds
+      settings.store_timeout = store_timeout_ms.milliseconds
+      settings.write_timeout = write_timeout_ms.milliseconds
       settings.journal_sync = journal_sync
       settings.slots = slots
       settings.default_depth = default_depth

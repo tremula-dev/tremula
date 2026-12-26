@@ -62,7 +62,7 @@ module TaskHive
       # Operations that only nodes of the same cluster may send.
       # "cluster.forward" stands for any request that skips routing.
       PEER_OPS = Set{
-        "cluster.scatter", "cluster.ping", "cluster.prepare", "cluster.accept", "cluster.manifest",
+        "cluster.scatter", "cluster.write", "cluster.ping", "cluster.prepare", "cluster.accept", "cluster.manifest",
         "cluster.relay", "cluster.forward",
         "replica.append", "replica.load", "replica.salvage",
       }

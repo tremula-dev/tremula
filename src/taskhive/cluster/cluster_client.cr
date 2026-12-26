@@ -56,7 +56,7 @@ module TaskHive
 
     # `seeds` are the addresses of some nodes. The others are found through them. Writes that
     # aren't done after `write_timeout` raise an error, but may still take effect. Without it,
-    # they take as long as the cluster needs.
+    # they take until the cluster has done them, or says that it can't.
     def initialize(@seeds : Array({String, Int32}), token : String? = nil, tls : Bool | OpenSSL::SSL::Context::Client = false, @write_timeout : Time::Span? = nil)
       raise ArgumentError.new("ClusterClient requires at least one seed address") if @seeds.empty?
       @router = ShardRouter.new(1)

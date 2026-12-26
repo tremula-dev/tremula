@@ -36,6 +36,8 @@ private def spawn_server_process(port : Int32, workers : Int32 = 4, store : Stri
     "--shard-depth=sessions=2",
   ]
   args << "--store=#{store}" if store
+  # What writes to the cluster wait for: durable, unless this says something else.
+  ENV["WRITE_CONSISTENCY"]?.try { |name| args << "--write-consistency=#{name}" }
   Process.new("#{ENV["TASKHIVE_BIN"]? || "./bin/taskhive"}", args, output: Process::Redirect::Close, error: Process::Redirect::Close)
 end
 

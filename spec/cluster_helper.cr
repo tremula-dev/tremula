@@ -6,6 +6,8 @@ class FaultyStore
   include ObjectStore
 
   property? unreachable = false
+  # Objects with this prefix can be created even so.
+  property writable : String?
   # How long everything takes.
   property delay : Time::Span? = nil
   # Called with the name of each object before it is created.
@@ -37,7 +39,7 @@ class FaultyStore
   end
 
   def put_if_absent(path : String, data : Bytes) : Bool
-    check
+    check unless @writable.try { |prefix| path.starts_with?(prefix) }
     @before_create.try(&.call(path))
     created = @store.put_if_absent(path, data)
     @after_create.try(&.call(path))
@@ -87,6 +89,10 @@ class TestCluster
     settings.poll_interval = 50.milliseconds
     settings.replica_timeout = 300.milliseconds
     settings.request_timeout = 3.seconds
+    # Most specs are about what happens to writes that depend on the nodes, or that wait.
+    settings.write_consistency = "replicated"
+    settings.store_timeout = 1.minute
+    settings.write_timeout = 1.minute
     @configure.call(settings)
     settings
   end

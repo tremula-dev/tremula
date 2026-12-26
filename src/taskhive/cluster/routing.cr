@@ -19,6 +19,7 @@ module TaskHive
         when "replica.salvage"  then Deferred.blocking { receive_lost(request).as(Commands::Response) }
         when "cluster.topology" then topology
         when "cluster.scatter"  then Deferred.blocking { serve_scatter(request) }
+        when "cluster.write"    then Deferred.blocking { serve_writes(request) }
         when "cluster.relay"    then Deferred.blocking { relay(request) }
         when "cluster.ping"     then @council.answer_ping(request)
         when "cluster.prepare", "cluster.accept"

@@ -166,7 +166,7 @@ class SplitCluster < TestCluster
       "to #{id}: silent for #{replicator.silence}, loads #{replicator.@queued_loads}, #{progress.join(" ")}"
     end
     slots.concat(replicas)
-    slots << "joining #{node.@joining}, unsettled #{node.@unsettled}, blocked #{node.@blocked.size}, stored #{node.@control.stored?}, #{idle?(node) ? "idle" : "managing slots"}"
+    slots << "joining #{node.@joining}, unsettled #{node.@unsettled}, blocked #{node.@blocked.size}, #{idle?(node) ? "idle" : "managing slots"}"
     "#{node.id}: epoch #{manifest.epoch}, ready #{node.ready?}, leased #{node.leased?}, monitor #{standing(node.@council)}, voters #{manifest.voters}, nodes #{manifest.nodes.keys}\n  #{copies.join(" ")}\n  #{slots.join("\n  ")}"
   end
 

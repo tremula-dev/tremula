@@ -1,4 +1,5 @@
 require "../commands/dispatcher"
+require "./write_group"
 
 module TaskHive
   module Cluster
@@ -48,6 +49,8 @@ module TaskHive
       # Closed when the last request for the slot is done.
       @tails = Hash(Int32, Channel(Nil)).new
       @waiting = Atomic(Int32).new(0)
+      # The last thing that waits for a slot, if that is a group which can still get more writes.
+      @groups = Hash(Int32, WriteGroup).new
       # Whether there are replies to writes that may not be in the journal of this node yet
       # (`Node#commit_journal`).
       property? unsaved = false
@@ -65,6 +68,7 @@ module TaskHive
       def enqueue(slot : Int32, &work : -> Commands::Response) : Deferred
         done = Channel(Nil).new
         previous = @mutex.synchronize do
+          @groups.delete(slot)
           tail = @tails[slot]?
           @tails[slot] = done
           @waiting.add(1)
@@ -81,6 +85,41 @@ module TaskHive
             end
             done.close
           end
+        end
+      end
+
+      # Like `enqueue`, but all writes that arrive until it is their turn are carried out together.
+      # The block has to answer each of them.
+      def enqueue_write(write : PendingWrite, &work : WriteGroup -> Nil) : Deferred
+        slot = write.slot.id
+        @mutex.synchronize do
+          @waiting.add(1)
+          unless @groups[slot]?.try(&.add?(write))
+            group = WriteGroup.new
+            group.add?(write)
+            previous, done = @tails[slot]?, Channel(Nil).new
+            @tails[slot] = done
+            @groups[slot] = group
+            spawn { run_group(slot, group, previous, done, work) }
+          end
+        end
+        Deferred.new { |reply| write.when_answered(&reply) }
+      end
+
+      private def run_group(slot : Int32, group : WriteGroup, previous : Channel(Nil)?, done : Channel(Nil), work : WriteGroup -> Nil) : Nil
+        previous.try(&.receive?)
+        @mutex.synchronize { @groups.delete(slot) if @groups[slot]?.same?(group) }
+        begin
+          work.call(group)
+        rescue ex
+          error = ex.as?(ClientError) || ClientError.new("ERR", ex.message || ex.class.name)
+          group.writes.each(&.answer(error))
+        ensure
+          @mutex.synchronize do
+            @tails.delete(slot) if @tails[slot]?.same?(done)
+            @waiting.sub(group.writes.size)
+          end
+          done.close
         end
       end
 

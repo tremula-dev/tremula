@@ -1,10 +1,12 @@
 require "./node"
 require "./scatter"
+require "./write_group"
 
 module TaskHive
   module Cluster
-    # Writes. They aren't turned down because of the state of the cluster: a write waits
-    # until its slot has a primary, and until it is as safe as the client wants.
+    # Writes. They aren't turned down because of a failure that the cluster can deal with: a write
+    # waits until its slot has a primary, and until it is as safe as the client wants. It only fails
+    # if that needs the object store, and that can't be reached, or if it takes too long.
     #
     # What makes that possible are the ids of writes. If a node fails while it handles a
     # write, nobody can tell whether the write took effect. The write is then sent to the next
@@ -12,23 +14,6 @@ module TaskHive
     class Node
       # With this many writes waiting for a primary, no more are read from the clients.
       MAX_HELD = 100_000
-
-      # A write to one slot.
-      private class PendingWrite
-        getter slot : Slot
-        getter request : Wire::Request
-        getter consistency : Consistency
-        getter id : WriteId
-
-        # `ids` is where the id comes from, if the client didn't provide it.
-        def initialize(@slot : Slot, @request : Wire::Request, @consistency : Consistency, @id : WriteId, @ids : WriteIds?)
-        end
-
-        # The client has its answer.
-        def answered : Nil
-          @ids.try(&.answered(@id))
-        end
-      end
 
       @held = Atomic(Int32).new(0)
 
@@ -47,22 +32,22 @@ module TaskHive
         if session.waiting?(slot.id) || !slot.writable?
           write = pending_write(slot, request, consistency, id)
           wait_for_room(session)
-          return session.enqueue(slot.id) { hold(write) }
+          return session.enqueue_write(write) { |group| hold(group) }
         end
 
         # There is nothing to repeat if the first answer is final.
         if id.nil? && consistency.eventual?
-          outcome = write_here(slot, request, nil)
+          outcome = write_here(slot, request, nil, consistency)
           return applied(outcome, session) if outcome.accepted
         end
         write = pending_write(slot, request, consistency, id)
         begin
-          outcome = write_here(slot, request, write.id)
+          outcome = write_here(slot, request, write.id, consistency)
         rescue ex
           write.answered
           raise ex
         end
-        return session.enqueue(slot.id) { hold(write) } unless outcome.accepted
+        return session.enqueue_write(write) { |group| hold(group) } unless outcome.accepted
         response = outcome.response
         if response.is_a?(ClientError) || consistency.eventual?
           write.answered
@@ -76,7 +61,7 @@ module TaskHive
               reply.call(applied(outcome, session))
             else
               # The slot is still locked, so that writes that arrive later queue behind this one.
-              session.enqueue(slot.id) { hold(write) }.start(&reply)
+              session.enqueue_write(write) { |group| hold(group) }.start(&reply)
             end
           end
         end
@@ -98,7 +83,7 @@ module TaskHive
 
       # Another node takes care of the write, and will ask again.
       private def write_for_peer(request : Wire::Request, slot : Slot, id : WriteId?, consistency : Consistency) : Commands::Response | Deferred
-        outcome = write_here(slot, request, id)
+        outcome = write_here(slot, request, id, consistency)
         raise try_again(slot) unless outcome.accepted
         response = outcome.response
         if response.is_a?(ClientError) || consistency.eventual?
@@ -112,31 +97,135 @@ module TaskHive
         end
       end
 
-      # Tries until the write is done.
-      private def hold(write : PendingWrite) : Commands::Response
-        slot = write.slot
-        attached = write.id.attach(write.request)
+      # Tries until all writes are done, or can't be. They are carried out in their order, even if some
+      # have to be repeated.
+      private def hold(group : WriteGroup) : Nil
+        writes = Deque.new(group.writes)
+        slot, consistency = writes.first.slot, writes.first.consistency
         attempt = 0
-        @held.add(1)
-        until @stopped
-          outcome = write_here(slot, write.request, write.id)
-          if outcome.accepted
-            response = outcome.response
-            if response.is_a?(ClientError) || write.consistency.eventual? || safe?(slot, outcome, write.consistency)
-              journaled
-              return response
-            end
-          else
-            reached, response, _ = forward(slot, attached, true)
-            return response if reached
+        @held.add(writes.size)
+        until writes.empty?
+          if @stopped
+            answer_next(writes, ClientError.new("TRYAGAIN", "This node is shutting down. The write may have been applied."))
+            next
           end
+          applied, responses = carry_out(slot, writes, consistency)
+          responses.each { |response| answer_next(writes, response) }
+          next attempt = 0 unless responses.empty?
+
+          write = writes.first
+          # Without the object store, nobody can take over, either. A primary that doesn't respond for a
+          # moment is no reason to give up, though.
+          if store_gone? && (applied || write.left(@settings.store_timeout) <= 0)
+            next answer_next(writes, no_store(applied: true))
+          end
+          next answer_next(writes, too_late) if write.left(@settings.write_timeout) <= 0
           await_change(Math.min(100, 2 << Math.min(attempt, 6)).milliseconds)
           attempt += 1
         end
-        raise ClientError.new("TRYAGAIN", "This node is shutting down. The write may have been applied.")
       ensure
+        @held.sub(writes.size) if writes
+      end
+
+      private def answer_next(writes : Deque(PendingWrite), response : Commands::Response) : Nil
+        writes.shift.answer(response)
         @held.sub(1)
-        write.answered
+      end
+
+      # Tries once to carry out the writes, here or on the primary. Returns whether this node has applied
+      # any, and the responses to the first ones, as far as they are final.
+      private def carry_out(slot : Slot, writes : Deque(PendingWrite), consistency : Consistency) : {Bool, Array(Commands::Response)}
+        outcomes = apply_in_order(slot, writes.map { |write| {write.request, write.id} }, consistency)
+        unless outcomes.empty?
+          return {true, confirmed(slot, outcomes, consistency, Math.max(1_i64, writes.first.left(@settings.write_timeout)).milliseconds)}
+        end
+        if writes.size == 1
+          reached, response, _ = forward(slot, writes.first.id.attach(writes.first.request), true)
+          return {false, reached ? [response] of Commands::Response : Array(Commands::Response).new}
+        end
+        {false, forward_group(slot, writes, consistency)}
+      end
+
+      # Applies as many of the writes as possible.
+      #
+      # It stops after one that leaves no record, because it changed nothing. If the reply gets lost, that one
+      # is carried out again, and must not see the effects of later ones then: a `del` of something
+      # that didn't exist would remove what was written after it.
+      private def apply_in_order(slot : Slot, writes : Enumerable({Wire::Request, WriteId}), consistency : Consistency) : Array(Slot::Outcome)
+        outcomes = Array(Slot::Outcome).new
+        writes.each do |request, id|
+          outcome = begin
+            write_here(slot, request, id, consistency)
+          rescue ex : ClientError
+            Slot::Outcome.new(true, ex)
+          end
+          break unless outcome.accepted
+          outcomes << outcome
+          break unless slot.written?(id)
+        end
+        outcomes
+      end
+
+      # Waits until writes are as safe as the client wants, and returns the responses to those that are.
+      private def confirmed(slot : Slot, outcomes : Array(Slot::Outcome), consistency : Consistency, patience : Time::Span) : Array(Commands::Response)
+        deadline = Cluster.clock + patience.total_milliseconds.to_i64
+        safe = outcomes.take_while do |outcome|
+          next true if outcome.response.is_a?(ClientError) || consistency.eventual?
+          safe?(slot, outcome, consistency, Math.max(1_i64, deadline - Cluster.clock).milliseconds)
+        end
+        journaled
+        safe.map(&.response)
+      end
+
+      # Has the primary carry out several writes. Returns the responses to the first ones.
+      private def forward_group(slot : Slot, writes : Deque(PendingWrite), consistency : Consistency) : Array(Commands::Response)
+        nothing = Array(Commands::Response).new
+        manifest = @manifest
+        node = manifest.slots[slot.id].primary.try { |primary| manifest.nodes[primary]? }
+        return nothing if node.nil? || node.id == @id
+        requests = writes.map { |write| ([write.request.to_value, write.id.to_value] of Value).as(Value) }.to_a
+        message = Wire::Request.new("cluster.write", value: requests, opts: Hash(String, Value){
+          "slot" => slot.id.to_i64, "consistency" => consistency.to_s.downcase,
+        })
+        begin
+          replies = ask(node, message).as(Array(Value))
+          slot.written_elsewhere
+          replies.map do |reply|
+            reply = reply.as(Array(Value))
+            next reply[1].as(Commands::Response) if reply[0] == true
+            ClientError.new(reply[1].as(String), reply[2].as(String)).as(Commands::Response)
+          end
+        rescue ex : ClientError
+          ex.code == "TRYAGAIN" ? nothing : [ex] of Commands::Response
+        rescue IO::Error
+          suspect(node.id)
+          nothing
+        end
+      end
+
+      # Carries out several writes for another node, which will repeat those that aren't answered.
+      private def serve_writes(message : Wire::Request) : Commands::Response
+        opts = message.opts.not_nil!
+        id = opts["slot"].as(Int64)
+        raise ClientError.new("BADREQUEST", "There is no slot #{id}") unless 0 <= id < @slots.size
+        slot = @slots[id.to_i32]
+        consistency = Consistency.for_write(opts["consistency"].as(String))
+        writes = message.value.as(Array(Value)).map do |raw|
+          parts = raw.as?(Array(Value))
+          raise ClientError.new("BADREQUEST", "cluster.write takes pairs of a write and its id") unless parts && parts.size == 2
+          request = Wire::Request.from_value(parts[0])
+          Commands::Schema.validate!(request)
+          raise ClientError.new("BADREQUEST", "#{request.op} is not a write") unless Commands::Schema.writes?(request)
+          # The rules about slots may have changed.
+          raise try_again(slot) unless Commands::BatchExecutor.slot(@engine, request) == slot.id
+          {request, WriteId.from_value(parts[1])}
+        end
+        outcomes = apply_in_order(slot, writes, consistency)
+        raise try_again(slot) if outcomes.empty?
+        confirmed(slot, outcomes, consistency, @settings.request_timeout).map do |response|
+          reply = response.is_a?(ClientError) ? [false, response.code, response.detail] of Value : [true, response.as(Value)] of Value
+          reply.as(Value)
+        end
       end
 
       # Keeps the client from sending more than the node can hold.
@@ -147,7 +236,33 @@ module TaskHive
         end
       end
 
-      private def write_here(slot : Slot, request : Wire::Request, id : WriteId?) : Slot::Outcome
+      # Whether the object store has been out of reach for so long that writes can't wait for it.
+      private def store_gone? : Bool
+        @control.outage >= @settings.store_timeout.total_milliseconds
+      end
+
+      private def no_store(applied : Bool) : ClientError
+        ClientError.new("NOSTORE", "The object store can't be reached, so the write isn't persistent. #{applied ? "It may still take effect later" : "It had no effect"}.")
+      end
+
+      private def too_late : ClientError
+        ClientError.new("TIMEOUT", "The write couldn't be confirmed in time. It may still take effect.")
+      end
+
+      # Lets writes fail that can't be confirmed.
+      private def watch_writes : Nil
+        pause(WRITE_CHECK)
+        gone = store_gone?
+        deadline = Cluster.clock - @settings.write_timeout.total_milliseconds.to_i64
+        @slots.each(&.give_up(deadline, gone))
+      end
+
+      WRITE_CHECK = 50.milliseconds
+
+      private def write_here(slot : Slot, request : Wire::Request, id : WriteId?, consistency : Consistency) : Slot::Outcome
+        if slot.writable? && !consistency.eventual? && (consistency.durable? || slot.alone?) && store_gone?
+          raise no_store(applied: slot.written?(id))
+        end
         return Slot::REFUSED if !slot.writable? || (crowded? && !slot.written?(id))
         now = FastClock.now
         limited = @engine.budget.limit > 0 && Commands::Schema.grows?(request)
@@ -251,6 +366,7 @@ module TaskHive
         own = id ? Hash(Int32, WriteId).new : remaining.dup
         parts = Array(Value).new
         attempt = 0
+        deadline = Cluster.clock + @settings.write_timeout.total_milliseconds.to_i64
 
         until remaining.empty?
           raise ClientError.new("TRYAGAIN", "This node is shutting down. The write may have been applied to some slots.") if @stopped
@@ -269,6 +385,8 @@ module TaskHive
           end
           raise failure if failure
           break if remaining.empty?
+          raise no_store(applied: true) if store_gone?
+          raise too_late if Cluster.clock > deadline
           await_change(Math.min(100, 2 << Math.min(attempt, 6)).milliseconds)
           attempt += 1
         end
@@ -299,6 +417,7 @@ module TaskHive
       end
 
       private def write_part(request : Wire::Request, ids : Hash(Int32, WriteId), consistency : Consistency) : {Array(Int32), Commands::Response}
+        raise no_store(applied: false) if consistency.durable? && store_gone?
         now = FastClock.now
         applied = Array({Slot, Slot::Outcome}).new
         ids.each do |id, write_id|

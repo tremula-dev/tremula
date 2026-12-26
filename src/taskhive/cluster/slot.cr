@@ -80,6 +80,7 @@ module TaskHive
       private class Waiter
         getter seq : Int64
         getter? durable : Bool
+        getter since : Int64 = Cluster.clock
 
         def initialize(@seq : Int64, @durable : Bool, &@done : Bool -> Nil)
         end
@@ -362,6 +363,16 @@ module TaskHive
           confirmed = confirmed?(waiter.seq, waiter.durable?)
           waiter.finish(true) if confirmed
           confirmed
+        end
+      end
+
+      # Lets writes fail that have waited since before `deadline`, and, with `stored`, also those that
+      # only the object store can confirm.
+      def give_up(deadline : Int64, stored : Bool) : Nil
+        return if @waiters.empty?
+        synchronize do
+          given_up, @waiters = @waiters.partition { |waiter| waiter.since < deadline || (stored && (waiter.durable? || alone?)) }
+          given_up.each(&.finish(false))
         end
       end
 

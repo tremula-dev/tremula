@@ -43,6 +43,9 @@ module TaskHive
       # Without copies elsewhere, a slot has to be loaded from the object store. That is only
       # worth it if its node is gone for more than a moment.
       LOST_MS = 2000
+      # After how many times the failover timeout nobody waits for a silent node any more. A majority
+      # that goes on without this node has said so in the object store long before that.
+      GIVE_UP = 15
       # How often to look in the object store for what silent nodes have left there.
       LOOK_MS = 100
       # How long to try to get a majority.
@@ -50,19 +53,53 @@ module TaskHive
       TICK         = 5.milliseconds
       CALL_TIMEOUT = 1.second
 
+      # When another node was last heard from, not counting the time that this node was held up.
+      class Contact
+        # For how many times the timeout a node is excused completely. This node may have to go
+        # through many replies after a pause.
+        LENIENCE = 5
+
+        def initialize(now : Int64)
+          @at = Atomic(Int64).new(now)
+          @last = Atomic(Int64).new(now)
+        end
+
+        def renew(now : Int64) : Nil
+          @last.max(now)
+          @at.max(now)
+        end
+
+        def silence(now : Int64) : Int64
+          now - @at.get
+        end
+
+        # Has to be called when this node was held up for `gap` until `now`. On a busy machine, that can
+        # happen all the time, and failures have to be noticed there, too. So whoever hasn't been
+        # heard for a while isn't excused completely any more, and `tolerance` of each gap counts.
+        # Whoever was silent before the gap still is.
+        def excuse(now : Int64, gap : Int64, tolerance : Int64, timeout : Int64) : Nil
+          before = now - gap
+          if silence(before) < timeout && before - @last.get < timeout * LENIENCE
+            @at.max(now)
+          else
+            @at.max(Math.min(now, @at.get + Math.max(0_i64, gap - tolerance)))
+          end
+        end
+      end
+
       # The connection to another node, and what is known about it.
       private class Line
         getter node : NodeInfo
         property client : Client?
         # When it last showed that it is alive.
-        getter heard_at : Atomic(Int64)
+        @heard : Contact
         # When it last answered. If it only sends requests itself, it is alive, but of no use.
-        getter answered_at : Atomic(Int64)
+        @answered : Contact
         getter? met = false
         # Whether nothing is running at its address any more.
         property? crashed = false
-        # Whether it can reach the object store.
-        property? healthy = false
+        # Whether it can reach the object store. Nil if that isn't known yet.
+        property healthy : Bool? = nil
         # Until when it lets this node act as a primary.
         getter permit_until = Atomic(Int64).new(0_i64)
         # When this node last gave it a permit.
@@ -78,29 +115,30 @@ module TaskHive
 
         # `patience` is how much longer it may take to answer as long as it is heard, in ms.
         def initialize(@node : NodeInfo, @patience : Int64)
-          @heard_at = Atomic(Int64).new(Cluster.clock)
-          @answered_at = Atomic(Int64).new(Cluster.clock)
+          @heard = Contact.new(Cluster.clock)
+          @answered = Contact.new(Cluster.clock)
         end
 
         def hear : Nil
           @met = true
           @crashed = false
-          @heard_at.max(Cluster.clock)
+          @heard.renew(Cluster.clock)
         end
 
         def answer : Nil
           hear
-          @answered_at.max(Cluster.clock)
+          @answered.renew(Cluster.clock)
         end
 
-        def excuse(now : Int64) : Nil
-          @heard_at.max(now)
-          @answered_at.max(now)
+        # Doesn't hold it against the node that this one was held up.
+        def excuse(now : Int64, gap : Int64, tolerance : Int64, timeout : Int64) : Nil
+          @heard.excuse(now, gap, tolerance, timeout)
+          @answered.excuse(now, gap, tolerance, timeout)
         end
 
         def silence : Int64
           now = Cluster.clock
-          Math.max(now - @heard_at.get, now - @answered_at.get - @patience)
+          Math.max(@heard.silence(now), @answered.silence(now) - @patience)
         end
 
         def nudge : Nil
@@ -170,6 +208,10 @@ module TaskHive
 
       # Where nodes that withdraw say so.
       property store : Storage::SlotStore?
+      # Whether to wait for nodes that have journals (`Settings#recovery_wait`).
+      property? patient = false
+      # After what time without the object store others take over from this node, in ms.
+      property max_outage : Int64 = 1000_i64
       # Called to store everything and call `retire`.
       property on_withdraw : Proc(Nil)?
       # Called again and again while a node is silent.
@@ -329,15 +371,8 @@ module TaskHive
 
       # Gets the manifest of a node that has a newer one.
       private def fetch(client : Client) : Nil
-        bytes, stored = client.call(Wire::Request.new("cluster.manifest"), forwarded: true, timeout: CALL_TIMEOUT).as(Array(Value))
-        learn(Manifest.decode(bytes.as(Bytes)), stored == true)
-      end
-
-      # Takes note of a manifest that was decided.
-      def learn(manifest : Manifest, stored : Bool) : Nil
-        # Once the object store decides, only what is in there counts.
-        sealed = @mutex.synchronize { @vote.sealed? && @vote.epoch == manifest.epoch }
-        @control.install(manifest, stored) if stored || !sealed
+        bytes = client.call(Wire::Request.new("cluster.manifest"), forwarded: true, timeout: CALL_TIMEOUT)
+        @control.install(Manifest.decode(bytes.as(Bytes)))
       end
 
       def answer_ping(request : Wire::Request) : Value
@@ -359,7 +394,7 @@ module TaskHive
           line.granted_at = Cluster.clock
           true
         end
-        Hash(String, Value){"epoch" => current, "permit" => permit, "healthy" => @lease.healthy?, "heard" => heard}
+        Hash(String, Value){"epoch" => current, "permit" => permit, "healthy" => !ailing?, "heard" => heard}
       end
 
       private def check_recipient(request : Wire::Request) : Hash(String, Value)
@@ -374,9 +409,10 @@ module TaskHive
         until @closed
           sleep TICK
           now = Cluster.clock
-          if now - last > Math.max(20, @timeout_ms // 3)
+          tolerance = Math.max(20_i64, @timeout_ms // 3)
+          if now - last > tolerance
             # This node was the one that didn't respond.
-            @lines.each_value(&.excuse(now))
+            @lines.each_value(&.excuse(now, now - last, tolerance, @timeout_ms))
           end
           last = now
           drop_silent
@@ -390,17 +426,21 @@ module TaskHive
           silent = manifest.nodes.keys.select { |id| silent?(id) }.to_set
           # Stopping is of no use to anyone who doesn't know about it.
           next if withdrawn? && !stated? && withdraw?(manifest, me, now)
-          if sealed?(manifest)
+          # It has to give the others the time to object.
+          waits = now < @alone_until && !me.suspended
+          if waits
+            next if withdraw?(manifest, me, now) || !silent.empty?
+          elsif sealed?(manifest)
             # Only the object store can go on from here.
             next arbitrate(manifest, silent, now) unless me.suspended
-          elsif unfinished?(manifest, now)
+          elsif unfinished?(manifest, now) && manifest.voters.count { |id| !silent.includes?(id) } >= majority(manifest.voters)
             next finish
           end
           next if withdraw?(manifest, me, now)
           if me.suspended
             come_back(manifest, now)
-          elsif cut_off?(manifest)
-            step_back
+          elsif relieve(manifest, silent, now)
+            next
           elsif !silent.empty? && now - @checked_at >= LOOK_MS // 10
             @checked_at = now
             take_over(manifest, silent, now) || (contact?(manifest.voters, now) && detour(manifest, silent))
@@ -513,9 +553,12 @@ module TaskHive
         missing = voters.count { |id| silent.includes?(id) }
         rank = voters.reject { |id| silent.includes?(id) }.index(@id) || 0
         return if now - since < (missing + 4) * @timeout_ms + rank * @timeout_ms // 3
+        # A majority would have replaced this node by now, and the object store would say so. If there is
+        # one that can't reach the object store, it can't confirm any durable writes, either.
+        after = manifest.epoch if silent.all? { |id| given_up?(id) }
         act("Deciding without a majority") do
           look(silent)
-          @control.arbitrate do |draft|
+          @control.arbitrate(after: after) do |draft|
             others = silent & draft.nodes.keys.to_set
             suspend(draft, others)
           end
@@ -551,10 +594,19 @@ module TaskHive
         Planner.suspend(draft, silent, @id, claims(draft, silent), stored: retired(draft, silent), gone: gone, idle: idle(silent))
       end
 
-      # The nodes that have stopped, and have nothing that the object store doesn't have.
+      # Whether a node has been silent for so long that the object store has to do without it. What it
+      # has confirmed as durable is there, and before anyone loads its slots, it is kept from adding
+      # anything (`SlotStore#fence`).
+      private def given_up?(id : String) : Bool
+        @lines[id]?.try { |line| line.silence >= @timeout_ms * GIVE_UP } || false
+      end
+
+      # The nodes that nothing is expected from any more: they have stopped, and have nothing that the
+      # object store doesn't have, or have been gone for too long.
       private def retired(manifest : Manifest, silent : Set(String)) : Set(String)
         silent.select do |id|
           node = manifest.nodes[id]? || next false
+          next true if given_up?(id) && !(patient? && node.journal)
           # It can't have done anything after it was suspended.
           last = node.suspended ? node.since - 1 : manifest.epoch
           @withdrawals[id]?.try { |withdrawal| withdrawal.epoch >= last } || false
@@ -578,7 +630,7 @@ module TaskHive
         silent = silent.select { |id| @lines[id]?.try { |line| line.silence >= @timeout_ms * 2 } }.to_set
         return unless Planner.detour(manifest.copy, @id, silent)
         act("Replacing replicas") do
-          @control.update(wait: false) { |draft| draft.voters.includes?(@id) && Planner.detour(draft, @id, silent) }
+          @control.update { |draft| draft.voters.includes?(@id) && Planner.detour(draft, @id, silent) }
           Log.warn { "Node #{@id} can't reach #{silent.join(", ")}, but others can. It uses other replicas" }
         end
       end
@@ -593,20 +645,34 @@ module TaskHive
         act("Finishing a decision") { @control.update { true } }
       end
 
-      # Whether this node can't reach the object store, but most others can.
-      private def cut_off?(manifest : Manifest) : Bool
-        return false unless @lease.ailing?
-        voters = manifest.voters
-        voters.count { |id| @lines[id]?.try { |line| line.healthy? && !silent?(line) } } >= majority(voters)
+      # Whether this node can't reach the object store.
+      private def ailing? : Bool
+        @control.outage >= @max_outage || @lease.ailing?
       end
 
-      # Gives the slots to others while this node still can.
-      private def step_back : Nil
-        act("Stepping back") do
-          @control.update(wait: false) { |draft| Planner.suspend(draft, Set{@id}, @id) }
-          Log.warn { "Node #{@id} can't reach the object store. Others take over" }
+      # Takes over from nodes that respond, but can't reach the object store. They can't make anything
+      # durable. If most nodes can't, that is no reason for a change. Returns whether there are any.
+      private def relieve(manifest : Manifest, silent : Set(String), now : Int64) : Bool
+        voters = manifest.voters
+        ill = voters.select { |id| !silent.includes?(id) && @lines[id]?.try(&.healthy) == false }.to_set
+        return false if ill.empty? || ailing?
+        well = voters.select { |id| id == @id || (!silent.includes?(id) && @lines[id]?.try(&.healthy)) }
+        return false if well.size < majority(voters)
+        since = (@relieving_since ||= now)
+        rank = well.index(@id) || 0
+        return true if now - since < Math.min(rank * TICK.total_milliseconds, @timeout_ms)
+        act("Taking over from #{ill.join(", ")}") do
+          @control.update do |draft|
+            next false unless draft.voters.includes?(@id)
+            Planner.suspend(draft, ill & draft.voters.to_set, @id)
+          end
+          Log.warn { "Nodes #{ill.join(", ")} can't reach the object store. Others take over" }
+          @relieving_since = nil
         end
+        true
       end
+
+      @relieving_since : Int64? = nil
 
       # Whether a node hasn't responded for too long.
       def silent?(id : String) : Bool
@@ -637,7 +703,7 @@ module TaskHive
         return true if now - since < Math.min(rank * TICK.total_milliseconds, @timeout_ms)
         act("Taking over from #{silent.join(", ")}") do
           changed = false
-          @control.update(wait: false) do |draft|
+          @control.update do |draft|
             # Others may have decided that it is this node that doesn't respond.
             next changed = false unless draft.voters.includes?(@id)
             changed = suspend(draft, silent)
@@ -660,15 +726,17 @@ module TaskHive
 
       # Gets its say back once it has been in contact with a majority for a while.
       private def come_back(manifest : Manifest, now : Int64) : Nil
-        return if @lease.ailing?
+        return if ailing?
         voters = manifest.voters
         # They have to reach it, too, or they would soon give it up again.
         known = voters.count { |id| id == @id || @lines[id]?.try(&.reports[@id]?).try { |heard_at| now - heard_at < @timeout_ms } }
         unless voters.empty? || (contact?(voters, now) && known >= majority(voters))
           # A short gap doesn't mean much.
           @connected_since = nil if now - @connected_at >= @timeout_ms
+          come_back_alone if now >= @alone_at && voters.all? { |id| given_up?(id) }
           return
         end
+        @alone_wait = ALONE_WAIT_MS
         @connected_at = now
         since = (@connected_since ||= now)
         return if now - since < @timeout_ms * 4
@@ -684,6 +752,35 @@ module TaskHive
         end
       end
 
+      # How long a node that was replaced waits before it asks again whether the others are still there.
+      ALONE_WAIT_MS =  3_000_i64
+      ALONE_MAX_MS  = 60_000_i64
+      @alone_wait = ALONE_WAIT_MS
+      @alone_at = 0_i64
+      @alone_until = 0_i64
+
+      # Gets its say back when none of the voters responds. That takes nothing from anyone, so nobody has
+      # to agree. If they are still there, they find that in the object store, and give up this node again
+      # at once. If they don't, it can go on without them.
+      private def come_back_alone : Nil
+        @alone_at = Cluster.clock + @alone_wait
+        @alone_wait = Math.min(@alone_wait * 2, ALONE_MAX_MS)
+        act("Coming back alone") do
+          # It isn't known yet when they can see it.
+          @alone_until = Int64::MAX
+          begin
+            @control.change_own do |draft|
+              node = draft.nodes[@id]?
+              next false if node.nil? || !node.suspended
+              draft.nodes[@id] = node.copy_with(suspended: false)
+              true
+            end
+          ensure
+            @alone_until = Cluster.clock + @timeout_ms * GIVE_UP
+          end
+        end
+      end
+
       # Runs the block without holding up the monitor. It may have to wait for the object store.
       private def act(what : String, &block : ->) : Nil
         @busy.set(true)
@@ -695,7 +792,7 @@ module TaskHive
           rescue ex
             Log.warn { "#{what}: #{ex.message}" } if @failures == 0
             @failures += 1
-            @retry_at = Cluster.clock + Math.min(1000, 10 << Math.min(@failures, 7))
+            @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
           ensure
             @busy.set(false)
           end
@@ -812,7 +909,7 @@ module TaskHive
         reply = client.call(request, forwarded: true, timeout: CALL_TIMEOUT).as(Hash(String, Value))
         case reply["status"]
         when "behind"
-          client.call(Council.manifest_request(base, stored: true), forwarded: true, timeout: CALL_TIMEOUT)
+          client.call(Council.manifest_request(base), forwarded: true, timeout: CALL_TIMEOUT)
           reply = client.call(request, forwarded: true, timeout: CALL_TIMEOUT).as(Hash(String, Value))
         when "ahead"
           fetch(client)
@@ -916,12 +1013,16 @@ module TaskHive
       # nobody has permits from one. For that, so many voters have to agree, have withdrawn, or
       # are in `gone`, that the others aren't a majority. Returns what may have been decided
       # already.
-      def seal(base : Manifest, gone : Set(String)) : Manifest?
+      #
+      # With `force`, those that can't be reached count, too. Durable writes are safe even if they are
+      # still active, because these need the object store.
+      def seal(base : Manifest, gone : Set(String), force : Bool = false) : Manifest?
         voters = base.voters
         needed = voters.size - majority(voters) + 1
         distant, near = voters.reject { |id| gone.includes?(id) }.partition { |id| id != @id && silent?(id) }
         withdrawn = distant.compact_map { |id| @withdrawals[id]? }.select { |withdrawal| withdrawal.epoch == base.epoch }
         needed -= voters.count { |id| gone.includes?(id) } + withdrawn.size
+        needed = Math.min(needed, near.size) if force
         accepted = withdrawn.compact_map(&.accepted)
         5.times do |attempt|
           break if near.size < needed
@@ -939,13 +1040,13 @@ module TaskHive
 
       # --- Spreading the word ---
 
-      def self.manifest_request(manifest : Manifest, stored : Bool) : Wire::Request
-        Wire::Request.new("cluster.manifest", value: manifest.encode, opts: Hash(String, Value){"stored" => stored})
+      def self.manifest_request(manifest : Manifest) : Wire::Request
+        Wire::Request.new("cluster.manifest", value: manifest.encode)
       end
 
       # Tells the other nodes about a manifest.
-      def announce(manifest : Manifest, stored : Bool) : Nil
-        request = Council.manifest_request(manifest, stored)
+      def announce(manifest : Manifest) : Nil
+        request = Council.manifest_request(manifest)
         @lines.each_value do |line|
           client = line.client || next
           @lane.start do
