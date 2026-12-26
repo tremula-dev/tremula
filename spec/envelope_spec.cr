@@ -1,10 +1,10 @@
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"
 
-private alias Envelope = TaskHive::Storage::Envelope
-private alias Damaged = TaskHive::Storage::DamagedError
+private alias Envelope = Tremula::Storage::Envelope
+private alias Damaged = Tremula::Storage::DamagedError
 
-describe TaskHive::Storage::Envelope do
+describe Tremula::Storage::Envelope do
   it "gives back what was put in, and its head alone" do
     wrapped = Envelope.wrap("head and body".to_slice, 1, head: 4)
     Envelope.unwrap("x", wrapped, 1..1).should eq "head and body".to_slice
@@ -37,24 +37,24 @@ describe TaskHive::Storage::Envelope do
   end
 
   it "says what to do about a format that this version doesn't know" do
-    expect_raises(TaskHive::Storage::FormatError, /x in the object store has format 3.*Use a newer version/) do
+    expect_raises(Tremula::Storage::FormatError, /x in the object store has format 3.*Use a newer version/) do
       Envelope.unwrap("x", Envelope.wrap("data".to_slice, 3), 1..2)
     end
-    expect_raises(TaskHive::Storage::FormatError, /only knows 2 to 3.*older version of TaskHive that knows both/) do
+    expect_raises(Tremula::Storage::FormatError, /only knows 2 to 3.*older version of Tremula that knows both/) do
       Envelope.unwrap("x", Envelope.wrap("data".to_slice, 1), 2..3)
     end
   end
 end
 
-describe TaskHive::Storage::ObjectStorage do
+describe Tremula::Storage::ObjectStorage do
   it "reads something again if it was damaged on the way" do
     memory = ObjectStore::MemoryObjectStore.new
-    storage = TaskHive::Storage::ObjectStorage.new(FlakyStore.new(memory, wrong: 1))
+    storage = Tremula::Storage::ObjectStorage.new(FlakyStore.new(memory, wrong: 1))
     storage.create("a", "data".to_slice)
     storage.get?("a").should eq "data".to_slice
     storage.damaged.should eq 0
 
-    storage = TaskHive::Storage::ObjectStorage.new(FlakyStore.new(memory, wrong: 2))
+    storage = Tremula::Storage::ObjectStorage.new(FlakyStore.new(memory, wrong: 2))
     expect_raises(Damaged) { storage.get?("a") }
     storage.damaged.should eq 1
     storage.outage.should eq Time::Span.zero
@@ -64,7 +64,7 @@ end
 describe "Requests to the object store that hang" do
   it "are sent again" do
     store = HangingStore.new(ObjectStore::MemoryObjectStore.new)
-    storage = TaskHive::Storage::ObjectStorage.new(store)
+    storage = Tremula::Storage::ObjectStorage.new(store)
     storage.create("a", "1".to_slice).should be_true
     storage.repeated_requests.should eq 0
 
@@ -90,7 +90,7 @@ describe "Requests to the object store that hang" do
 
   it "can fail once without that being the result" do
     store = HangingStore.new(ObjectStore::MemoryObjectStore.new)
-    storage = TaskHive::Storage::ObjectStorage.new(store)
+    storage = Tremula::Storage::ObjectStorage.new(store)
     store.hang = 1
     store.fail = 1
     # The second one fails, and the third works.

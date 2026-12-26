@@ -1,0 +1,40 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "tremula.fullname" . }}
+  labels:
+    {{- include "tremula.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "tremula.selector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    # The other nodes and the helm test pod.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "tremula.selector" . | nindent 14 }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "tremula.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: test
+      ports:
+        - port: tremula
+    - ports:
+        - port: tremula
+      {{- with .Values.networkPolicy.clients }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if or .Values.networkPolicy.monitoring .Values.metrics.serviceMonitor.enabled }}
+    - ports:
+        - port: admin
+      {{- with .Values.networkPolicy.monitoring }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
+{{- end }}

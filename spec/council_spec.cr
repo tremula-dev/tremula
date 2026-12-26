@@ -1,18 +1,18 @@
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"
 
-private alias Ballot = TaskHive::Cluster::Ballot
-private alias Vote = TaskHive::Cluster::Vote
-private alias Manifest = TaskHive::Cluster::Manifest
+private alias Ballot = Tremula::Cluster::Ballot
+private alias Vote = Tremula::Cluster::Vote
+private alias Manifest = Tremula::Cluster::Manifest
 
 private def proposal(author : String, epoch : Int64 = 2_i64) : Manifest
   Manifest.new(
-    slots: [TaskHive::Cluster::Assignment.new], replication_factor: 2, default_depth: 1, lease_ttl_ms: 1000_i64,
+    slots: [Tremula::Cluster::Assignment.new], replication_factor: 2, default_depth: 1, lease_ttl_ms: 1000_i64,
     rules: Hash(String, Int32).new, secret: "s", epoch: epoch, author: author
   )
 end
 
-describe TaskHive::Cluster::Vote do
+describe Tremula::Cluster::Vote do
   it "keeps its promises" do
     vote = Vote.new
     vote.turn_to(2_i64)
@@ -126,28 +126,28 @@ describe TaskHive::Cluster::Vote do
   end
 end
 
-describe TaskHive::Cluster::Council do
+describe Tremula::Cluster::Council do
   it "knows who loses something by a change without having asked for it" do
     current = proposal("x", 1_i64)
-    {"a", "b"}.each { |id| current.nodes[id] = TaskHive::Cluster::NodeInfo.new(id, id, "localhost", 1) }
+    {"a", "b"}.each { |id| current.nodes[id] = Tremula::Cluster::NodeInfo.new(id, id, "localhost", 1) }
     current.slots[0].reload("a")
 
     draft = current.copy
     draft.slots[0].reload("b")
-    TaskHive::Cluster::Council.replaced(current, draft).should eq Set{"a"}
+    Tremula::Cluster::Council.replaced(current, draft).should eq Set{"a"}
     draft.proposer = "a"
-    TaskHive::Cluster::Council.replaced(current, draft).should be_empty
+    Tremula::Cluster::Council.replaced(current, draft).should be_empty
 
     draft = current.copy
     draft.nodes["b"] = draft.nodes["b"].copy_with(suspended: true)
-    TaskHive::Cluster::Council.replaced(current, draft).should eq Set{"b"}
+    Tremula::Cluster::Council.replaced(current, draft).should eq Set{"b"}
   end
 end
 
-describe TaskHive::Cluster::Manifest do
+describe Tremula::Cluster::Manifest do
   it "keeps everything when it is stored" do
     manifest = proposal("x")
-    manifest.nodes["a"] = TaskHive::Cluster::NodeInfo.new("a", "a", "localhost", 1, suspended: true)
+    manifest.nodes["a"] = Tremula::Cluster::NodeInfo.new("a", "a", "localhost", 1, suspended: true)
     manifest.slots[0].reload("a")
     manifest.slots[0].learners << "b"
     manifest.slots[0].backups << "b"
@@ -161,11 +161,11 @@ describe TaskHive::Cluster::Manifest do
   end
 end
 
-describe TaskHive::Cluster::Council::Contact do
+describe Tremula::Cluster::Council::Contact do
   # How long a node counts as silent that was last heard `before` ms before this one was held up
   # `times` times in a row, each time for `gap` ms.
   silence = ->(before : Int64, gap : Int64, times : Int32) do
-    contact = TaskHive::Cluster::Council::Contact.new(0_i64)
+    contact = Tremula::Cluster::Council::Contact.new(0_i64)
     now = before
     times.times do
       now += gap
@@ -190,12 +190,75 @@ describe TaskHive::Cluster::Council::Contact do
   end
 
   it "starts over when the node is heard again" do
-    contact = TaskHive::Cluster::Council::Contact.new(0_i64)
+    contact = Tremula::Cluster::Council::Contact.new(0_i64)
     contact.excuse(5000_i64, 4000_i64, tolerance: 20_i64, timeout: 60_i64)
     contact.silence(5000_i64).should eq 1020
     contact.renew(5001_i64)
     contact.silence(5011_i64).should eq 10
     contact.excuse(5050_i64, 39_i64, tolerance: 20_i64, timeout: 60_i64)
     contact.silence(5050_i64).should eq 0
+  end
+end
+
+describe Tremula::Cluster::Council::Report do
+  it "doesn't take the silence of the reporter for that of the node it was about" do
+    report = Tremula::Cluster::Council::Report.new(20_i64, 1_000_i64)
+    report.silent?(1_020_i64, 100_i64, 33_i64).should be_false
+    # Nothing new has arrived since then, or this node was held up.
+    report.silent?(1_500_i64, 100_i64, 33_i64).should be_false
+    # It isn't certain either that the node is still heard.
+    report.recent?(1_079_i64, 100_i64).should be_true
+    report.recent?(1_080_i64, 100_i64).should be_false
+  end
+
+  it "counts the time until the next report" do
+    report = Tremula::Cluster::Council::Report.new(80_i64, 1_000_i64)
+    report.silent?(1_019_i64, 100_i64, 33_i64).should be_false
+    report.silent?(1_020_i64, 100_i64, 33_i64).should be_true
+    gone = Tremula::Cluster::Council::Report.new(nil, 1_000_i64)
+    gone.silent?(1_000_i64, 100_i64, 33_i64).should be_true
+    gone.recent?(1_000_i64, 100_i64).should be_false
+  end
+end
+
+describe "Council silent_for_most? with quiet reporter" do
+  it "does not count a stale report from a quiet reporter as silence, and never reports negative silence" do
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    manifest = Manifest.new(
+      slots: [Tremula::Cluster::Assignment.new], replication_factor: 2, default_depth: 1, lease_ttl_ms: 10_000_i64,
+      rules: Hash(String, Int32).new, secret: "s", epoch: 1_i64, author: "a", failover_ms: 120_i64
+    )
+    {"a", "b", "c"}.each { |id| manifest.nodes[id] = Tremula::Cluster::NodeInfo.new(id, id, "127.0.0.1", 1) }
+    control = Tremula::Cluster::Control.new(storage, manifest)
+    lease = Tremula::Cluster::Lease.new(storage, "a", 10_000_i64)
+    peers = Tremula::Cluster::PeerPool.new("s", false)
+    lane = Tremula::Cluster::Background::Lane.new("test")
+    council = Tremula::Cluster::Council.new("a", control, lease, peers, lane)
+    begin
+      line_b = council.@lines["b"]
+      line_c = council.@lines["c"]
+      line_b.hear
+      line_c.answer
+      sleep 130.milliseconds
+      now = Tremula::Cluster.clock
+      line_c.answer
+      # Simulate b being silent locally (> 120 ms), while c reported b was heard 10 ms ago at `now - 200` (c went quiet since).
+      line_c.reports["b"] = Tremula::Cluster::Council::Report.new(10_i64, now - 200)
+
+      # With @report_validity = failover_ms // 3 = 40 ms, 10 + min(200, 40) = 50 < 120, so c's stale report is not silent.
+      council.silent_for_most?(manifest.voters, "b", now).should be_false
+
+      # If c freshly reported b as silent 100 ms ago 25 ms ago, 100 + 25 >= 120, so majority agrees b is silent.
+      line_c.reports["b"] = Tremula::Cluster::Council::Report.new(100_i64, now - 25)
+      council.silent_for_most?(manifest.voters, "b", now).should be_true
+
+      # Even if `heard` is renewed slightly ahead of clock read, silence clamps to >= 0 (never -1).
+      line_c.@heard.renew(Tremula::Cluster.clock + 50)
+      line_c.@answered.renew(Tremula::Cluster.clock + 50)
+      line_c.silence.should eq 0_i64
+    ensure
+      council.close
+      peers.close_all
+    end
   end
 end

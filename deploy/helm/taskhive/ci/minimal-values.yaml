@@ -1,6 +1,0 @@
-image:
-  repository: example.com/taskhive
-store:
-  uri: s3://bucket/prefix
-acl:
-  existingSecret: tokens

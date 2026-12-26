@@ -1,6 +1,6 @@
-# TaskHive wire protocol
+# Tremula wire protocol
 
-This document defines the protocol between TaskHive clients and servers. It is meant to be
+This document defines the protocol between Tremula clients and servers. It is meant to be
 enough to write a client without reading the server's source. `spec/protocol_spec.cr` checks
 the operation tables and the test vectors below against the implementation.
 
@@ -224,7 +224,7 @@ given a `token`:
 
 | Key | Meaning |
 |---|---|
-| `server`, `version` | `"taskhive"` and the server's version |
+| `server`, `version` | `"tremula"` and the server's version |
 | `wire_version` | `1` |
 | `encoding` | `"cbor"` |
 | `max_frame_bytes` | the payload limit after authentication |
@@ -607,13 +607,13 @@ and nobody waits.
 
 ## Compatibility
 
-TaskHive hasn't been released, so anything here can still change without notice.
+Tremula hasn't been released, so anything here can still change without notice.
 
 Clients must ignore map keys they don't know.
 
 ### Versions
 
-What nodes store and what they tell each other has a *format*, a number that every version of TaskHive
+What nodes store and what they tell each other has a *format*, a number that every version of Tremula
 can increase. This is what makes it possible to replace the nodes of a running cluster one by one:
 
 - The manifest has the format that the cluster uses, and for each node those that it knows. A node that
@@ -625,7 +625,7 @@ can increase. This is what makes it possible to replace the nodes of a running c
 
 Anything that an older version would misunderstand needs a new format: another meaning of something stored,
 new write operations, or new fields that must not be ignored. A version knows all formats that it can read. If one is
-too old, `taskhive backup` and `taskhive restore` of a version in between bring the data into a newer one.
+too old, `tremula backup` and `tremula restore` of a version in between bring the data into a newer one.
 
 ### Objects
 
@@ -633,7 +633,7 @@ Everything in the object store starts with 20 bytes:
 
 | Bytes | Meaning |
 |---|---|
-| 0-3 | `TKHV` |
+| 0-3 | `TRML` |
 | 4-5 | the format |
 | 6-7 | 0 |
 | 8-11 | the size of the head. That is a part at the start of the data that can be read without the rest |

@@ -1,0 +1,14 @@
+Tremula runs with {{ .Values.replicaCount }} nodes on {{ .Values.store.uri }}.
+
+Clients connect to {{ include "tremula.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}{{ if .Values.tls.enabled }} with TLS{{ end }}.
+
+  helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+  kubectl exec --namespace {{ .Release.Namespace }} -it {{ include "tremula.fullname" . }}-0 -- tremula shell
+{{- if not (include "tremula.aclSecret" .) }}
+
+WARNING: Everybody who can reach the pods can read and write everything.
+{{- end }}
+{{- if not .Values.backup.enabled }}
+
+There are no backups. If someone deletes data by mistake, it is gone. See backup.enabled.
+{{- end }}

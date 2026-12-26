@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "tremula.fullname" . }}-test
+  labels:
+    {{- include "tremula.commonLabels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "tremula.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  securityContext:
+    {{- include "tremula.podSecurity" . | nindent 4 }}
+  containers:
+    - name: test
+      image: {{ include "tremula.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      args:
+        - shell
+        - --host={{ include "tremula.fullname" . }}.{{ .Release.Namespace }}.svc
+        - --port={{ .Values.service.port }}
+        {{- if .Values.tls.enabled }}
+        - --tls-ca=/etc/tremula/tls/ca.crt
+        {{- end }}
+        # This works without a token.
+        - --execute=ping
+      securityContext:
+        {{- include "tremula.containerSecurity" . | nindent 8 }}
+      {{- if .Values.tls.enabled }}
+      volumeMounts:
+        - name: tls
+          mountPath: /etc/tremula/tls
+          readOnly: true
+  volumes:
+    - name: tls
+      secret:
+        secretName: {{ .Values.tls.existingSecret }}
+        items:
+          - key: ca.crt
+            path: ca.crt
+      {{- end }}

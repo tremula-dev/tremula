@@ -1,28 +1,28 @@
 require "file_utils"
 require "./cluster_helper"
-require "../src/taskhive/backup_command"
+require "../src/tremula/backup_command"
 
-private alias Backup = TaskHive::Storage::Backup
-private alias ObjectStorage = TaskHive::Storage::ObjectStorage
+private alias Backup = Tremula::Storage::Backup
+private alias ObjectStorage = Tremula::Storage::ObjectStorage
 
 private def memory : ObjectStorage
   ObjectStorage.new(ObjectStore::MemoryObjectStore.new, label: "memory")
 end
 
-private def fill(client : TaskHive::Client) : Nil
-  30.times { |i| client.set("k#{i}", options(number: i.to_i64, list: [1_i64, "x"] of TaskHive::Value)) }
+private def fill(client : Tremula::Client) : Nil
+  30.times { |i| client.set("k#{i}", options(number: i.to_i64, list: [1_i64, "x"] of Tremula::Value)) }
   50.times { |i| client.set("sessions.s#{i}", options(user: "u#{i}"), ttl_ms: 600_000_i64) }
   client.stream_add("log", "hello")
   client.stream_group_create("log", "g", "0-0")
   client.zset_add("rank", "p1", 99.5)
-  client.set_add("set", ["a", "b"] of TaskHive::Value)
+  client.set_add("set", ["a", "b"] of Tremula::Value)
   client.bit_set("bits", 9_i64, 1_i64)
   client.index_create("by_user", "sessions", "user")
 end
 
-private def check(client : TaskHive::Client) : Nil
+private def check(client : Tremula::Client) : Nil
   30.times { |i| client.get("k#{i}").should eq({"number" => i, "list" => [1, "x"]}) }
-  client.get("sessions").as(Hash(String, TaskHive::Value)).size.should eq 50
+  client.get("sessions").as(Hash(String, Tremula::Value)).size.should eq 50
   50.times do |i|
     client.get("sessions.s#{i}.user").should eq "u#{i}"
     client.pttl("sessions.s#{i}").should be_close(590_000, 10_000)
@@ -38,14 +38,14 @@ end
 
 # Runs a node on `storage` until the block returns.
 private def with_node(storage : ObjectStorage, &)
-  settings = TaskHive::Cluster::Settings.new
+  settings = Tremula::Cluster::Settings.new
   settings.poll_interval = 50.milliseconds
   settings.write_consistency = "eventual"
-  server = TaskHive::Server.new(port: 0, storage: storage, settings: settings, workers: 2)
+  server = Tremula::Server.new(port: 0, storage: storage, settings: settings, workers: 2)
   spawn server.start
   begin
     eventually { server.cluster.not_nil!.ready? }
-    client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+    client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
     yield client, server.cluster.not_nil!
     client.close
   ensure
@@ -60,7 +60,7 @@ describe Backup do
       fill(client)
       client.save
       client.set("k3", 1_i64)
-      client.set("k3", options(number: 3_i64, list: [1_i64, "x"] of TaskHive::Value), consistency: "durable")
+      client.set("k3", options(number: 3_i64, list: [1_i64, "x"] of Tremula::Value), consistency: "durable")
       target = memory
       info = Backup.new(target).create(ObjectStorage.new(cluster.store))
       # This isn't part of it.
@@ -120,8 +120,8 @@ describe Backup do
       info = Backup.new(target).create(ObjectStorage.new(cluster.store))
       Backup.new(target).restore(info, into).format.should eq 2
       into.formats = 2..2
-      TaskHive::Cluster::Control.latest(into).not_nil!.format.should eq 2
-      TaskHive::Storage::SlotStore.new(into).recover((0...16).to_set).size.should eq 16
+      Tremula::Cluster::Control.latest(into).not_nil!.format.should eq 2
+      Tremula::Storage::SlotStore.new(into).recover((0...16).to_set).size.should eq 16
     end
   end
 
@@ -134,7 +134,7 @@ describe Backup do
       into = memory
       expect_raises(ArgumentError, /number can't be divided, because it isn't a map/) { Backup.new(target).restore(info, into, default_depth: 2) }
       # That didn't make a cluster.
-      TaskHive::Cluster::Control.latest(into).should be_nil
+      Tremula::Cluster::Control.latest(into).should be_nil
 
       client.set("number", options(), consistency: "durable")
       info = Backup.new(target).create(ObjectStorage.new(cluster.store), "empty")
@@ -165,12 +165,12 @@ describe Backup do
 
       name = store.list("backup/good/slots/").first
       store.put(name, store.get(name)[0...-1])
-      expect_raises(TaskHive::Storage::DamagedError) { backups.verify(info) }
-      expect_raises(TaskHive::Storage::DamagedError) { backups.restore(info, memory) }
+      expect_raises(Tremula::Storage::DamagedError) { backups.verify(info) }
+      expect_raises(Tremula::Storage::DamagedError) { backups.restore(info, memory) }
 
       snapshot = cluster.store.list("snap/").first
       cluster.store.put(snapshot, cluster.store.get(snapshot)[0...-1])
-      expect_raises(TaskHive::Storage::DamagedError, /would not be complete/) { backups.create(ObjectStorage.new(cluster.store), "bad") }
+      expect_raises(Tremula::Storage::DamagedError, /would not be complete/) { backups.create(ObjectStorage.new(cluster.store), "bad") }
       partial = backups.create(ObjectStorage.new(cluster.store), "partial", skip_damaged: true)
       partial.skipped.should eq [snapshot.split('/')[1].to_i]
       into = memory
@@ -185,7 +185,7 @@ describe Backup do
       fill(client)
       client.save
       # Only in segments.
-      30.times { |i| client.set("k#{i}", options(number: i.to_i64, list: [1_i64, "x"] of TaskHive::Value), consistency: "durable") }
+      30.times { |i| client.set("k#{i}", options(number: i.to_i64, list: [1_i64, "x"] of Tremula::Value), consistency: "durable") }
       source = ObjectStorage.new(cluster.store)
       backups = Backup.new(memory)
       damage = ->(prefix : String, position : Int32) do
@@ -201,7 +201,7 @@ describe Backup do
       # The end of the snapshots, and the start of the segments, so that nobody can tell what they have.
       damage.call("snap/", -1)
       damage.call("log/", 30)
-      expect_raises(TaskHive::Storage::DamagedError) { backups.create(source, "bad") }
+      expect_raises(Tremula::Storage::DamagedError) { backups.create(source, "bad") }
 
       client.save(all: true).should eq 16
       backups.verify(backups.create(source, "good"))
@@ -238,14 +238,39 @@ describe Backup do
       expect_raises(ArgumentError) { backups.prune(0) }
     end
   end
+
+  it "allows retrying an interrupted custom backup and does not let partial backups evict full ones" do
+    with_cluster(1) do |cluster|
+      client = cluster.client(cluster.servers[0])
+      client.set("k", 1_i64, consistency: "durable")
+      client.save
+      source, target = ObjectStorage.new(cluster.store), memory
+      backups = Backup.new(target)
+
+      # Simulate an interrupted backup with custom name "custom" (slot written, no index).
+      target.create("backup/custom/slots/000000", "partial".to_slice)
+      backups.create(source, "custom").name.should eq "custom"
+      backups.verify(backups.info("custom"))
+
+      # Create two newer partial backups with damaged slot skipped; pruning with keep=1 must keep "custom".
+      snapshot = cluster.store.list("snap/").first
+      cluster.store.put(snapshot, cluster.store.get(snapshot)[0...-1])
+      sleep 5.milliseconds
+      backups.create(source, "partial-1", skip_damaged: true).skipped.should_not be_empty
+      sleep 5.milliseconds
+      backups.create(source, "partial-2", skip_damaged: true).skipped.should_not be_empty
+      backups.prune(1)
+      backups.list.map(&.name).should contain("custom")
+    end
+  end
 end
 
-describe TaskHive::BackupCommand do
+describe Tremula::BackupCommand do
   it "backs up and restores" do
-    directory = File.tempname("taskhive", "backup")
+    directory = File.tempname("tremula", "backup")
     Dir.mkdir(directory)
     begin
-      run = ->(command : String, arguments : Array(String)) { String.build { |io| TaskHive::BackupCommand.run(command, arguments, io) } }
+      run = ->(command : String, arguments : Array(String)) { String.build { |io| Tremula::BackupCommand.run(command, arguments, io) } }
       store, backups = "file://#{directory}/store", "file://#{directory}/backups"
       with_node(ObjectStorage.open(store)) { |client, _| fill(client) }
       run.call("backup", ["--store=#{store}", "--to=#{backups}", "--name=one"]).should match(/^one  .* of 256 slots in use$/)
@@ -255,8 +280,8 @@ describe TaskHive::BackupCommand do
       run.call("restore", ["--from=#{backups}", "--store=file://#{directory}/new", "--slots=8", "--shard-depth=sessions=2"]).should contain "into 8 slots"
       with_node(ObjectStorage.open("file://#{directory}/new")) { |client, _| check(client) }
 
-      expect_raises(TaskHive::BackupCommand::Usage, /--to is missing/) { run.call("backup", ["--store=#{store}"]) }
-      expect_raises(TaskHive::BackupCommand::Usage, /Unknown argument --what/) { run.call("restore", ["--what"]) }
+      expect_raises(Tremula::BackupCommand::Usage, /--to is missing/) { run.call("backup", ["--store=#{store}"]) }
+      expect_raises(Tremula::BackupCommand::Usage, /Unknown argument --what/) { run.call("restore", ["--what"]) }
     ensure
       FileUtils.rm_rf(directory)
     end

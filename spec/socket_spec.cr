@@ -27,7 +27,7 @@ describe "Sockets" do
       sleep 50.milliseconds
 
       written = Channel(Exception?).new(1)
-      TaskHive::Cluster::Background.start do
+      Tremula::Cluster::Background.start do
         # More than fits into the buffers of the system.
         near.write(Bytes.new(BYTES, 1_u8))
         near.flush
@@ -53,7 +53,7 @@ describe "Sockets" do
       sleep 50.milliseconds
       near.write_timeout = 200.milliseconds
       result = Channel(Exception?).new(1)
-      TaskHive::Cluster::Background.start do
+      Tremula::Cluster::Background.start do
         near.write(Bytes.new(BYTES, 1_u8))
         near.flush
         result.send(nil)

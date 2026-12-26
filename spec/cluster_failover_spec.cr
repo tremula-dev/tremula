@@ -11,7 +11,7 @@ private class Load
   @mutex = Mutex.new
   @fibers : Int32
 
-  def initialize(@fibers : Int32 = 16, &@incr : String -> TaskHive::Value)
+  def initialize(@fibers : Int32 = 16, &@incr : String -> Tremula::Value)
     @fibers.times { |i| spawn { run(i) } }
   end
 
@@ -52,7 +52,7 @@ private class Load
     @fibers.times { @done.receive }
   end
 
-  def check(client : TaskHive::Client) : Nil
+  def check(client : Tremula::Client) : Nil
     @errors.should be_empty
     @counts.should_not be_empty
     @counts.each { |key, count| client.get(key, consistency: "primary").should eq count }
@@ -61,7 +61,7 @@ end
 
 private def under_load(cluster : TestCluster, & : Load ->) : Nil
   client = cluster.client(cluster.servers[0])
-  load = Load.new { |key| client.incr(key).as(TaskHive::Value) }
+  load = Load.new { |key| client.incr(key).as(Tremula::Value) }
   sleep 200.milliseconds
   yield load
   load.stop
@@ -86,7 +86,7 @@ describe "Failover" do
 
   it "replaces nobody without the object store" do
     with_cluster(3, lease_ttl: 10.seconds) do |cluster|
-      under_load(cluster) do |load|
+      under_load(cluster) do |_|
         epoch = cluster.manifest.epoch
         cluster.without_store do
           cluster.servers[1].abort
@@ -185,8 +185,8 @@ describe "Failover" do
 
   it "doesn't let clients of a cluster wait for a node that fails" do
     with_cluster(3, lease_ttl: 10.seconds) do |cluster|
-      smart = TaskHive::ClusterClient.new(cluster.servers.map { |server| {"127.0.0.1", server.port.not_nil!} })
-      load = Load.new { |key| smart.incr(key).as(TaskHive::Value) }
+      smart = Tremula::ClusterClient.new(cluster.servers.map { |server| {"127.0.0.1", server.port.not_nil!} })
+      load = Load.new { |key| smart.incr(key).as(Tremula::Value) }
       sleep 200.milliseconds
       load.longest_wait(700.milliseconds) { cluster.servers[1].abort }.should be < 700
       load.stop
@@ -201,14 +201,14 @@ describe "Failover" do
       voter.manifest.failover_ms.should eq 60
       epoch = voter.manifest.epoch + 1
       round = 1_000_000_i64
-      ask = ->(op : String, value : TaskHive::Value) do
+      ask = ->(op : String, value : Tremula::Value) do
         opts = options(to: voter.id, epoch: epoch)
-        opts["ballot"] = TaskHive::Cluster::Ballot.new(round, "test").to_value
-        voter.execute(TaskHive::Wire::Request.new(op, value: value, opts: opts), forwarded: true).as(Hash(String, TaskHive::Value))["status"]
+        opts["ballot"] = Tremula::Cluster::Ballot.new(round, "test").to_value
+        voter.execute(Tremula::Wire::Request.new(op, value: value, opts: opts), forwarded: true).as(Hash(String, Tremula::Value))["status"]
       end
       ping = -> do
-        request = TaskHive::Wire::Request.new("cluster.ping", opts: options(from: primary.id, to: voter.id, epoch: epoch - 1, settled: 0_i64, permit: true, heard: Hash(String, TaskHive::Value).new))
-        voter.execute(request, forwarded: true).as(Hash(String, TaskHive::Value))["permit"]
+        request = Tremula::Wire::Request.new("cluster.ping", opts: options(from: primary.id, to: voter.id, epoch: epoch - 1, settled: 0_i64, permit: true, heard: Hash(String, Tremula::Value).new))
+        voter.execute(request, forwarded: true).as(Hash(String, Tremula::Value))["permit"]
       end
 
       draft = voter.manifest.copy
@@ -256,7 +256,7 @@ describe "Failover" do
         council = node.@council
         council.@mutex.synchronize do
           council.@vote.turn_to(epoch)
-          council.@vote.accept(TaskHive::Cluster::Ballot.new(1_000_i64, voter.id), draft).should be_true
+          council.@vote.accept(Tremula::Cluster::Ballot.new(1_000_i64, voter.id), draft).should be_true
           council.@vote.shun([primary.id])
         end
       end
@@ -281,21 +281,21 @@ describe "Failover" do
       client.incr(path).should eq 2
 
       # Whatever it was still writing would fail.
-      storage = TaskHive::Storage::ObjectStorage.new(cluster.store)
-      store = TaskHive::Storage::SlotStore.new(storage)
+      storage = Tremula::Storage::ObjectStorage.new(cluster.store)
+      store = Tremula::Storage::SlotStore.new(storage)
       last = store.last_segment(lost)
-      store.write_segment(lost, last, [] of TaskHive::Storage::SlotStore::Section).should be_false
+      store.write_segment(lost, last, [] of Tremula::Storage::SlotStore::Section).should be_false
       storage.get?(storage.list("log/#{lost}/").last).not_nil!.size.should be < 30
     end
   end
 
   it "only trusts a backup that has heard from the primary in this term" do
-    budget = TaskHive::Cluster::LogBudget.new
-    engine = TaskHive::Engine.new
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    slot = TaskHive::Cluster::Slot.new(engine.shards[0], dispatcher, budget, -> { true })
-    upstream = TaskHive::Cluster::Upstream.new("a")
-    none = [] of TaskHive::Cluster::Entry
+    budget = Tremula::Cluster::LogBudget.new
+    engine = Tremula::Engine.new
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    slot = Tremula::Cluster::Slot.new(engine.shards[0], dispatcher, budget, -> { true })
+    upstream = Tremula::Cluster::Upstream.new("a")
+    none = [] of Tremula::Cluster::Entry
     slot.follow(3_i64)
     slot.vouches?(3_i64).should be_false
     slot.append(upstream, 3_i64, 7_i64, 2_i64, 7_i64, none)[0].should eq "mismatch"
@@ -310,11 +310,11 @@ describe "Failover" do
   end
 
   it "only trusts a backup that has everything from before it became one" do
-    engine = TaskHive::Engine.new
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    slot = TaskHive::Cluster::Slot.new(engine.shards[0], dispatcher, TaskHive::Cluster::LogBudget.new, -> { true })
-    upstream = TaskHive::Cluster::Upstream.new("a")
-    writes = (1_i64..3_i64).map { |seq| TaskHive::Cluster::Entry.new(seq, 1_i64, Time.utc, TaskHive::Wire::Codec.encode_request(TaskHive::Wire::Request.new("incr", "n"))) }
+    engine = Tremula::Engine.new
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    slot = Tremula::Cluster::Slot.new(engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
+    upstream = Tremula::Cluster::Upstream.new("a")
+    writes = (1_i64..3_i64).map { |seq| Tremula::Cluster::Entry.new(seq, 1_i64, Time.utc, Tremula::Wire::Codec.encode_request(Tremula::Wire::Request.new("incr", "n"))) }
     slot.follow(1_i64)
     slot.append(upstream, 1_i64, 0_i64, 0_i64, 0_i64, writes[0, 1], committed: 1_i64, epoch: 5_i64)[0].should eq "ok"
     slot.vouches?(1_i64, 5_i64).should be_true
@@ -327,11 +327,11 @@ describe "Failover" do
   end
 
   it "doesn't go back to an earlier state that arrives late" do
-    engine = TaskHive::Engine.new
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    slot = TaskHive::Cluster::Slot.new(engine.shards[0], dispatcher, TaskHive::Cluster::LogBudget.new, -> { true })
-    upstream = TaskHive::Cluster::Upstream.new("a")
-    writes = (1_i64..3_i64).map { |seq| TaskHive::Cluster::Entry.new(seq, 1_i64, Time.utc, TaskHive::Wire::Codec.encode_request(TaskHive::Wire::Request.new("incr", "n"))) }
+    engine = Tremula::Engine.new
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    slot = Tremula::Cluster::Slot.new(engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
+    upstream = Tremula::Cluster::Upstream.new("a")
+    writes = (1_i64..3_i64).map { |seq| Tremula::Cluster::Entry.new(seq, 1_i64, Time.utc, Tremula::Wire::Codec.encode_request(Tremula::Wire::Request.new("incr", "n"))) }
     loaded = [] of String
     slot.follow(1_i64)
     slot.append(upstream, 1_i64, 0_i64, 0_i64, 0_i64, writes)[0].should eq "ok"
@@ -347,14 +347,14 @@ describe "Failover" do
   end
 
   it "doesn't take a replica that had to start over for one that has everything" do
-    engine = TaskHive::Engine.new
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    primary = TaskHive::Cluster::Slot.new(engine.shards[0], dispatcher, TaskHive::Cluster::LogBudget.new, -> { true })
+    engine = Tremula::Engine.new
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    primary = Tremula::Cluster::Slot.new(engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
     primary.start_loading(1_i64)
     primary.finish_loading(1_i64) { 0_i64 }
     nobody = Array(String).new
     primary.replicas(nobody, ["r"], held_since: {"r" => 5_i64})
-    primary.write(TaskHive::Wire::Request.new("set", "a", 1_i64), Time.utc)
+    primary.write(Tremula::Wire::Request.new("set", "a", 1_i64), Time.utc)
 
     # It is dropped and added again while its confirmation is on the way.
     primary.replicas(nobody, ["r"], held_since: {"r" => 7_i64})
@@ -371,11 +371,11 @@ describe "Failover" do
   end
 
   it "accepts nothing that is meant for a copy it has dropped" do
-    engine = TaskHive::Engine.new
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    slot = TaskHive::Cluster::Slot.new(engine.shards[0], dispatcher, TaskHive::Cluster::LogBudget.new, -> { true })
-    upstream = TaskHive::Cluster::Upstream.new("a")
-    none = [] of TaskHive::Cluster::Entry
+    engine = Tremula::Engine.new
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    slot = Tremula::Cluster::Slot.new(engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
+    upstream = Tremula::Cluster::Upstream.new("a")
+    none = [] of Tremula::Cluster::Entry
     slot.follow(1_i64, 5_i64)
     slot.append(upstream, 1_i64, 0_i64, 0_i64, 0_i64, none, since: 5_i64)[0].should eq "ok"
     slot.leave

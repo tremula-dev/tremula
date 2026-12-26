@@ -1,5 +1,5 @@
 # The load generator for kubernetes.sh. Built from the root of the repository, like the image itself.
-ARG IMAGE=taskhive:test
+ARG IMAGE=tremula:test
 FROM crystallang/crystal:1.22.3 AS build
 WORKDIR /src
 COPY shard.yml shard.lock ./

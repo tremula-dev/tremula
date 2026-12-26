@@ -1,35 +1,35 @@
 require "file_utils"
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"
 
-private alias Request = TaskHive::Wire::Request
-private alias Entry = TaskHive::Cluster::Entry
-private alias WriteId = TaskHive::Cluster::WriteId
-private alias Lineage = TaskHive::Cluster::Lineage
-private alias NumberSet = TaskHive::Cluster::WriteHistory::NumberSet
+private alias Request = Tremula::Wire::Request
+private alias Entry = Tremula::Cluster::Entry
+private alias WriteId = Tremula::Cluster::WriteId
+private alias Lineage = Tremula::Cluster::Lineage
+private alias NumberSet = Tremula::Cluster::WriteHistory::NumberSet
 
-private def array(*items) : TaskHive::Value
-  items.to_a.map(&.as(TaskHive::Value)).as(TaskHive::Value)
+private def array(*items) : Tremula::Value
+  items.to_a.map(&.as(Tremula::Value)).as(Tremula::Value)
 end
 
-private def map(**pairs) : Hash(String, TaskHive::Value)
-  result = Hash(String, TaskHive::Value).new
+private def map(**pairs) : Hash(String, Tremula::Value)
+  result = Hash(String, Tremula::Value).new
   pairs.each { |key, value| result[key.to_s] = value }
   result
 end
 
 # A copy of the only slot of an engine, without a node around it.
 private class Copy
-  getter slot : TaskHive::Cluster::Slot
-  getter engine : TaskHive::Engine
-  getter lost = Array(TaskHive::Cluster::LostWrites).new
+  getter slot : Tremula::Cluster::Slot
+  getter engine : Tremula::Engine
+  getter lost = Array(Tremula::Cluster::LostWrites).new
   property now : Time = Time.utc(2030, 1, 1)
 
   def initialize
-    @engine = TaskHive::Engine.new(shard_count: 1)
-    dispatcher = TaskHive::Commands::Dispatcher.new(@engine)
-    @slot = TaskHive::Cluster::Slot.new(@engine.shards[0], dispatcher, TaskHive::Cluster::LogBudget.new, -> { true })
-    @slot.on_lost = ->(writes : TaskHive::Cluster::LostWrites) { @lost << writes; nil }
+    @engine = Tremula::Engine.new(shard_count: 1)
+    dispatcher = Tremula::Commands::Dispatcher.new(@engine)
+    @slot = Tremula::Cluster::Slot.new(@engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
+    @slot.on_lost = ->(writes : Tremula::Cluster::LostWrites) { @lost << writes; nil }
   end
 
   # Starts over as the primary, with the first `count` writes of another copy.
@@ -45,15 +45,15 @@ private class Copy
     self
   end
 
-  def write(op : String, path : String? = nil, value : TaskHive::Value = nil, opts = nil, id : WriteId? = nil) : TaskHive::Value
+  def write(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil) : Tremula::Value
     options = opts.try { |pairs| map(**pairs) }
     @now += 1.second
     result = @slot.write(Request.new(op, path, value, options), @now, id).response
-    raise result if result.is_a?(TaskHive::ClientError)
-    result.as(TaskHive::Value)
+    raise result if result.is_a?(Tremula::ClientError)
+    result.as(Tremula::Value)
   end
 
-  def read(path : String) : TaskHive::Value
+  def read(path : String) : Tremula::Value
     @engine.get(path, @now)
   end
 
@@ -100,7 +100,7 @@ describe NumberSet do
     set.includes?(1996_i64).should be_true
     set.includes?(1997_i64).should be_false
     set.includes?(0_i64).should be_false
-    set.to_value.as(Array(TaskHive::Value)).size.should eq NumberSet::MAX_RANGES * 2
+    set.to_value.as(Array(Tremula::Value)).size.should eq NumberSet::MAX_RANGES * 2
   end
 end
 
@@ -143,8 +143,8 @@ end
 
 describe "A write of a primary" do
   it "has to be on the disk as well, if that has to survive the machine" do
-    directory = File.tempname("taskhive", "journal")
-    disk = TaskHive::Cluster::DiskLog.new(directory, "secret", sync: true)
+    directory = File.tempname("tremula", "journal")
+    disk = Tremula::Cluster::DiskLog.new(directory, "secret", sync: true)
     begin
       disk.start("a~1")
       copy = Copy.new
@@ -240,7 +240,7 @@ describe "Writes that a slot went on without" do
     salvage(new, old).should eq({1, 0})
     salvage(new, old).should eq({0, 0})
     new.read("n").should eq 135
-    new.read("l").as(Array(TaskHive::Value)).map(&.as(String)).sort!.should eq ["a", "b"]
+    new.read("l").as(Array(Tremula::Value)).map(&.as(String)).sort!.should eq ["a", "b"]
 
     # The next primary knows, too.
     third = Copy.new.lead(3_i64, new)
@@ -274,7 +274,7 @@ describe "Writes that a slot went on without" do
     # The first one was confirmed. Adding to a set twice does no harm.
     {result.applied, result.abandoned}.should eq({4, 1})
     new.read("n").should eq 101
-    new.read("s").should eq Set{"a".as(TaskHive::Value)}
+    new.read("s").should eq Set{"a".as(Tremula::Value)}
     # That is settled now.
     third = Copy.new.lead(3_i64, new)
     result = third.slot.salvage(old.entries, new.now + 3.hours, old.entries.last.seq)
@@ -323,14 +323,14 @@ describe "Writes that a slot went on without" do
   it "keep the parts of a map that nobody else has changed" do
     old, new = fork { |copy| copy.write("set", "user", map(name: "a", age: 1_i64)) }
     old.write("merge", "user", map(name: "b", mail: "b@example.org", odd: map(deep: 1_i64)))
-    old.write("merge", "user", {"not a key!" => 1_i64.as(TaskHive::Value)}.as(TaskHive::Value))
+    old.write("merge", "user", {"not a key!" => 1_i64.as(Tremula::Value)}.as(Tremula::Value))
     new.write("set", "user.name", "c")
     salvage(new, old).should eq({2, 1})
     new.read("user.name").should eq "c"
     new.read("user.age").should eq 1
     new.read("user.mail").should eq "b@example.org"
     new.read("user.odd.deep").should eq 1
-    new.read("user").as(Hash(String, TaskHive::Value))["not a key!"].should eq 1
+    new.read("user").as(Hash(String, Tremula::Value))["not a key!"].should eq 1
   end
 
   it "don't bring back what was removed in the meantime" do
@@ -360,7 +360,7 @@ describe "Writes that a slot went on without" do
   it "take apart batches, whose guards were met at the time" do
     old, new = fork { |copy| copy.write("set", "t.a", 1_i64) }
     batch = [Request.new("incr", "t.n", 1_i64), Request.new("set", "t.a", 2_i64), Request.new("set", "t.b", 2_i64)]
-    old.write("batch", nil, batch.map(&.to_value.as(TaskHive::Value)).as(TaskHive::Value), {guards: [map(path: "t.a", version: 1_i64)] of TaskHive::Value})
+    old.write("batch", nil, batch.map(&.to_value.as(Tremula::Value)).as(Tremula::Value), {guards: [map(path: "t.a", version: 1_i64)] of Tremula::Value})
     new.write("set", "t.a", 3_i64)
     salvage(new, old).should eq({1, 1})
     new.read("t").should eq({"a" => 3_i64, "n" => 1_i64, "b" => 2_i64})
@@ -368,9 +368,9 @@ describe "Writes that a slot went on without" do
 
   it "add members, but don't change scores that are newer" do
     old, new = fork { |copy| copy.write("set", "x", 0_i64) }
-    old.write("zset.add", "z", [array("m", 1.0), array("k", 1.0)] of TaskHive::Value)
+    old.write("zset.add", "z", [array("m", 1.0), array("k", 1.0)] of Tremula::Value)
     old.write("stream.add", "s", "old", {id: "5-0"})
-    new.write("zset.add", "z", [array("m", 2.0)] of TaskHive::Value)
+    new.write("zset.add", "z", [array("m", 2.0)] of Tremula::Value)
     new.write("stream.add", "s", "new", {id: "9-0"})
     salvage(new, old).should eq({2, 1})
     new.write("zset.incr", "z", "m", {delta: 0.0}).should eq 2.0
@@ -387,7 +387,7 @@ describe "Writes that a slot went on without" do
     # Replicas do the same, and only the object store counts for them, too.
     source = Copy.new.lead(1_i64)
     3.times { source.write("incr", "n") }
-    upstream = TaskHive::Cluster::Upstream.new("a")
+    upstream = Tremula::Cluster::Upstream.new("a")
     {true, false}.each do |journal|
       replica = Copy.new
       replica.slot.follow(1_i64)
@@ -408,9 +408,9 @@ describe "Writes that a slot went on without" do
     source = Copy.new.lead(1_i64)
     4.times { source.write("incr", "n") }
     source.slot.stored!(1_i64, 1_i64)
-    tail = TaskHive::Cluster::Slot::Tail.from_value(source.slot.tail.to_value)
+    tail = Tremula::Cluster::Slot::Tail.from_value(source.slot.tail.to_value)
     tail.entries.should eq source.entries[1..]
-    upstream = TaskHive::Cluster::Upstream.new("a")
+    upstream = Tremula::Cluster::Upstream.new("a")
     replica = Copy.new
     replica.slot.follow(1_i64)
     state = source.slot.dump[0]

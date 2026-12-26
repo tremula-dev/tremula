@@ -1,8 +1,8 @@
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"
 
-private alias SlotStore = TaskHive::Storage::SlotStore
-private alias Entry = TaskHive::Cluster::Entry
+private alias SlotStore = Tremula::Storage::SlotStore
+private alias Entry = Tremula::Cluster::Entry
 
 # Lets something happen before a list is returned.
 private class MeddlingStore < ObjectStore::MemoryObjectStore
@@ -21,8 +21,8 @@ private class MeddlingStore < ObjectStore::MemoryObjectStore
   end
 end
 
-private def storage : TaskHive::Storage::ObjectStorage
-  TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+private def storage : Tremula::Storage::ObjectStorage
+  Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
 end
 
 private def entries(term : Int64, seqs : Range(Int32, Int32)) : Array(Entry)
@@ -33,12 +33,12 @@ private def section(slot : Int32, term : Int64, base : Int64, entries : Array(En
   SlotStore::Section.new(slot, term, base, first, entries)
 end
 
-private def recovered(store : SlotStore, slot : Int32) : {TaskHive::Value, Int64, Array(String)}
+private def recovered(store : SlotStore, slot : Int32) : {Tremula::Value, Int64, Array(String)}
   result = store.recover(Set{slot})[slot]
   {result.state, result.seq, result.entries.map { |entry| String.new(entry.payload) }}
 end
 
-describe TaskHive::Storage::SlotStore do
+describe Tremula::Storage::SlotStore do
   it "finds nothing in an empty store" do
     recovered(SlotStore.new(storage), 3).should eq({nil, 0_i64, [] of String})
   end
@@ -138,7 +138,7 @@ describe TaskHive::Storage::SlotStore do
 
   it "recovers while others pack what it is reading" do
     memory = MeddlingStore.new
-    store = SlotStore.new(TaskHive::Storage::ObjectStorage.new(memory))
+    store = SlotStore.new(Tremula::Storage::ObjectStorage.new(memory))
     100.times { |i| store.write_segment("n#{i % 5}", i // 5 + 1_i64, [section(i % 5, 1_i64, 0_i64, entries(1_i64, i // 5 + 1..i // 5 + 1))]) }
     # Something has gone whenever this has just listed it.
     nodes = (0...5).to_a
@@ -154,7 +154,7 @@ describe TaskHive::Storage::SlotStore do
 
   it "gives each slot away as soon as it is there, and only once" do
     memory = MeddlingStore.new
-    store = SlotStore.new(TaskHive::Storage::ObjectStorage.new(memory))
+    store = SlotStore.new(Tremula::Storage::ObjectStorage.new(memory))
     20.times do |slot|
       store.write_segment("n", slot + 1_i64, [section(slot, 1_i64, 0_i64, entries(1_i64, 1..2))])
       store.write_snapshot(slot, 1_i64, 1_i64, 0_i64, 1_i64, "state")
@@ -169,7 +169,7 @@ describe TaskHive::Storage::SlotStore do
       end
       nil
     end
-    given = Hash(Int32, TaskHive::Storage::SlotStore::Recovered).new
+    given = Hash(Int32, Tremula::Storage::SlotStore::Recovered).new
     busy = false
     store.recover((0...20).to_set) do |slot, recovered|
       busy.should be_false
@@ -186,12 +186,12 @@ describe TaskHive::Storage::SlotStore do
   end
 
   it "fences off a node, whose next segment fails" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
-    store = TaskHive::Storage::SlotStore.new(storage)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    store = Tremula::Storage::SlotStore.new(storage)
     store.write_segment("a", 1_i64, [section(1, 1_i64, 0_i64, entries(1_i64, 1..2))]).should be_true
     store.fence("a")
     store.write_segment("a", 2_i64, [section(1, 1_i64, 0_i64, entries(1_i64, 3..3))]).should be_false
-    store.write_segment("a", 2_i64, [] of TaskHive::Storage::SlotStore::Section).should be_false
+    store.write_segment("a", 2_i64, [] of Tremula::Storage::SlotStore::Section).should be_false
     store.recover(Set{1})[1].entries.size.should eq 2
     # Its own segments aren't mistaken for that when a reply was lost.
     store.write_segment("a", 1_i64, [section(1, 1_i64, 0_i64, entries(1_i64, 1..2))]).should be_true
@@ -209,7 +209,7 @@ describe TaskHive::Storage::SlotStore do
   end
 
   it "keeps what a node said when it stopped, however often it is fenced off" do
-    store = TaskHive::Storage::SlotStore.new(TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new))
+    store = Tremula::Storage::SlotStore.new(Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new))
     store.withdrawal("a").should be_nil
     store.write_withdrawal("a", 1_i64, "stopped").should be_true
     3.times { store.fence("a") }
@@ -217,6 +217,18 @@ describe TaskHive::Storage::SlotStore do
     # It doesn't count any more once the node has gone on.
     store.write_segment("a", 5_i64, [section(1, 1_i64, 0_i64, entries(1_i64, 1..1))]).should be_true
     store.fence("a")
+    store.withdrawal("a").should be_nil
+  end
+
+  it "treats a damaged last segment as no withdrawal known" do
+    raw = ObjectStore::MemoryObjectStore.new
+    objects = Tremula::Storage::ObjectStorage.new(raw)
+    store = SlotStore.new(objects)
+    store.write_withdrawal("a", 1_i64, "stopped").should be_true
+    name = raw.list("log/a/").first
+    bytes = raw.get(name).dup
+    bytes[-1] ^= 0xff_u8
+    raw.put(name, bytes)
     store.withdrawal("a").should be_nil
   end
 
@@ -299,10 +311,10 @@ describe TaskHive::Storage::SlotStore do
   end
 end
 
-describe TaskHive::Cluster::SlotLog do
+describe Tremula::Cluster::SlotLog do
   it "knows its entries until they are trimmed" do
-    budget = TaskHive::Cluster::LogBudget.new
-    log = TaskHive::Cluster::SlotLog.new(budget)
+    budget = Tremula::Cluster::LogBudget.new
+    log = Tremula::Cluster::SlotLog.new(budget)
     5.times { |i| log.append(i < 3 ? 1_i64 : 2_i64, Time.utc, Bytes.new(100)) }
     log.term_at(0_i64).should eq 0
     log.term_at(3_i64).should eq 1

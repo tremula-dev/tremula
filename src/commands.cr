@@ -1,7 +1,7 @@
 require "./types"
 require "./lock_pool"
 
-module TaskHive
+module Tremula
   module Commands
     MAP = Hash(String, Command.class).new
 
@@ -31,7 +31,7 @@ module TaskHive
           {{command.id.stringify.downcase}}
         end
 
-        ::TaskHive::Commands::MAP[command_name] = self
+        ::Tremula::Commands::MAP[command_name] = self
       end
 
       def check_expired!(*keys : String, now : Time = Time.utc)
@@ -122,7 +122,7 @@ module TaskHive
     end
 
     macro define(command, for type = Command, key_index = 1)
-      module ::TaskHive::Commands
+      module ::Tremula::Commands
         struct {{command.id.upcase}} < {{type}}
           def call
             {{yield}}

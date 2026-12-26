@@ -8,7 +8,7 @@ spec:
   containers:
     - name: s3
       image: docker.io/versity/versitygw:v1.12.0
-      command: [sh, -c, "mkdir -p /data/taskhive /data/backups && exec versitygw posix /data"]
+      command: [sh, -c, "mkdir -p /data/tremula /data/backups && exec versitygw posix /data"]
       env:
         - {name: ROOT_ACCESS_KEY, value: test}
         - {name: ROOT_SECRET_KEY, value: test-secret}

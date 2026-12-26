@@ -102,7 +102,7 @@ end
 describe "S3" do
   it "has everything a cluster needs from an object store" do
     with_s3 do
-      storage = TaskHive::Storage::ObjectStorage.open("s3://hive/some/prefix")
+      storage = Tremula::Storage::ObjectStorage.open("s3://hive/some/prefix")
       names = Array.new(20) { |i| "log/#{i.to_s.rjust(2, '0')}" }
       names.each { |name| storage.create(name, name.to_slice, head: 3).should be_true }
       storage.create(names[3], "other".to_slice).should be_false
@@ -121,14 +121,14 @@ describe "S3" do
       s3.lose_every = 3
       with_cluster do |cluster|
         start = -> do
-          server = TaskHive::Server.new(
-            port: 0, storage: TaskHive::Storage::ObjectStorage.open("s3://hive/cluster"), workers: 2,
+          server = Tremula::Server.new(
+            port: 0, storage: Tremula::Storage::ObjectStorage.open("s3://hive/cluster"), workers: 2,
             settings: cluster.settings.tap { |settings| settings.lease_ttl = 3.seconds }
           )
           spawn server.start
           cluster.servers << server
           eventually(15.seconds) { server.cluster.not_nil!.ready? }
-          TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+          Tremula::Client.new("127.0.0.1", server.port.not_nil!)
         end
         client = start.call
         30.times { |i| client.incr("counter", consistency: i % 3 == 0 ? "durable" : "eventual").should eq i + 1 }
@@ -141,7 +141,7 @@ describe "S3" do
         # The lease of the first node has to end.
         eventually(15.seconds) do
           client.get("counter") == 31_i64
-        rescue ex : TaskHive::ClientError
+        rescue ex : Tremula::ClientError
           ex.code.should eq "TRYAGAIN"
           false
         end

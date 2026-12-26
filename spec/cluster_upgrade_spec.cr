@@ -1,6 +1,6 @@
 require "./cluster_helper"
 
-private alias FormatError = TaskHive::Storage::FormatError
+private alias FormatError = Tremula::Storage::FormatError
 
 # The formats of all objects that were stored since the last call.
 private def new_formats(cluster : TestCluster, seen : Set(String)) : Set(Int32)
@@ -22,7 +22,7 @@ describe "Upgrading a cluster" do
       cluster.settle
       seen = Set(String).new
       counts = Hash(String, Int64).new(0_i64)
-      count = ->(server : TaskHive::Server) do
+      count = ->(server : Tremula::Server) do
         20.times { |i| cluster.client(server).incr("k#{i}", consistency: "durable").should eq(counts["k#{i}"] += 1) }
       end
 
@@ -75,9 +75,9 @@ describe "Upgrading a cluster" do
   it "tells which version each node is" do
     with_cluster(2) do |cluster|
       topology = cluster.client(cluster.servers[0]).cluster_topology
-      topology["format"].should eq TaskHive::Storage::Format::CURRENT
-      topology["nodes"].as(Hash(String, TaskHive::Value)).each_value do |node|
-        node.as(Hash(String, TaskHive::Value))["version"].should eq TaskHive::VERSION
+      topology["format"].should eq Tremula::Storage::Format::CURRENT
+      topology["nodes"].as(Hash(String, Tremula::Value)).each_value do |node|
+        node.as(Hash(String, Tremula::Value))["version"].should eq Tremula::VERSION
       end
     end
   end
@@ -112,9 +112,9 @@ describe "A cluster of which something in the object store is damaged" do
       client = cluster.client(cluster.servers[0])
       5.times { |i| client.set("k#{i}", i.to_i64, consistency: "durable") }
       damage(cluster, cluster.store.list("log/").first)
-      storage = TaskHive::Storage::ObjectStorage.new(cluster.store)
+      storage = Tremula::Storage::ObjectStorage.new(cluster.store)
       node = cluster.node(cluster.servers[0])
-      store = TaskHive::Storage::SlotStore.new(storage)
+      store = Tremula::Storage::SlotStore.new(storage)
       5.times { |i| client.set("k#{i}", -i.to_i64, consistency: "durable") }
       store.pack(node.id, 0_i64)
       cluster.store.list("pack/").size.should eq 1

@@ -6,7 +6,7 @@ require "./cluster_helper"
 # show in a single process.
 private class Program
   class_getter path : String do
-    ENV["TASKHIVE_BIN"]?.try { |path| File.expand_path(path) } || File.tempname("taskhive", "bin").tap do |path|
+    ENV["TREMULA_BIN"]?.try { |path| File.expand_path(path) } || File.tempname("tremula", "bin").tap do |path|
       arguments = ["build", "-Dexecution_context", File.join(__DIR__, "../src/cli.cr"), "-o", path]
       arguments << "--link-flags=-fuse-ld=ld" if {{ flag?(:darwin) }}
       output = IO::Memory.new
@@ -41,10 +41,10 @@ private class Program
     @process = Process.new(Program.path, ["--port=#{@port}", "--workers=2"] + arguments, chdir: @directory, output: output, error: output)
   end
 
-  def client : TaskHive::Client
-    client : TaskHive::Client? = nil
+  def client : Tremula::Client
+    client : Tremula::Client? = nil
     eventually(10.seconds) do
-      client = TaskHive::Client.new("127.0.0.1", @port)
+      client = Tremula::Client.new("127.0.0.1", @port)
       true
     rescue IO::Error
       false
@@ -61,11 +61,11 @@ private class Program
     @process.signal(:hup)
   end
 
-  # Runs commands with `taskhive shell`. Returns whether they worked, and what they printed.
+  # Runs commands with `tremula shell`. Returns whether they worked, and what they printed.
   def shell(token : String, *commands : String) : {Bool, String}
     output = IO::Memory.new
     arguments = ["shell", "--port=#{@port}"] + commands.map { |command| "--execute=#{command}" }.to_a
-    status = Process.run(Program.path, arguments, env: {"TASKHIVE_TOKEN" => token}, output: output, error: output)
+    status = Process.run(Program.path, arguments, env: {"TREMULA_TOKEN" => token}, output: output, error: output)
     {status.success?, output.to_s}
   end
 
@@ -90,7 +90,7 @@ private class Program
 end
 
 private def with_programs(&)
-  directory = File.tempname("taskhive", "process")
+  directory = File.tempname("tremula", "process")
   Dir.mkdir(directory)
   programs = Array(Program).new
   start = ->(more : Array(String)) do
@@ -106,12 +106,12 @@ private def with_programs(&)
   end
 end
 
-private def in_sync?(client : TaskHive::Client, nodes : Int32) : Bool
+private def in_sync?(client : Tremula::Client, nodes : Int32) : Bool
   topology = client.cluster_topology
-  topology["nodes"].as(Hash(String, TaskHive::Value)).size == nodes &&
-    topology["slots"].as(Array(TaskHive::Value)).all? do |slot|
-      slot = slot.as(Hash(String, TaskHive::Value))
-      !slot["primary"].nil? && slot["in_sync"].as(Array(TaskHive::Value)).size == Math.min(nodes, 2) - 1
+  topology["nodes"].as(Hash(String, Tremula::Value)).size == nodes &&
+    topology["slots"].as(Array(Tremula::Value)).all? do |slot|
+      slot = slot.as(Hash(String, Tremula::Value))
+      !slot["primary"].nil? && slot["in_sync"].as(Array(Tremula::Value)).size == Math.min(nodes, 2) - 1
     end
 end
 
@@ -121,7 +121,7 @@ describe "The program" do
     begin
       client = program.client
       client.set("a", 1_i64).should be_true
-      expect_raises(TaskHive::ClientError) { client.save }
+      expect_raises(Tremula::ClientError) { client.save }
       client.close
       program.terminate.success?.should be_true
     ensure
@@ -154,7 +154,7 @@ describe "The program" do
 
   {false, true}.each do |sync|
     it "loses nothing if all nodes are killed at once and have journals (sync: #{sync})" do
-      journals = File.tempname("taskhive", "journals")
+      journals = File.tempname("tremula", "journals")
       with_programs do |start|
         # The object store gets nothing on its own.
         options = ->(i : Int32) { ["--flush-interval=3600000", "--journal=#{journals}/#{i}"] + (sync ? ["--journal-sync"] : [] of String) }
@@ -169,11 +169,11 @@ describe "The program" do
         client = nodes[0].client
         # It waits for those that have the rest in their journals, rather than giving wrong answers.
         200.times do |i|
-          value : TaskHive::Value = nil
+          value : Tremula::Value = nil
           eventually(20.seconds) do
             value = client.get("k#{i}", consistency: "primary")
             true
-          rescue TaskHive::ClientError
+          rescue Tremula::ClientError
             false
           end
           value.should eq i
@@ -196,20 +196,20 @@ describe "The program" do
     with_programs do |start|
       program = start.call([] of String)
       other = start.call(["--no-journal"])
-      eventually { !Dir.glob("#{program.directory}/taskhive-journal/#{program.port}/*.log").empty? }
+      eventually { !Dir.glob("#{program.directory}/tremula-journal/#{program.port}/*.log").empty? }
       client = program.client
       client.set("a", 1_i64, consistency: "eventual").should be_true
       # With the answer, it is safe from that.
       program.kill
       client.close
       other.client.close
-      Dir.children("#{program.directory}/taskhive-journal").should eq [program.port.to_s]
-      again = start.call(["--journal=taskhive-journal/#{program.port}"]).client
-      value : TaskHive::Value = nil
+      Dir.children("#{program.directory}/tremula-journal").should eq [program.port.to_s]
+      again = start.call(["--journal=tremula-journal/#{program.port}"]).client
+      value : Tremula::Value = nil
       eventually(20.seconds) do
         value = again.get("a", consistency: "primary")
         value == 1
-      rescue TaskHive::ClientError
+      rescue Tremula::ClientError
         false
       end
       again.close
@@ -239,7 +239,7 @@ describe "The program" do
       nodes[1].freeze do
         began = Time.instant
         {clients[0], clients[2]}.each do |client|
-          done = Channel(TaskHive::Value | Exception).new
+          done = Channel(Tremula::Value | Exception).new
           60.times do |i|
             spawn do
               done.send(client.get("k#{i}"))
@@ -271,8 +271,8 @@ describe "The program" do
       eventually(20.seconds) { in_sync?(client, 2) }
       first.terminate.success?.should be_true
       50.times { |i| other.get("k#{i}", consistency: "primary").should eq i.to_i64 }
-      nodes = other.cluster_topology["nodes"].as(Hash(String, TaskHive::Value))
-      nodes.map { |_, node| node.as(Hash(String, TaskHive::Value))["name"] }.should eq ["other"]
+      nodes = other.cluster_topology["nodes"].as(Hash(String, Tremula::Value))
+      nodes.map { |_, node| node.as(Hash(String, Tremula::Value))["name"] }.should eq ["other"]
       other.close
       client.close
     end
@@ -297,12 +297,12 @@ describe "The program" do
   end
 
   it "stops all nodes at once, though nobody can take their slots" do
-    directory = File.tempname("taskhive", "drain")
+    directory = File.tempname("tremula", "drain")
     Dir.mkdir(directory)
     programs = Array.new(3) { Program.new(["--store=file://#{directory}/store", "--drain-on-shutdown"], directory) }
     begin
       client = programs[0].client
-      eventually(10.seconds) { client.cluster_topology["nodes"].as(Hash(String, TaskHive::Value)).size == 3 }
+      eventually(10.seconds) { client.cluster_topology["nodes"].as(Hash(String, Tremula::Value)).size == 3 }
       client.set("k", 1_i64)
       client.close
       done = Channel(Bool).new
@@ -319,8 +319,29 @@ describe "The program" do
     end
   end
 
+  it "stops cleanly on SIGTERM with --drain-on-shutdown even if the store is gone" do
+    directory = File.tempname("tremula", "drain-nostore")
+    Dir.mkdir(directory)
+    program = Program.new(["--store=file://#{directory}/store", "--drain-on-shutdown"], directory)
+    begin
+      client = program.client
+      client.set("k", 1_i64)
+      client.close
+      FileUtils.rm_rf(File.join(directory, "store"))
+      done = Channel(Bool).new(1)
+      spawn { done.send(program.terminate.success?) }
+      select
+      when worked = done.receive then worked.should be_true
+      when timeout(10.seconds) then fail("Node hung on SIGTERM when store disappeared")
+      end
+    ensure
+      program.close
+      FileUtils.rm_rf(directory)
+    end
+  end
+
   it "reads tokens again after SIGHUP" do
-    file = File.tempname("taskhive", "tokens")
+    file = File.tempname("tremula", "tokens")
     File.write(file, "one:app:*=rw")
     program = Program.new(["--acl-file=#{file}"])
     begin
@@ -339,7 +360,7 @@ describe "The program" do
   end
 
   it "restores a backup that was made while it ran" do
-    directory = File.tempname("taskhive", "restore")
+    directory = File.tempname("tremula", "restore")
     Dir.mkdir(directory)
     programs = Array(Program).new
     begin

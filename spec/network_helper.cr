@@ -87,7 +87,7 @@ class TestLink
   end
 end
 
-class TaskHive::Cluster::PeerPool
+class Tremula::Cluster::PeerPool
   # Where connections to a node really go to. This is for all of them, because a node connects to others
   # before anyone has a chance to change something about it.
   class_property detour : Proc(PeerPool, NodeInfo, Int32?)?
@@ -101,19 +101,14 @@ end
 
 # A cluster whose nodes can be cut off from each other. Clients aren't affected.
 class SplitCluster < TestCluster
-  @links = Hash({TaskHive::Server, TaskHive::Server}, TestLink).new
+  @links = Hash({Tremula::Server, Tremula::Server}, TestLink).new
   @links_mutex = Mutex.new
   # Where each server listens, or did before it was stopped.
-  @ports = Hash(TaskHive::Server, Int32).new
-  @pools = Hash(UInt64, TaskHive::Server).new
-
-  def close : Nil
-    super
-    TaskHive::Cluster::PeerPool.detour = nil
-  end
+  @ports = Hash(Tremula::Server, Int32).new
+  @pools = Hash(UInt64, Tremula::Server).new
 
   # Waits until both servers are known. A connection past the link between them couldn't be cut.
-  private def port(pool : TaskHive::Cluster::PeerPool, info : TaskHive::Cluster::NodeInfo) : Int32?
+  private def port(pool : Tremula::Cluster::PeerPool, info : Tremula::Cluster::NodeInfo) : Int32?
     100.times do
       from, to = @links_mutex.synchronize { {@pools[pool.object_id]?, @ports.key_for?(info.port)} }
       return link(from, to).port if from && to
@@ -122,8 +117,8 @@ class SplitCluster < TestCluster
     raise IO::Error.new("There is no way to #{info.id} yet")
   end
 
-  def add(auth : TaskHive::Security::AuthManager = TaskHive::Security::AuthManager.new, idle_timeout : Time::Span? = nil, name : String = "n#{@servers.size}") : TaskHive::Server
-    TaskHive::Cluster::PeerPool.detour = ->(pool : TaskHive::Cluster::PeerPool, info : TaskHive::Cluster::NodeInfo) { port(pool, info).as(Int32?) }
+  def add(auth : Tremula::Security::AuthManager = Tremula::Security::AuthManager.new, idle_timeout : Time::Span? = nil, name : String = "n#{@servers.size}") : Tremula::Server
+    Tremula::Cluster::PeerPool.detour = ->(pool : Tremula::Cluster::PeerPool, info : Tremula::Cluster::NodeInfo) { port(pool, info).as(Int32?) }
     server = super
     @links_mutex.synchronize do
       @ports[server] = server.port.not_nil!
@@ -132,22 +127,22 @@ class SplitCluster < TestCluster
     server
   end
 
-  def link(from : TaskHive::Server, to : TaskHive::Server) : TestLink
+  def link(from : Tremula::Server, to : Tremula::Server) : TestLink
     @links_mutex.synchronize { @links[{from, to}] ||= TestLink.new(@ports[to]) }
   end
 
   # Cuts the connections between two nodes.
-  def cut(a : TaskHive::Server, b : TaskHive::Server, state : TestLink::State = :dropping) : Nil
+  def cut(a : Tremula::Server, b : Tremula::Server, state : TestLink::State = :dropping) : Nil
     link(a, b).set(state)
     link(b, a).set(state)
   end
 
   # Splits the network, so that each node only reaches those in its own group.
-  def split(*groups : Array(TaskHive::Server), state : TestLink::State = :dropping) : Nil
+  def split(*groups : Array(Tremula::Server), state : TestLink::State = :dropping) : Nil
     split(groups.to_a, state)
   end
 
-  def split(groups : Array(Array(TaskHive::Server)), state : TestLink::State = :dropping) : Nil
+  def split(groups : Array(Array(Tremula::Server)), state : TestLink::State = :dropping) : Nil
     @servers.each_with_index do |a, i|
       @servers.each_with_index do |b, j|
         next unless i < j
@@ -169,7 +164,7 @@ class SplitCluster < TestCluster
     raise ex
   end
 
-  def describe(node : TaskHive::Cluster::Node) : String
+  def describe(node : Tremula::Cluster::Node) : String
     manifest = node.manifest
     copies = node.slots.map { |slot| "#{slot.role.to_s[0]}#{slot.settled}/#{slot.stored}/#{slot.committed}/#{slot.log.last_seq}" }
     slots = manifest.slots.map do |slot|
@@ -187,7 +182,7 @@ class SplitCluster < TestCluster
     "#{node.id}: epoch #{manifest.epoch}, ready #{node.ready?}, leased #{node.leased?}, monitor #{standing(node.@council)}, voters #{manifest.voters}, nodes #{manifest.nodes.keys}\n  #{copies.join(" ")}\n  #{slots.join("\n  ")}"
   end
 
-  private def idle?(node : TaskHive::Cluster::Node) : Bool
+  private def idle?(node : Tremula::Cluster::Node) : Bool
     free = Channel(Nil).new(1)
     spawn { node.@managing.synchronize { free.send(nil) } }
     select
@@ -197,10 +192,10 @@ class SplitCluster < TestCluster
   end
 
   # Why a node may not come back.
-  private def standing(council : TaskHive::Cluster::Council) : String
-    now = TaskHive::Cluster.clock
+  private def standing(council : Tremula::Cluster::Council) : String
+    now = Tremula::Cluster.clock
     lines = council.@lines.map do |id, line|
-      "#{id[0, 2]} silent #{line.silence} permit #{line.permit_until.get - now} reported #{line.reports[council.id]?.try { |at| now - at }}"
+      "#{id[0, 2]} silent #{line.silence} permit #{line.permit_until.get - now} reported #{line.reports[council.id]?.try { |report| report.ago.try { |ago| ago + now - report.at } }}"
     end
     "busy #{council.@busy.get}, retry #{council.@retry_at - now}, failures #{council.@failures}, vote #{council.@vote.epoch}, connected since #{council.@connected_since.try { |at| now - at }}, #{lines}"
   end
@@ -208,6 +203,7 @@ class SplitCluster < TestCluster
   def close : Nil
     super
     @links.each_value(&.close)
+    Tremula::Cluster::PeerPool.detour = nil
   end
 end
 
@@ -225,8 +221,8 @@ end
 class Workload
   getter confirmed = Hash(String, Set(Int64)).new { |hash, key| hash[key] = Set(Int64).new }
   getter problems = Array(String).new
-  getter longest = Hash(TaskHive::Server, Float64).new(0.0)
-  getter finished = Hash(TaskHive::Server, Int32).new(0)
+  getter longest = Hash(Tremula::Server, Float64).new(0.0)
+  getter finished = Hash(Tremula::Server, Int32).new(0)
   # Whether confirmed writes may be missing for a while, as long as they come back.
   property? gaps = false
   @counts = Hash(String, Int64).new(0_i64)
@@ -234,11 +230,11 @@ class Workload
   @stopped = false
   @running = 0
   @mutex = Mutex.new
-  @clients = Array(TaskHive::Client).new
+  @clients = Array(Tremula::Client).new
 
   def initialize(@cluster : TestCluster, @keys : Array(String), @consistency : String = "replicated", fibers : Int32 = 4)
     @cluster.servers.each do |server|
-      client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+      client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
       @clients << client
       fibers.times { spawn write(server, client) }
       spawn read(server)
@@ -246,13 +242,13 @@ class Workload
     end
   end
 
-  private def write(server : TaskHive::Server, client : TaskHive::Client) : Nil
+  private def write(server : Tremula::Server, client : Tremula::Client) : Nil
     until @stopped
       key = @keys.sample
       number = @number.add(1)
       started = Time.instant
       if number % 2 == 0
-        client.call("list.push", "#{key}.list", [number] of TaskHive::Value, options(consistency: @consistency))
+        client.call("list.push", "#{key}.list", [number] of Tremula::Value, options(consistency: @consistency))
         @mutex.synchronize { @confirmed[key] << number }
       else
         client.incr("#{key}.count", consistency: @consistency)
@@ -272,15 +268,15 @@ class Workload
   end
 
   # Whatever a primary says has to include all that was confirmed before.
-  private def read(server : TaskHive::Server) : Nil
-    client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+  private def read(server : Tremula::Server) : Nil
+    client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
     until @stopped
       key = @keys.sample
       before = @mutex.synchronize { @counts[key] }
       begin
         seen = client.get("#{key}.count", consistency: "primary").as(Int64?) || 0_i64
         @mutex.synchronize { @problems << "#{key} was #{seen} after #{before} writes" } if seen < before && !gaps? && @consistency != "eventual"
-      rescue TaskHive::ClientError
+      rescue Tremula::ClientError
         # There is no primary at the moment.
       end
       sleep 1.millisecond
@@ -301,7 +297,7 @@ class Workload
   end
 
   # Waits until clients at all of the servers get writes done.
-  def progress(servers : Enumerable(TaskHive::Server), count : Int32 = 50) : Nil
+  def progress(servers : Enumerable(Tremula::Server), count : Int32 = 50) : Nil
     reset
     eventually(10.seconds) { servers.all? { |server| finished[server] >= count } }
   end
@@ -318,22 +314,22 @@ class Workload
     @problems.first(5).should be_empty
     client = @cluster.client(@cluster.alive[0])
     @keys.each do |key|
-      list = (client.get("#{key}.list", consistency: "primary").as?(Array(TaskHive::Value)) || [] of TaskHive::Value).map(&.as(Int64))
+      list = (client.get("#{key}.list", consistency: "primary").as?(Array(Tremula::Value)) || [] of Tremula::Value).map(&.as(Int64))
       list.size.should eq list.to_set.size
       missing = @confirmed[key] - list.to_set
       if !missing.empty? && ENV["SPLIT_DEBUG"]?
-        slot = TaskHive::ShardRouter.new(16).route(key).slot
+        slot = Tremula::ShardRouter.new(16).route(key).slot
         STDERR.puts "MISSING #{key} slot #{slot} #{missing.first(5)} lost #{@cluster.alive.map { |s| @cluster.node(s).lost_writes? }}"
         3.times do
           sleep 1.second
-          now = client.get("#{key}.list", consistency: "primary").as?(Array(TaskHive::Value)).try(&.map(&.as(Int64)).to_set) || Set(Int64).new
+          now = client.get("#{key}.list", consistency: "primary").as?(Array(Tremula::Value)).try(&.map(&.as(Int64)).to_set) || Set(Int64).new
           STDERR.puts "  later: #{(@confirmed[key] - now).first(5)}"
         end
       end
       fail("#{key} lacks #{missing.size} of #{@confirmed[key].size} confirmed writes, such as #{missing.first(5)}") unless missing.empty?
       count = client.get("#{key}.count", consistency: "primary").as?(Int64) || 0_i64
       if count != @counts[key] && ENV["SPLIT_DEBUG"]?
-        STDERR.puts "MISSING #{key} slot #{TaskHive::ShardRouter.new(16).route(key).slot} count #{count} of #{@counts[key]} lost #{@cluster.alive.map { |s| @cluster.node(s).lost_writes? }} abandoned #{@cluster.alive.map { |s| @cluster.node(s).abandoned_writes }}"
+        STDERR.puts "MISSING #{key} slot #{Tremula::ShardRouter.new(16).route(key).slot} count #{count} of #{@counts[key]} lost #{@cluster.alive.map { |s| @cluster.node(s).lost_writes? }} abandoned #{@cluster.alive.map { |s| @cluster.node(s).abandoned_writes }}"
         3.times do
           sleep 1.second
           STDERR.puts "  later: #{client.get("#{key}.count", consistency: "primary")}"

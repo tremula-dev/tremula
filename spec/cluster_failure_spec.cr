@@ -14,7 +14,7 @@ private class Writer
   end
 
   private def run : Nil
-    clients = Hash(TaskHive::Server, TaskHive::Client).new
+    clients = Hash(Tremula::Server, Tremula::Client).new
     rng = Random.new
     until @stopped.get
       alive = @cluster.alive
@@ -23,11 +23,11 @@ private class Writer
       key = "#{@name}#{rng.rand(@keys)}"
       begin
         client = clients[server]?
-        client = clients[server] = TaskHive::Client.new("127.0.0.1", server.port.not_nil!) if client.nil? || client.closed?
+        client = clients[server] = Tremula::Client.new("127.0.0.1", server.port.not_nil!) if client.nil? || client.closed?
         @attempted[key] += 1
         value = client.incr(key, consistency: @consistency)
         @confirmed[key] = Math.max(@confirmed[key], value)
-      rescue IO::Error | TaskHive::ClientError
+      rescue IO::Error | Tremula::ClientError
         @failures += 1
         sleep 5.milliseconds
       end
@@ -80,10 +80,10 @@ describe "A cluster in trouble" do
         client = cluster.client(cluster.alive.first)
         60.times { |i| client.get("sessions.s#{i}").should eq i.to_i64 }
         client.children("sessions").size.should eq 60
-        client.get("sessions").as(Hash(String, TaskHive::Value)).size.should eq 60
+        client.get("sessions").as(Hash(String, Tremula::Value)).size.should eq 60
         # Nobody has taken over yet.
         cluster.manifest.slots[slot].primary.should eq cluster.node(lost).id
-        expect_raises(TaskHive::ClientError, /TRYAGAIN/) { client.get("sessions.s0", consistency: "primary") }
+        expect_raises(Tremula::ClientError, /TRYAGAIN/) { client.get("sessions.s0", consistency: "primary") }
       end
       client.get("sessions.s0", consistency: "primary").should eq 0
     end
@@ -98,14 +98,14 @@ describe "A cluster in trouble" do
       trigger = (0..).each.map { |i| "sessions.t#{i}" }.find! { |path| cluster.primary(path) == here }
       client = cluster.client(here)
       sub = client.live_query(query, watch_prefix: trigger)
-      sub.receive?(2.seconds).as(Hash(String, TaskHive::Value))["event"].should eq "initial"
+      sub.receive?(2.seconds).as(Hash(String, Tremula::Value))["event"].should eq "initial"
       cluster.without_store do
         # Without a replica, the slots of this node have to wait for the object store.
         there.abort
         client.set(trigger, 1_i64, consistency: "eventual")
         event = nil
         until event && event["event"] == "closed"
-          event = sub.receive?(5.seconds).as(Hash(String, TaskHive::Value))
+          event = sub.receive?(5.seconds).as(Hash(String, Tremula::Value))
         end
         event["reason"].should eq "failed"
       end
@@ -196,7 +196,7 @@ describe "A cluster in trouble" do
       sleep 100.milliseconds
       writer.stop
       writer.check(cluster)
-      expect_raises(TaskHive::ClientError, /no node/) { cluster.client(cluster.servers[1]).cluster_drain("n9") }
+      expect_raises(Tremula::ClientError, /no node/) { cluster.client(cluster.servers[1]).cluster_drain("n9") }
     end
   end
 
@@ -308,7 +308,7 @@ describe "A cluster in trouble" do
       client.stream_group_create("log", "g", "0")
       client.stream_group_read("log", "g", "c")
       client.zset_add("board", "x", 1.5)
-      client.hll_add("visitors", ["a", "b"] of TaskHive::Value)
+      client.hll_add("visitors", ["a", "b"] of Tremula::Value)
       client.save.should eq 16
       client.set("sessions.b", 2_i64, consistency: "durable")
       before = client.get(".")
@@ -370,7 +370,7 @@ describe "A cluster in trouble" do
         end
       end
       client = cluster.client(cluster.servers[0])
-      requests = Array.new(1000) { |i| TaskHive::Wire::Request.new("list.push", "k#{i % 10}", ["x" * 1000] of TaskHive::Value) }
+      requests = Array.new(1000) { |i| Tremula::Wire::Request.new("list.push", "k#{i % 10}", ["x" * 1000] of Tremula::Value) }
       done = Channel(Nil).new
       spawn do
         client.pipeline(requests)
@@ -386,14 +386,14 @@ describe "A cluster in trouble" do
       end
       # Reads don't wait for that.
       client2 = cluster.client(cluster.servers[1])
-      Array.new(10) { |i| client2.get("k#{i}", consistency: "primary").as?(Array(TaskHive::Value)).try(&.size) || 0 }.sum.should be > 0
+      Array.new(10) { |i| client2.get("k#{i}", consistency: "primary").as?(Array(Tremula::Value)).try(&.size) || 0 }.sum.should be > 0
       cluster.stores.each_value(&.before_create = nil)
       select
       when done.receive
       when timeout(10.seconds)
         fail("The writes should go on. #{nodes.map { |node| {node.held_writes, node.@log_budget.used, node.slots.map { |slot| {slot.role, slot.log.start_seq, slot.settled, slot.stored, slot.committed, slot.log.last_seq} }} }}")
       end
-      10.times { |i| client.get("k#{i}", consistency: "primary").as(Array(TaskHive::Value)).size.should eq 100 }
+      10.times { |i| client.get("k#{i}", consistency: "primary").as(Array(Tremula::Value)).size.should eq 100 }
       eventually { nodes.all? { |node| node.slots.sum(&.log.bytes) <= 300_000 } }
       client.set("last", 1_i64, consistency: "durable").should be_true
       cluster.servers.each(&.abort)

@@ -1,9 +1,0 @@
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ include "taskhive.fullname" . }}
-  labels:
-    {{- include "taskhive.labels" . | nindent 4 }}
-data:
-  taskhive.yml: |
-    {{- include "taskhive.config" . | nindent 4 }}

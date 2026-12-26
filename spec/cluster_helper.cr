@@ -1,5 +1,5 @@
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"
 
 # An object store that can fail, stall, or disappear for one node.
 class FaultyStore
@@ -65,11 +65,11 @@ end
 # A cluster within this process, with times short enough for specs.
 class TestCluster
   getter store = ObjectStore::MemoryObjectStore.new
-  getter servers = Array(TaskHive::Server).new
-  getter stores = Hash(TaskHive::Server, FaultyStore).new
-  @clients = Hash(TaskHive::Server, TaskHive::Client).new
+  getter servers = Array(Tremula::Server).new
+  getter stores = Hash(Tremula::Server, FaultyStore).new
+  @clients = Hash(Tremula::Server, Tremula::Client).new
 
-  def initialize(size : Int32 = 0, @slots : Int32 = 16, @replication_factor : Int32 = 2, @lease_ttl : Time::Span = 700.milliseconds, &@configure : TaskHive::Cluster::Settings -> Nil)
+  def initialize(size : Int32 = 0, @slots : Int32 = 16, @replication_factor : Int32 = 2, @lease_ttl : Time::Span = 700.milliseconds, &@configure : Tremula::Cluster::Settings -> Nil)
     size.times { add }
     settle if size > 0
   end
@@ -78,8 +78,8 @@ class TestCluster
     new(size, **options) { }
   end
 
-  def settings : TaskHive::Cluster::Settings
-    settings = TaskHive::Cluster::Settings.new
+  def settings : Tremula::Cluster::Settings
+    settings = Tremula::Cluster::Settings.new
     settings.slots = @slots
     settings.depth_rules = {"sessions" => 2}
     settings.replication_factor = @replication_factor
@@ -104,15 +104,15 @@ class TestCluster
   property? journal_sync = false
   property recovery_wait : Time::Span = 1.minute
   # What the next nodes can use, as if they were another version.
-  property formats : Range(Int32, Int32) = TaskHive::Storage::Format::ALL
+  property formats : Range(Int32, Int32) = Tremula::Storage::Format::ALL
   property peer_secrets : Array(String)?
   property max_connections = 0
   property max_memory = 0_i64
-  property eviction = TaskHive::EvictionPolicy::NoEviction
-  @names = Hash(TaskHive::Server, String).new
+  property eviction = Tremula::EvictionPolicy::NoEviction
+  @names = Hash(Tremula::Server, String).new
 
   # Starts a node, or, with `name`, the next run of one that isn't running any more.
-  def add(auth : TaskHive::Security::AuthManager = TaskHive::Security::AuthManager.new, idle_timeout : Time::Span? = nil, name : String = "n#{@servers.size}") : TaskHive::Server
+  def add(auth : Tremula::Security::AuthManager = Tremula::Security::AuthManager.new, idle_timeout : Time::Span? = nil, name : String = "n#{@servers.size}") : Tremula::Server
     faulty = FaultyStore.new(@store)
     @on_add.try(&.call(faulty))
     settings = self.settings
@@ -120,9 +120,9 @@ class TestCluster
     settings.journal_sync = journal_sync?
     settings.recovery_wait = @recovery_wait
     settings.formats = @formats
-    engine = TaskHive::Engine.new(shard_count: @slots, max_memory_bytes: @max_memory, eviction_policy: @eviction) if @max_memory > 0
-    server = TaskHive::Server.new(
-      port: 0, storage: TaskHive::Storage::ObjectStorage.new(faulty), settings: settings, engine: engine,
+    engine = Tremula::Engine.new(shard_count: @slots, max_memory_bytes: @max_memory, eviction_policy: @eviction) if @max_memory > 0
+    server = Tremula::Server.new(
+      port: 0, storage: Tremula::Storage::ObjectStorage.new(faulty), settings: settings, engine: engine,
       node_name: name, workers: 2, auth: auth, idle_timeout: idle_timeout, max_connections: @max_connections, peer_secrets: @peer_secrets
     )
     @servers << server
@@ -138,11 +138,11 @@ class TestCluster
   end
 
   # Starts the program of a node again that was aborted.
-  def restart(server : TaskHive::Server) : TaskHive::Server
+  def restart(server : Tremula::Server) : Tremula::Server
     add(name: @names[server])
   end
 
-  def node(server : TaskHive::Server) : TaskHive::Cluster::Node
+  def node(server : Tremula::Server) : Tremula::Cluster::Node
     server.cluster.not_nil!
   end
 
@@ -155,18 +155,18 @@ class TestCluster
     @stores.each_value(&.unreachable = false)
   end
 
-  def client(server : TaskHive::Server) : TaskHive::Client
+  def client(server : Tremula::Server) : Tremula::Client
     client = @clients[server]?
     return client if client && !client.closed?
-    @clients[server] = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+    @clients[server] = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
   end
 
-  def alive : Array(TaskHive::Server)
+  def alive : Array(Tremula::Server)
     @servers.reject(&.closed?)
   end
 
-  def manifest : TaskHive::Cluster::Manifest
-    TaskHive::Cluster::Control.latest(TaskHive::Storage::ObjectStorage.new(@store)).not_nil!
+  def manifest : Tremula::Cluster::Manifest
+    Tremula::Cluster::Control.latest(Tremula::Storage::ObjectStorage.new(@store)).not_nil!
   end
 
   # Waits until every slot has all its copies, evenly spread, and every node knows.
@@ -190,19 +190,19 @@ class TestCluster
       end
     end && nodes.all? do |node|
       # Nothing is about to move.
-      none = Set(TaskHive::Cluster::Planner::Copy).new
-      TaskHive::Cluster::Planner.handoffs(manifest, node.id, 1).empty? && !TaskHive::Cluster::Planner.adjust(manifest.copy, node.id, none, none)
+      none = Set(Tremula::Cluster::Planner::Copy).new
+      Tremula::Cluster::Planner.handoffs(manifest, node.id, 1).empty? && !Tremula::Cluster::Planner.adjust(manifest.copy, node.id, none, none)
     end
   end
 
   # The server that is the primary for `path`.
-  def primary(path : String) : TaskHive::Server
+  def primary(path : String) : Tremula::Server
     slot = node(alive.first).engine.router.route(path).slot.not_nil!
     id = manifest.slots[slot].primary
     alive.find! { |server| node(server).id == id }
   end
 
-  def replica(path : String) : TaskHive::Server
+  def replica(path : String) : Tremula::Server
     slot = node(alive.first).engine.router.route(path).slot.not_nil!
     id = manifest.slots[slot].in_sync.first
     alive.find! { |server| node(server).id == id }
@@ -220,7 +220,7 @@ class TestCluster
     end
   end
 
-  private def visible(value : TaskHive::Value) : TaskHive::Value
+  private def visible(value : Tremula::Value) : Tremula::Value
     value
   end
 
@@ -248,8 +248,8 @@ def with_cluster(size : Int32 = 0, **options, &)
   end
 end
 
-def options(**pairs) : Hash(String, TaskHive::Value)
-  hash = Hash(String, TaskHive::Value).new
+def options(**pairs) : Hash(String, Tremula::Value)
+  hash = Hash(String, Tremula::Value).new
   pairs.each { |key, value| hash[key.to_s] = value }
   hash
 end

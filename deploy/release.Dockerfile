@@ -7,7 +7,7 @@ COPY shard.yml shard.lock ./
 COPY vendor vendor
 RUN shards install --production --frozen
 COPY src src
-RUN crystal build src/cli.cr -o /taskhive -Dexecution_context --release --no-debug --static
+RUN crystal build src/cli.cr -o /tremula -Dexecution_context --release --no-debug --static
 
 FROM scratch
-COPY --from=build /taskhive /taskhive
+COPY --from=build /tremula /tremula

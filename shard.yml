@@ -1,11 +1,11 @@
-name: taskhive
+name: tremula
 version: 0.1.0
 
 authors:
   - Stephen Belanger <admin@stephenbelanger.com>
 
 targets:
-  taskhive:
+  tremula:
     main: src/cli.cr
 
 crystal: '>= 1.22.0'

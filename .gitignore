@@ -2,7 +2,7 @@
 /lib/
 /.shards/
 /docs/api/
-/taskhive-journal/
+/tremula-journal/
 *.dwarf
 .DS_Store
 .env

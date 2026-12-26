@@ -1,2 +1,2 @@
 require "spec"
-require "../src/taskhive"
+require "../src/tremula"

@@ -1,0 +1,197 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "tremula.fullname" . }}
+  labels:
+    {{- include "tremula.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "tremula.nodes" . }}
+  replicas: {{ .Values.replicaCount }}
+  # Nodes don't wait for each other. When a cluster starts, they can all load at once.
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  # Gives a new node the time to take its share before the next one is replaced.
+  minReadySeconds: 10
+  selector:
+    matchLabels:
+      {{- include "tremula.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "tremula.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "tremula.config" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "tremula.serviceAccount" . }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.dnsConfig }}
+      dnsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "tremula.podSecurity" . | nindent 8 }}
+      containers:
+        - name: tremula
+          image: {{ include "tremula.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config=/etc/tremula/config/tremula.yml
+            - --node-name=$(POD_NAME)
+            # Not its name, because after a restart that leads to the former address for a while.
+            - --advertise-host=$(POD_IP)
+            {{- if .Values.tls.enabled }}
+            - --advertise-tls-name=$(POD_NAME).{{ include "tremula.nodes" . }}.{{ .Release.Namespace }}.svc
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- with .Values.store.env }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.store.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          ports:
+            - name: tremula
+              containerPort: 7420
+            - name: admin
+              containerPort: 7421
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            {{- include "tremula.containerSecurity" . | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/tremula/config
+              readOnly: true
+            {{- if include "tremula.aclSecret" . }}
+            - name: acl
+              mountPath: /etc/tremula/acl
+              readOnly: true
+            {{- end }}
+            {{- if .Values.peerSecret.existingSecret }}
+            - name: peer
+              mountPath: /etc/tremula/peer
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/tremula/tls
+              readOnly: true
+            {{- end }}
+            - name: data
+              mountPath: /var/lib/tremula
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "tremula.fullname" . }}
+        {{- with include "tremula.aclSecret" . }}
+        - name: acl
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with .Values.peerSecret.existingSecret }}
+        - name: peer
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ required "tls.existingSecret is required with tls.enabled" .Values.tls.existingSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if not .Values.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      affinity:
+        {{- if .Values.affinity }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "tremula.selector" . | nindent 20 }}
+        {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        {{- with .Values.persistence.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
+  {{- end }}

@@ -1,8 +1,8 @@
 require "./spec_helper"
 
-describe "TaskHive Server & Client (Binary CBOR Wire Protocol)" do
-  engine = TaskHive::Engine.new(shard_count: 4, depth_rules: {"sessions" => 2})
-  server = TaskHive::Server.new("127.0.0.1", 0, engine: engine, expiry_interval: 20.milliseconds)
+describe "Tremula Server & Client (Binary CBOR Wire Protocol)" do
+  engine = Tremula::Engine.new(shard_count: 4, depth_rules: {"sessions" => 2})
+  server = Tremula::Server.new("127.0.0.1", 0, engine: engine, expiry_interval: 20.milliseconds)
   port = server.port.not_nil!
 
   before_all do
@@ -15,18 +15,18 @@ describe "TaskHive Server & Client (Binary CBOR Wire Protocol)" do
   end
 
   it "handles structured operations over TCP with native Client" do
-    client = TaskHive::Client.new("127.0.0.1", port)
+    client = Tremula::Client.new("127.0.0.1", port)
     begin
       hello = client.hello
-      hello["server"].should eq "taskhive"
+      hello["server"].should eq "tremula"
       hello["encoding"].should eq "cbor"
       hello["slots"].should eq 4_i64
 
       client.ping.should eq "pong"
 
       # Store a complex session object in a single round-trip
-      session = Hash(String, TaskHive::Value){
-        "user"  => Hash(String, TaskHive::Value){"name" => "Stephen", "active" => true},
+      session = Hash(String, Tremula::Value){
+        "user"  => Hash(String, Tremula::Value){"name" => "Stephen", "active" => true},
         "views" => 0_i64,
         "token" => Bytes[1, 2, 3, 4],
       }
@@ -45,14 +45,14 @@ describe "TaskHive Server & Client (Binary CBOR Wire Protocol)" do
 
       # Verify pipelining preserves request ordering
       results = client.pipeline([
-        TaskHive::Wire::Request.new("incr", "sessions.s100.views"),
-        TaskHive::Wire::Request.new("get", "sessions.s100.user.name"),
-        TaskHive::Wire::Request.new("exists", "sessions.s100.views"),
+        Tremula::Wire::Request.new("incr", "sessions.s100.views"),
+        Tremula::Wire::Request.new("get", "sessions.s100.user.name"),
+        Tremula::Wire::Request.new("exists", "sessions.s100.views"),
       ])
       results.should eq [6_i64, "Stephen", true]
 
       # Verify typed errors propagate cleanly
-      expect_raises(TaskHive::ClientError, /WRONGTYPE/) do
+      expect_raises(Tremula::ClientError, /WRONGTYPE/) do
         client.incr("sessions.s100.user.name")
       end
 
@@ -62,5 +62,37 @@ describe "TaskHive Server & Client (Binary CBOR Wire Protocol)" do
     ensure
       client.close
     end
+  end
+
+  it "buckets unknown operation names under 'unknown' in metrics" do
+    client = Tremula::Client.new("127.0.0.1", port)
+    begin
+      32.times do |i|
+        expect_raises(Tremula::ClientError) do
+          client.call("bogus_op_#{i}_#{"x" * 200}")
+        end
+      end
+      ops = client.metrics["ops"].as(Hash(String, Tremula::Value))
+      ops.keys.none?(&.starts_with?("bogus_op_")).should be_true
+      ops["unknown"].as(Int64).should be >= 16_i64
+    ensure
+      client.close
+    end
+  end
+
+  it "raises if the listening socket closes unexpectedly while running" do
+    ephemeral = Tremula::Server.new("127.0.0.1", 0)
+    done = Channel(Exception?).new(1)
+    spawn do
+      ephemeral.start
+      done.send(nil)
+    rescue ex
+      done.send(ex)
+    end
+    sleep 20.milliseconds
+    ephemeral.@socket.close
+    ex = done.receive
+    ex.should_not be_nil
+    ephemeral.close
   end
 end

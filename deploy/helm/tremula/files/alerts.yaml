@@ -1,0 +1,99 @@
+# Alerts for Prometheus. docs/OPERATIONS.md says what to do about each.
+groups:
+  - name: tremula
+    rules:
+      - alert: TremulaObjectStoreUnreachable
+        expr: tremula_store_outage_seconds > 5
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} can't reach the object store"
+          description: "For {{ $value | humanizeDuration }} so far. Durable writes fail, and no failed node can be replaced."
+      - alert: TremulaWritesFail
+        expr: sum by (instance, code) (rate(tremula_command_errors_total{code=~"NOSTORE|TIMEOUT|NOREPLICAS|OOM"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Writes on {{ $labels.instance }} fail with {{ $labels.code }}"
+          description: "{{ $value | humanize }} per second."
+      - alert: TremulaObjectDamaged
+        expr: increase(tremula_store_damaged_objects_total[1h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} has found damaged data in the object store"
+          description: "The log says which object it is. Its slot can't be loaded until this is solved."
+      - alert: TremulaSlotsNotLoaded
+        expr: tremula_slots{role="loading"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} slots on {{ $labels.instance }} can't be loaded"
+          description: "Nobody can use the data in them."
+      - alert: TremulaTooFewCopies
+        expr: tremula_underreplicated_slots > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} slots of {{ $labels.instance }} have fewer copies than they should"
+          description: "If their primary fails now, they have to be loaded from the object store."
+      - alert: TremulaFailovers
+        expr: sum(increase(tremula_failovers_total[15m])) > 3
+        labels:
+          severity: warning
+        annotations:
+          summary: "Nodes were replaced {{ $value | humanize }} times in 15 minutes"
+          description: "Either they fail, or they are too slow to answer within the failover timeout."
+      - alert: TremulaSlowObjectStore
+        expr: histogram_quantile(0.95, sum by (instance, le) (rate(tremula_store_request_duration_seconds_bucket{operation="create"}[5m]))) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Uploads of {{ $labels.instance }} to the object store are slow"
+          description: "One in 20 takes longer than {{ $value | humanizeDuration }}, and so do durable writes."
+      - alert: TremulaProcessNearMemoryLimit
+        expr: tremula_process_memory_bytes / tremula_process_memory_limit_bytes > 0.9
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} uses {{ $value | humanizePercentage }} of what its container may"
+          description: "Beyond that, the system kills it. The limit for its data is too high for this container."
+      # A cache that evicts is always full.
+      - alert: TremulaMemoryAlmostFull
+        expr: tremula_used_memory_bytes / (tremula_max_memory_bytes > 0) > 0.9 unless on (instance) increase(tremula_evicted_total[1h]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} uses {{ $value | humanizePercentage }} of its memory limit"
+          description: "Beyond that, it starts to evict data, or rejects writes if it must not."
+      - alert: TremulaJournalBroken
+        expr: tremula_journal_healthy == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} can't write its journal"
+          description: "Writes that aren't durable would be lost if all nodes crashed now."
+      - alert: TremulaSecretsFailing
+        expr: tremula_secrets_failing == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} can't use its new tokens or certificates"
+          description: "It goes on with the former ones. The log says what is wrong."
+      - alert: TremulaClientsRefused
+        expr: rate(tremula_refused_connections_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has too many clients, and refuses others"
+          description: "{{ $value | humanize }} per second."

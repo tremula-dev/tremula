@@ -1,14 +1,14 @@
 require "./cluster_helper"
 
-private alias Request = TaskHive::Wire::Request
+private alias Request = Tremula::Wire::Request
 
-private def write_id(number : Int, oldest : Int = number, session : String = "me") : TaskHive::Value
-  [session, number.to_i64, oldest.to_i64] of TaskHive::Value
+private def write_id(number : Int, oldest : Int = number, session : String = "me") : Tremula::Value
+  [session, number.to_i64, oldest.to_i64] of Tremula::Value
 end
 
 # Runs the block in another fiber, and returns what will have its result.
-private def in_background(&block : -> TaskHive::Value) : Channel(TaskHive::Value | Exception)
-  done = Channel(TaskHive::Value | Exception).new(1)
+private def in_background(&block : -> Tremula::Value) : Channel(Tremula::Value | Exception)
+  done = Channel(Tremula::Value | Exception).new(1)
   spawn do
     done.send(block.call)
   rescue ex
@@ -25,8 +25,8 @@ private def nothing_yet(done : Channel, span : Time::Span) : Nil
   end
 end
 
-private def cluster_client(cluster : TestCluster) : TaskHive::ClusterClient
-  TaskHive::ClusterClient.new(cluster.alive.map { |server| {"127.0.0.1", server.port.not_nil!} })
+private def cluster_client(cluster : TestCluster) : Tremula::ClusterClient
+  Tremula::ClusterClient.new(cluster.alive.map { |server| {"127.0.0.1", server.port.not_nil!} })
 end
 
 # Counts with several fibers until told to stop. Every write has to succeed.
@@ -36,7 +36,7 @@ private class Counter
   @stopped = Atomic(Bool).new(false)
   @results = Channel({Hash(String, Int64), Array(String)}).new
 
-  def initialize(@fibers : Int32 = 4, &@incr : String -> TaskHive::Value)
+  def initialize(@fibers : Int32 = 4, &@incr : String -> Tremula::Value)
     @fibers.times { |i| spawn run(i) }
   end
 
@@ -68,12 +68,12 @@ private class Counter
   end
 end
 
-private class ClientProbe < TaskHive::ClusterClient
+private class ClientProbe < Tremula::ClusterClient
   def avoid(id : String) : Nil
-    @failed[id] = TaskHive::Cluster.clock
+    @failed[id] = Tremula::Cluster.clock
   end
 
-  def groups(requests : Array(TaskHive::Wire::Request))
+  def groups(requests : Array(Tremula::Wire::Request))
     by_target(requests, (0...requests.size).to_a)
   end
 end
@@ -123,14 +123,14 @@ describe "Writes in a cluster" do
       path = (0..).each.map { |i| "list#{i}" }.find! { |name| cluster.primary(name) != cluster.servers[0] }
       other = (0..).each.map { |i| "other#{i}" }.find! { |name| cluster.primary(name) == cluster.servers[0] }
       client = cluster.client(cluster.servers[0])
-      requests = Array.new(300) { |i| Request.new("list.push", path, [i.to_i64] of TaskHive::Value) }
+      requests = Array.new(300) { |i| Request.new("list.push", path, [i.to_i64] of Tremula::Value) }
       requests << Request.new("list.len", path)
       requests << Request.new("set", other, "x")
-      result = in_background { client.pipeline(requests).as(TaskHive::Value) }
+      result = in_background { client.pipeline(requests).as(Tremula::Value) }
       cluster.primary(path).abort
       # Other slots don't have to wait.
       client.set(other, "y").should be_true
-      replies = result.receive.as(Array(TaskHive::Value))
+      replies = result.receive.as(Array(Tremula::Value))
       replies[..299].should eq (1_i64..300_i64).to_a
       replies[300].should eq 300
       client.list_range(path).should eq (0_i64..299_i64).to_a
@@ -141,10 +141,10 @@ describe "Writes in a cluster" do
     with_cluster(2, lease_ttl: 5.seconds) do |cluster|
       path = (0..).each.map { |i| "held#{i}" }.find! { |name| cluster.primary(name) != cluster.servers[0] }
       client = cluster.client(cluster.servers[0])
-      done = uninitialized Channel(TaskHive::Value | Exception)
+      done = uninitialized Channel(Tremula::Value | Exception)
       cluster.without_store do
         cluster.primary(path).abort
-        done = in_background { client.incr(path).as(TaskHive::Value) }
+        done = in_background { client.incr(path).as(Tremula::Value) }
         nothing_yet(done, 1.second)
         client.send_no_reply("incr", path)
         client.metrics["held_writes"].as(Int64).should be > 0
@@ -161,10 +161,10 @@ describe "Writes in a cluster" do
       cluster.settle
       path = (0..).each.map { |i| "held#{i}" }.find! { |name| cluster.primary(name) != patient }
       client = cluster.client(patient)
-      done = uninitialized Channel(TaskHive::Value | Exception)
+      done = uninitialized Channel(Tremula::Value | Exception)
       cluster.without_store do
         cluster.primary(path).abort
-        done = in_background { client.incr(path).as(TaskHive::Value) }
+        done = in_background { client.incr(path).as(Tremula::Value) }
         nothing_yet(done, 1.second)
       end
       done.receive.should eq 1
@@ -178,7 +178,7 @@ describe "Writes in a cluster" do
       client = cluster.client(cluster.servers[0])
       cluster.primary(path).abort
       requests = Array.new(3000) { Request.new("incr", path) }
-      replies = in_background { client.pipeline(requests).as(TaskHive::Value) }
+      replies = in_background { client.pipeline(requests).as(Tremula::Value) }
       held = 0
       until result = (select
             when value = replies.receive then value
@@ -186,7 +186,7 @@ describe "Writes in a cluster" do
             end)
         held = Math.max(held, cluster.node(cluster.servers[0]).held_writes)
       end
-      held.should be <= TaskHive::Cluster::Session::MAX_WAITING
+      held.should be <= Tremula::Cluster::Session::MAX_WAITING
       result.should eq (1_i64..3000_i64).to_a
     end
   end
@@ -194,10 +194,10 @@ describe "Writes in a cluster" do
   it "holds batches and writes to many slots, too" do
     with_cluster(3) do |cluster|
       client = cluster.client(cluster.servers[0])
-      children = Hash(String, TaskHive::Value).new
+      children = Hash(String, Tremula::Value).new
       40.times { |i| children["s#{i}"] = i.to_i64 }
       cluster.servers[1].abort
-      client.set("sessions", children.as(TaskHive::Value)).should be_true
+      client.set("sessions", children.as(Tremula::Value)).should be_true
       client.get("sessions", consistency: "primary").should eq children
 
       cluster.add
@@ -205,9 +205,9 @@ describe "Writes in a cluster" do
       cluster.servers[2].abort
       results = Array.new(16) do |i|
         ops = [Request.new("incr", "sessions.s#{i}.n"), Request.new("incr", "sessions.s#{i}.n")]
-        in_background { client.batch([Request.new("set", "sessions.s#{i}", Hash(String, TaskHive::Value).new)] + ops).as(TaskHive::Value) }
+        in_background { client.batch([Request.new("set", "sessions.s#{i}", Hash(String, Tremula::Value).new)] + ops).as(Tremula::Value) }
       end
-      results.each { |result| result.receive.as(Hash(String, TaskHive::Value))["results"].should eq [true, 1_i64, 2_i64] }
+      results.each { |result| result.receive.as(Hash(String, Tremula::Value))["results"].should eq [true, 1_i64, 2_i64] }
 
       cluster.add
       cluster.settle
@@ -237,7 +237,7 @@ describe "Writes in a cluster" do
       sleep 100.milliseconds
       cluster.stores.each_value(&.unreachable = true)
       eventually { cluster.servers.none? { |server| cluster.node(server).leased? } }
-      done = in_background { client.incr("during").as(TaskHive::Value) }
+      done = in_background { client.incr("during").as(Tremula::Value) }
       nothing_yet(done, 500.milliseconds)
       cluster.stores.each_value(&.unreachable = false)
       done.receive.should eq 1
@@ -271,10 +271,10 @@ describe "Writes in a cluster" do
       smart = cluster_client(cluster)
       done = in_background do
         40.times do |round|
-          requests = Array.new(50) { |i| Request.new("list.push", "l#{i % 5}", [(round * 50 + i).to_i64] of TaskHive::Value) }
+          requests = Array.new(50) { |i| Request.new("list.push", "l#{i % 5}", [(round * 50 + i).to_i64] of Tremula::Value) }
           smart.pipeline(requests).each_with_index { |size, i| size.should eq round * 10 + i // 5 + 1 }
         end
-        nil.as(TaskHive::Value)
+        nil.as(Tremula::Value)
       end
       2.times do
         sleep 50.milliseconds
@@ -303,7 +303,7 @@ describe "Writes in a cluster" do
   it "lets a cluster client give up after some time" do
     with_cluster(1) do |cluster|
       server = cluster.servers[0]
-      smart = TaskHive::ClusterClient.new([{"127.0.0.1", server.port.not_nil!}], write_timeout: 200.milliseconds)
+      smart = Tremula::ClusterClient.new([{"127.0.0.1", server.port.not_nil!}], write_timeout: 200.milliseconds)
       smart.incr("a").should eq 1
       server.abort
       expect_raises(IO::Error) { smart.incr("a") }
@@ -346,20 +346,20 @@ describe "Writes in a cluster" do
       with_cluster(2) do |cluster|
         client = cluster.client(cluster.servers[0])
         id = options(write_id: write_id(1))
-        children = Hash(String, TaskHive::Value){"a" => 1_i64, "b" => 2_i64}
+        children = Hash(String, Tremula::Value){"a" => 1_i64, "b" => 2_i64}
         2.times { client.call("set", "sessions", children, id).should be_true }
         client.get("sessions").should eq children
-        batch = [Request.new("incr", "n").to_value.as(TaskHive::Value)]
+        batch = [Request.new("incr", "n").to_value.as(Tremula::Value)]
         2.times do
           reply = client.call("batch", value: batch, opts: options(write_id: write_id(2)))
-          reply.as(Hash(String, TaskHive::Value))["results"].should eq [1_i64]
+          reply.as(Hash(String, Tremula::Value))["results"].should eq [1_i64]
         end
         2.times { client.call("del", "sessions", opts: options(write_id: write_id(3))).should eq 1 }
 
-        ops = TaskHive::Commands::Schema::WRITES
+        ops = Tremula::Commands::Schema::WRITES
         ops.each do |op|
-          definition = TaskHive::Commands::Schema::OPS[op]
-          TaskHive::Commands::Schema.takes_common_opts?(op, definition).should be_true
+          definition = Tremula::Commands::Schema::OPS[op]
+          Tremula::Commands::Schema.takes_common_opts?(op, definition).should be_true
         end
       end
     end
@@ -368,49 +368,49 @@ describe "Writes in a cluster" do
       with_cluster(1) do |cluster|
         client = cluster.client(cluster.servers[0])
         [
-          write_id(1, 2), write_id(1, session: ""), write_id(1, session: "x" * 65), [1_i64] of TaskHive::Value, "me",
+          write_id(1, 2), write_id(1, session: ""), write_id(1, session: "x" * 65), [1_i64] of Tremula::Value, "me",
         ].each do |id|
-          expect_raises(TaskHive::ClientError, /BADREQUEST/) { client.call("incr", "a", opts: options(write_id: id)) }
+          expect_raises(Tremula::ClientError, /BADREQUEST/) { client.call("incr", "a", opts: options(write_id: id)) }
         end
-        expect_raises(TaskHive::ClientError, /BADREQUEST/) { client.call("get", "a", opts: options(write_id: write_id(1))) }
-        nested = [Request.new("incr", "a", opts: options(write_id: write_id(1))).to_value.as(TaskHive::Value)]
-        expect_raises(TaskHive::ClientError, /BADREQUEST/) { client.call("batch", value: nested) }
+        expect_raises(Tremula::ClientError, /BADREQUEST/) { client.call("get", "a", opts: options(write_id: write_id(1))) }
+        nested = [Request.new("incr", "a", opts: options(write_id: write_id(1))).to_value.as(Tremula::Value)]
+        expect_raises(Tremula::ClientError, /BADREQUEST/) { client.call("batch", value: nested) }
         client.get("a").should be_nil
       end
     end
 
     it "can't be used without a cluster" do
-      server = TaskHive::Server.new(port: 0)
+      server = Tremula::Server.new(port: 0)
       spawn server.start
-      client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
-      expect_raises(TaskHive::ClientError, /not part of a cluster/) { client.call("incr", "a", opts: options(write_id: write_id(1))) }
+      client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
+      expect_raises(Tremula::ClientError, /not part of a cluster/) { client.call("incr", "a", opts: options(write_id: write_id(1))) }
       client.incr("a").should eq 1
       client.close
       server.close
     end
 
     it "lets go of results that nobody will ask for" do
-      history = TaskHive::Cluster::WriteHistory.new
-      id = ->(number : Int32, oldest : Int32) { TaskHive::Cluster::WriteId.new("s", number.to_i64, oldest.to_i64) }
+      history = Tremula::Cluster::WriteHistory.new
+      id = ->(number : Int32, oldest : Int32) { Tremula::Cluster::WriteId.new("s", number.to_i64, oldest.to_i64) }
       now = Time.utc
       history.add(id.call(1, 1), 10_i64, "one", now)
       history.add(id.call(2, 1), 11_i64, "two", now)
       history.find(id.call(1, 1)).try(&.response).should eq "one"
       history.add(id.call(3, 2), 12_i64, "three", now)
-      expect_raises(TaskHive::ClientError, /answered/) { history.find(id.call(1, 1)) }
+      expect_raises(Tremula::ClientError, /answered/) { history.find(id.call(1, 1)) }
       history.find(id.call(4, 2)).should be_nil
 
-      copy = TaskHive::Cluster::WriteHistory.new
-      copy.load(TaskHive::Wire::Codec.decode_value(TaskHive::Wire::Codec.encode_value(history.to_value)))
+      copy = Tremula::Cluster::WriteHistory.new
+      copy.load(Tremula::Wire::Codec.decode_value(Tremula::Wire::Codec.encode_value(history.to_value)))
       copy.find(id.call(2, 1)).should eq history.find(id.call(2, 1))
       copy.to_value.should eq history.to_value
 
-      other = TaskHive::Cluster::WriteId.new("t", 1_i64, 1_i64)
+      other = Tremula::Cluster::WriteId.new("t", 1_i64, 1_i64)
       history.add(other, 13_i64, nil, now + 2.hours)
       history.find(id.call(3, 2)).should be_nil
       history.find(other).should_not be_nil
-      5000.times { |i| history.add(TaskHive::Cluster::WriteId.new("x#{i}", 1_i64, 1_i64), 14_i64, nil, now + 2.hours) }
-      history.to_value.as(Array(TaskHive::Value)).size.should eq TaskHive::Cluster::WriteHistory::MAX_SESSIONS
+      5000.times { |i| history.add(Tremula::Cluster::WriteId.new("x#{i}", 1_i64, 1_i64), 14_i64, nil, now + 2.hours) }
+      history.to_value.as(Array(Tremula::Value)).size.should eq Tremula::Cluster::WriteHistory::MAX_SESSIONS
     end
   end
 end

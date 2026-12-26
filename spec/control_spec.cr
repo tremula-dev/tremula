@@ -1,17 +1,17 @@
 require "./cluster_helper"
 
-private alias Control = TaskHive::Cluster::Control
-private alias Lease = TaskHive::Cluster::Lease
+private alias Control = Tremula::Cluster::Control
+private alias Lease = Tremula::Cluster::Lease
 
-private def settings : TaskHive::Cluster::Settings
-  settings = TaskHive::Cluster::Settings.new
+private def settings : Tremula::Cluster::Settings
+  settings = Tremula::Cluster::Settings.new
   settings.slots = 4
   settings
 end
 
-describe TaskHive::Cluster::Control do
+describe Tremula::Cluster::Control do
   it "creates a cluster only once" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     found = Channel(String).new
     8.times { spawn { found.send(Control.open(storage, settings).manifest.secret) } }
     Array.new(8) { found.receive }.uniq.size.should eq 1
@@ -19,7 +19,7 @@ describe TaskHive::Cluster::Control do
   end
 
   it "loses no changes that are made at the same time" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     done = Channel(Nil).new
     5.times do |i|
       control = Control.open(storage, settings)
@@ -41,7 +41,7 @@ describe TaskHive::Cluster::Control do
 
   it "recognizes its own change if the object store only seemed to fail" do
     faulty = FaultyStore.new(ObjectStore::MemoryObjectStore.new)
-    control = Control.open(TaskHive::Storage::ObjectStorage.new(faulty), settings)
+    control = Control.open(Tremula::Storage::ObjectStorage.new(faulty), settings)
     failures = 2
     faulty.after_create = ->(_name : String) do
       raise ObjectStore::Error.new("connection lost") if (failures -= 1) >= 0
@@ -58,11 +58,11 @@ describe TaskHive::Cluster::Control do
   end
 
   it "doesn't overwrite newer manifests when old ones are gone" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     sleeper = Control.open(storage, settings)
     control = Control.open(storage, settings)
     250.times { |i| control.update { |draft| draft.rules["r#{i}"] = 1; true } }
-    now = TaskHive::Cluster.clock
+    now = Tremula::Cluster.clock
     control.prune(now)
     control.prune(now + Control::MAX_BLIND_MS)
     # Someone could still try to create one of them.
@@ -75,11 +75,11 @@ describe TaskHive::Cluster::Control do
   end
 end
 
-describe TaskHive::Cluster::Lease do
+describe Tremula::Cluster::Lease do
   it "can't be renewed once another node has ended it" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     lease = Lease.new(storage, "a~1", 100_i64)
-    watch = TaskHive::Cluster::LeaseWatch.new(storage, 100_i64)
+    watch = Tremula::Cluster::LeaseWatch.new(storage, 100_i64)
     lease.valid?.should be_false
     5.times do
       lease.renew { }
@@ -108,7 +108,7 @@ describe TaskHive::Cluster::Lease do
 
   it "counts from when the renewal started, and survives failures that aren't any" do
     faulty = FaultyStore.new(ObjectStore::MemoryObjectStore.new)
-    lease = Lease.new(TaskHive::Storage::ObjectStorage.new(faulty), "a~1", 200_i64)
+    lease = Lease.new(Tremula::Storage::ObjectStorage.new(faulty), "a~1", 200_i64)
     faulty.after_create = ->(_name : String) do
       sleep 100.milliseconds
       raise ObjectStore::Error.new("connection lost")
@@ -123,9 +123,9 @@ describe TaskHive::Cluster::Lease do
   end
 
   it "tells whether a node that is over has come back with what it had" do
-    storage = TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
+    storage = Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
     first, second = Lease.new(storage, "a~1", 50_i64), Lease.new(storage, "b~1", 50_i64)
-    watch = TaskHive::Cluster::LeaseWatch.new(storage, 50_i64)
+    watch = Tremula::Cluster::LeaseWatch.new(storage, 50_i64)
     {first, second}.each(&.renew { })
     watch.observe(["a~1", "b~1"])
     sleep 200.milliseconds
@@ -134,7 +134,7 @@ describe TaskHive::Cluster::Lease do
     watch.revoke("a~1").should be_true
     watch.returned?("a~1").should be_false
 
-    again = TaskHive::Cluster::LeaseWatch.new(storage, 50_i64)
+    again = Tremula::Cluster::LeaseWatch.new(storage, 50_i64)
     # Whether someone has ended the lease or not.
     {"a~1", "b~1"}.each do |id|
       again.bury(id)
@@ -146,7 +146,7 @@ describe TaskHive::Cluster::Lease do
   end
 
   it "asks before it becomes valid again" do
-    lease = Lease.new(TaskHive::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new), "a~1", 50_i64)
+    lease = Lease.new(Tremula::Storage::ObjectStorage.new(ObjectStore::MemoryObjectStore.new), "a~1", 50_i64)
     lease.renew { }
     lease.renew { fail "It is still valid" }
     sleep 60.milliseconds

@@ -1,12 +1,12 @@
 require "option_parser"
 require "json"
-require "./taskhive"
-require "./taskhive/backup_command"
+require "./tremula"
+require "./tremula/backup_command"
 
-private def json_to_value(any : JSON::Any) : TaskHive::Value
+private def json_to_value(any : JSON::Any) : Tremula::Value
   case raw = any.raw
   when Hash(String, JSON::Any)
-    m = Hash(String, TaskHive::Value).new(initial_capacity: raw.size)
+    m = Hash(String, Tremula::Value).new(initial_capacity: raw.size)
     raw.each { |k, v| m[k] = json_to_value(v) }
     m
   when Array(JSON::Any)
@@ -18,12 +18,12 @@ private def json_to_value(any : JSON::Any) : TaskHive::Value
   end
 end
 
-private def format_value(val : TaskHive::Value, indent : Int32 = 0) : String
+private def format_value(val : Tremula::Value, indent : Int32 = 0) : String
   pad = "  " * indent
   case val
   when Nil
     "nil"
-  when Hash(String, TaskHive::Value)
+  when Hash(String, Tremula::Value)
     return "{}" if val.empty?
     lines = ["{"]
     val.each do |k, v|
@@ -31,7 +31,7 @@ private def format_value(val : TaskHive::Value, indent : Int32 = 0) : String
     end
     lines << "#{pad}}"
     lines.join("\n")
-  when Array(TaskHive::Value)
+  when Array(Tremula::Value)
     return "[]" if val.empty?
     if val.all? { |x| !x.is_a?(Hash) && !x.is_a?(Array) }
       "[" + val.map { |x| format_value(x) }.join(", ") + "]"
@@ -50,17 +50,17 @@ end
 
 private def run_shell(args : Array(String)) : Nil
   host = "127.0.0.1"
-  port = TaskHive::Server::DEFAULT_PORT
-  token = ENV["TASKHIVE_TOKEN"]?
+  port = Tremula::Server::DEFAULT_PORT
+  token = ENV["TREMULA_TOKEN"]?
   use_tls = false
   ca : String? = nil
   commands = Array(String).new
 
   OptionParser.parse(args) do |parser|
-    parser.banner = "Usage: taskhive shell [options]"
+    parser.banner = "Usage: tremula shell [options]"
     parser.on("-h HOST", "--host=HOST", "Server host (default: 127.0.0.1)") { |v| host = v }
-    parser.on("-p PORT", "--port=PORT", "Server port (default: #{TaskHive::Server::DEFAULT_PORT})") { |v| port = v.to_i }
-    parser.on("-t TOKEN", "--token=TOKEN", "Authentication token. Other users of the machine can see it, so better set TASKHIVE_TOKEN") { |v| token = v }
+    parser.on("-p PORT", "--port=PORT", "Server port (default: #{Tremula::Server::DEFAULT_PORT})") { |v| port = v.to_i }
+    parser.on("-t TOKEN", "--token=TOKEN", "Authentication token. Other users of the machine can see it, so better set TREMULA_TOKEN") { |v| token = v }
     parser.on("-e COMMAND", "--execute=COMMAND", "Run a command and exit, with status 1 if it fails (repeatable)") { |v| commands << v }
     parser.on("--tls", "Connect using TLS") { use_tls = true }
     parser.on("--tls-ca=FILE", "CA certificate that the certificate of the server is signed with") { |v| ca = v }
@@ -72,7 +72,7 @@ private def run_shell(args : Array(String)) : Nil
     tls = OpenSSL::SSL::Context::Client.new
     tls.ca_certificates = file
   end
-  client = TaskHive::Client.new(host, port, tls: tls)
+  client = Tremula::Client.new(host, port, tls: tls)
   if tok = token
     client.auth(tok)
   end
@@ -83,9 +83,9 @@ private def run_shell(args : Array(String)) : Nil
     exit worked ? 0 : 1
   end
 
-  puts "Connected to TaskHive #{host}:#{port}. Type 'help' for commands, 'exit' to quit."
+  puts "Connected to Tremula #{host}:#{port}. Type 'help' for commands, 'exit' to quit."
   loop do
-    print "taskhive> "
+    print "tremula> "
     STDOUT.flush
     line = gets.try(&.strip) || break
     next if line.empty?
@@ -96,7 +96,7 @@ private def run_shell(args : Array(String)) : Nil
 end
 
 # Returns whether it worked.
-private def run_command(client : TaskHive::Client, line : String) : Bool
+private def run_command(client : Tremula::Client, line : String) : Bool
   parts = line.strip.split(' ', 3)
   command = parts[0].downcase
   path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
@@ -109,7 +109,7 @@ private def run_command(client : TaskHive::Client, line : String) : Bool
     puts format_value(client.get(path.call))
   when "set"
     raw = parts[2]? || ""
-    val : TaskHive::Value = begin
+    val : Tremula::Value = begin
       json_to_value(JSON.parse(raw))
     rescue
       raw
@@ -121,7 +121,7 @@ private def run_command(client : TaskHive::Client, line : String) : Bool
     delta = parts[2]?.try(&.to_i64?) || 1_i64
     puts client.incr(path.call, delta)
   when "ls", "children"
-    puts format_value(client.children(parts[1]? || ".").map(&.as(TaskHive::Value)))
+    puts format_value(client.children(parts[1]? || ".").map(&.as(Tremula::Value)))
   when "info"
     puts format_value(client.info)
   when "metrics"
@@ -156,8 +156,8 @@ end
 # Reports mistakes in the configuration without a stack trace.
 private def configure(&)
   yield
-rescue ex : ArgumentError | IO::Error | OptionParser::Exception | YAML::ParseException | OpenSSL::Error | ObjectStore::Error | Socket::Error | TaskHive::Error
-  abort "taskhive: #{ex.message}"
+rescue ex : ArgumentError | IO::Error | OptionParser::Exception | YAML::ParseException | OpenSSL::Error | ObjectStore::Error | Socket::Error | Tremula::Error
+  abort "tremula: #{ex.message}"
 end
 
 if ARGV.first? == "shell"
@@ -166,28 +166,28 @@ if ARGV.first? == "shell"
 end
 
 if (command = ARGV.first?) && command.in?("backup", "restore")
-  configure { TaskHive::BackupCommand.run(command, ARGV[1..]) }
+  configure { Tremula::BackupCommand.run(command, ARGV[1..]) }
   exit
 end
 
 # Pre-scan for --config FILE so CLI flags override YAML defaults
-config = TaskHive::Config.new
+config = Tremula::Config.new
 ARGV.each_with_index do |arg, idx|
   if arg.starts_with?("--config=")
-    config = configure { TaskHive::Config.load_file(arg.split("=", 2)[1]) }
+    config = configure { Tremula::Config.load_file(arg.split("=", 2)[1]) }
   elsif arg == "--config" || arg == "-c"
     if file = ARGV[idx + 1]?
-      config = configure { TaskHive::Config.load_file(file) }
+      config = configure { Tremula::Config.load_file(file) }
     end
   end
 end
 
 # For containers, which have to listen on all interfaces.
-ENV["TASKHIVE_HOST"]?.try { |host| config.host = host }
+ENV["TREMULA_HOST"]?.try { |host| config.host = host }
 
 configure do
   OptionParser.parse(ARGV) do |parser|
-    parser.banner = "Usage: taskhive [options]\n       taskhive shell | backup | restore [options]"
+    parser.banner = "Usage: tremula [options]\n       tremula shell | backup | restore [options]"
 
     parser.on("-c FILE", "--config=FILE", "Load YAML configuration file") { |_| }
     parser.on("-h HOST", "--host=HOST", "Bind address (default: #{config.host})") { |v| config.host = v }
@@ -195,7 +195,7 @@ configure do
     parser.on("--admin-host=HOST", "Admin HTTP bind address (default: #{config.admin_host})") { |v| config.admin_host = v }
     parser.on("--admin-port=PORT", "Enable HTTP admin server (/healthz, /readyz, /metrics)") { |v| config.admin_port = v.to_i }
     parser.on("-w N", "--workers=N", "Parallel worker threads under -Dexecution_context (default: #{config.workers})") { |v| config.workers = v.to_i }
-    parser.on("--slots=N", "Number of slots that the data is divided into. Only taskhive restore can change it afterwards (default: #{config.slots})") { |v| config.slots = v.to_i }
+    parser.on("--slots=N", "Number of slots that the data is divided into. Only tremula restore can change it afterwards (default: #{config.slots})") { |v| config.slots = v.to_i }
     parser.on("--default-depth=N", "Default namespace shard depth (default: #{config.default_depth})") { |v| config.default_depth = v.to_i }
     parser.on("--shard-depth=RULE", "Namespace shard depth rule, e.g. sessions=2 (repeatable)") do |v|
       parts = v.split("=", 2)
@@ -217,7 +217,7 @@ configure do
     parser.on("--write-consistency=LEVEL", "What writes wait for by default: eventual | replicated | durable (default: #{config.write_consistency})") { |v| config.write_consistency = v }
     parser.on("--flush-interval=MS", "Least time between two uploads to the object store. Writes that come up in the meantime share the next one (default: #{config.flush_interval_ms})") { |v| config.flush_interval_ms = v.to_i64 }
     parser.on("--checkpoint-interval=SECS", "How often changed slots are saved as a whole (default: #{config.checkpoint_interval_s})") { |v| config.checkpoint_interval_s = v.to_i64 }
-    parser.on("--journal=DIR", "Local directory of this node for writes that aren't in the object store yet, so that they survive if all nodes crash (default with --store: taskhive-journal/PORT)") do |v|
+    parser.on("--journal=DIR", "Local directory of this node for writes that aren't in the object store yet, so that they survive if all nodes crash (default with --store: tremula-journal/PORT)") do |v|
       config.journal = v
       config.journal_enabled = true
     end
@@ -244,7 +244,7 @@ configure do
     parser.on("--tls-cert=FILE", "TLS certificate PEM file") { |v| config.tls_cert = v }
     parser.on("--tls-key=FILE", "TLS private key PEM file") { |v| config.tls_key = v }
     parser.on("-v", "--version", "Show version") do
-      puts "TaskHive v#{TaskHive::VERSION}"
+      puts "Tremula v#{Tremula::VERSION}"
       exit
     end
     parser.on("--help", "Show help") do
@@ -257,22 +257,22 @@ end
 server, admin_http = configure do
   settings = config.cluster_settings
   config.check_access
-  secrets = TaskHive::Secrets.new(config)
+  secrets = Tremula::Secrets.new(config)
   if !config.tokens? && !config.local?
     Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl-file to change that" }
   end
 
-  storage = config.store.try { |uri| TaskHive::Storage::ObjectStorage.open(uri) }
+  storage = config.store.try { |uri| Tremula::Storage::ObjectStorage.open(uri) }
   slots = config.slots
   default_depth = config.default_depth
   if storage
     # An existing cluster decides this.
-    manifest = TaskHive::Cluster::Control.open(storage, settings).manifest
+    manifest = Tremula::Cluster::Control.open(storage, settings).manifest
     slots = manifest.slot_count
     default_depth = manifest.default_depth
   end
 
-  engine = TaskHive::Engine.new(
+  engine = Tremula::Engine.new(
     shard_count: slots,
     default_depth: default_depth,
     depth_rules: config.shard_depths,
@@ -280,7 +280,7 @@ server, admin_http = configure do
     eviction_policy: config.eviction_policy,
   )
 
-  server = TaskHive::Server.new(
+  server = Tremula::Server.new(
     host: config.host,
     port: config.port,
     engine: engine,
@@ -303,7 +303,7 @@ server, admin_http = configure do
   server.secrets = secrets
   secrets.watch(server)
 
-  admin = config.admin_port.try { |port| TaskHive::AdminHttpServer.new(server, host: config.admin_host, port: port) }
+  admin = config.admin_port.try { |port| Tremula::AdminHttpServer.new(server, host: config.admin_host, port: port) }
   {server, admin}
 end
 
@@ -311,25 +311,49 @@ if admin = admin_http
   spawn admin.start
 end
 
+DRAIN_TIMEOUT = 120.seconds
+
 stopped = Channel(Nil).new
 stopping = Atomic(Bool).new(false)
+abort_drain = Atomic(Bool).new(false)
 Process.on_terminate do
-  next if stopping.swap(true)
-  spawn do
-    if config.drain_on_shutdown && (cluster = server.cluster)
-      begin
-        cluster.drain
-        until cluster.drained?
-          sleep 100.milliseconds
-        end
-      rescue ex : TaskHive::ClientError
-        # This is the only node. Its slots stay in the object store.
-        Log.warn { ex.message }
-      end
+  if stopping.swap(true)
+    if !abort_drain.swap(true)
+      Log.warn { "Second termination signal received; stopping drain" }
     end
-    admin_http.try &.close
-    server.close
-    stopped.close
+    next
+  end
+  spawn do
+    begin
+      if config.drain_on_shutdown && (cluster = server.cluster)
+        begin
+          cluster.drain
+          deadline = Time.instant + DRAIN_TIMEOUT
+          until cluster.drained? || abort_drain.get
+            if Time.instant >= deadline
+              Log.warn { "Drain on shutdown timed out after #{DRAIN_TIMEOUT.total_seconds.to_i}s" }
+              break
+            end
+            sleep 100.milliseconds
+          end
+        rescue ex
+          # This may be the only node, or the store/cluster may be unreachable.
+          Log.warn { "Drain on shutdown failed: #{ex.message}" }
+        end
+      end
+    ensure
+      begin
+        admin_http.try &.close
+      rescue ex
+        Log.warn { "Closing admin server: #{ex.message}" }
+      end
+      begin
+        server.close
+      rescue ex
+        Log.warn { "Closing server: #{ex.message}" }
+      end
+      stopped.close
+    end
   end
 end
 
@@ -338,9 +362,14 @@ Signal::HUP.trap { spawn { server.secrets.try(&.reload(server, force: true)) } }
 
 begin
   server.start
-rescue ex : TaskHive::Error
+rescue ex : Tremula::Error
   # It may have been stopped before it had joined the cluster.
   raise ex unless stopping.get
 end
 # The accept loop ends before the server has left the cluster.
-stopped.receive? if stopping.get
+if stopping.get
+  stopped.receive?
+else
+  Log.error { "Server stopped unexpectedly" }
+  exit 1
+end

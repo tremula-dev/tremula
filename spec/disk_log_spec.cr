@@ -1,13 +1,13 @@
 require "spec"
 require "file_utils"
-require "../src/taskhive"
+require "../src/tremula"
 
-private alias DiskLog = TaskHive::Cluster::DiskLog
-private alias Entry = TaskHive::Cluster::Entry
-private alias WriteId = TaskHive::Cluster::WriteId
+private alias DiskLog = Tremula::Cluster::DiskLog
+private alias Entry = Tremula::Cluster::Entry
+private alias WriteId = Tremula::Cluster::WriteId
 
 private def with_directory(& : String ->) : Nil
-  directory = File.tempname("taskhive", "journal")
+  directory = File.tempname("tremula", "journal")
   begin
     yield directory
   ensure
@@ -249,7 +249,7 @@ describe DiskLog do
       results = Channel(Exception?).new
       50.times do |i|
         8.times do |node|
-          TaskHive::Cluster::Background.start do
+          Tremula::Cluster::Background.start do
             DiskLog.new("#{directory}/#{i}/a/b/c/#{node}", "secret").close
             results.send(nil)
           rescue ex

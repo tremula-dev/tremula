@@ -1,7 +1,7 @@
 # Publishes a version when its tag is pushed: git tag v1.2.3 && git push origin v1.2.3
 #
-# - ghcr.io/OWNER/taskhive:1.2.3 (and :1.2, :latest), for x86-64 and ARM
-# - oci://ghcr.io/OWNER/charts/taskhive, version 1.2.3
+# - ghcr.io/OWNER/tremula:1.2.3 (and :1.2, :latest), for x86-64 and ARM
+# - oci://ghcr.io/OWNER/charts/tremula, version 1.2.3
 # - a GitHub release with programs for Linux that need no libraries
 name: Release
 
@@ -34,10 +34,10 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           grep -qx "version: $version" shard.yml || { echo "::error::shard.yml has another version than $version"; exit 1; }
-          grep -q "\"$version\"" src/taskhive/version.cr || { echo "::error::src/taskhive/version.cr has another version than $version"; exit 1; }
+          grep -q "\"$version\"" src/tremula/version.cr || { echo "::error::src/tremula/version.cr has another version than $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # Names of images have no capital letters.
-          echo "image=ghcr.io/${OWNER,,}/taskhive" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${OWNER,,}/tremula" >> "$GITHUB_OUTPUT"
 
   ci:
     needs: version
@@ -73,7 +73,7 @@ jobs:
           context: .
           platforms: linux/${{ matrix.arch }}
           labels: |
-            org.opencontainers.image.title=TaskHive
+            org.opencontainers.image.title=Tremula
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.version.outputs.version }}
@@ -89,8 +89,8 @@ jobs:
         run: |
           mkdir -p out/digests
           docker buildx build --file deploy/release.Dockerfile --output type=local,dest=out/program .
-          ./out/program/taskhive --version | grep -F "$VERSION"
-          tar -czf "out/taskhive-$VERSION-linux-$ARCH.tar.gz" -C out/program taskhive -C "$PWD" LICENSE README.md
+          ./out/program/tremula --version | grep -F "$VERSION"
+          tar -czf "out/tremula-$VERSION-linux-$ARCH.tar.gz" -C out/program tremula -C "$PWD" LICENSE README.md
           rm -r out/program
       - name: Digest
         env:
@@ -143,11 +143,11 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # In the published one, the image is known.
-          sed -i "s|^  repository: \"\"$|  repository: $IMAGE|" deploy/helm/taskhive/values.yaml
-          grep -qx "  repository: $IMAGE" deploy/helm/taskhive/values.yaml
-          helm package deploy/helm/taskhive --version "$VERSION" --app-version "$VERSION" --destination out
+          sed -i "s|^  repository: \"\"$|  repository: $IMAGE|" deploy/helm/tremula/values.yaml
+          grep -qx "  repository: $IMAGE" deploy/helm/tremula/values.yaml
+          helm package deploy/helm/tremula --version "$VERSION" --app-version "$VERSION" --destination out
           helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
-          helm push "out/taskhive-$VERSION.tgz" "oci://${IMAGE%/taskhive}/charts"
+          helm push "out/tremula-$VERSION.tgz" "oci://${IMAGE%/tremula}/charts"
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

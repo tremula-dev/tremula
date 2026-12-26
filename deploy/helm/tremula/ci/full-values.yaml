@@ -1,0 +1,30 @@
+image:
+  repository: example.com/tremula
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+imagePullSecrets: [{name: registry}]
+replicaCount: 5
+replicationFactor: 3
+store:
+  uri: gs://bucket/prefix
+  existingSecret: store
+  env: [{name: AWS_REGION, value: eu-west-1}]
+acl:
+  tokens:
+    - "sha256:0000000000000000000000000000000000000000000000000000000000000000:app:sessions=rw,*=r"
+peerSecret: {existingSecret: peer}
+tls: {enabled: true, existingSecret: tls}
+config:
+  shard_depths: {sessions: 2}
+  eviction: allkeys-lru
+  max_memory: 1000000000
+backup: {enabled: true, uri: "gs://backups/tremula"}
+metrics:
+  serviceMonitor: {enabled: true, labels: {release: prometheus}}
+  prometheusRule: {enabled: true}
+networkPolicy:
+  enabled: true
+  clients: [{namespaceSelector: {matchLabels: {app: web}}}]
+  monitoring: [{namespaceSelector: {}}]
+nodeSelector: {disk: ssd}
+tolerations: [{operator: Exists}]
+topologySpreadConstraints: [{maxSkew: 1, topologyKey: zone, whenUnsatisfiable: ScheduleAnyway}]

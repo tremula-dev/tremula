@@ -1,12 +1,12 @@
 require "./cluster_helper"
 require "weak_ref"
 
-private def request(op : String, path : String? = nil, value : TaskHive::Value = nil) : TaskHive::Wire::Request
-  TaskHive::Wire::Request.new(op, path, value)
+private def request(op : String, path : String? = nil, value : Tremula::Value = nil) : Tremula::Wire::Request
+  Tremula::Wire::Request.new(op, path, value)
 end
 
-private def batch(*requests) : TaskHive::Wire::Request
-  request("batch", value: requests.to_a.map(&.to_value.as(TaskHive::Value)))
+private def batch(*requests) : Tremula::Wire::Request
+  request("batch", value: requests.to_a.map(&.to_value.as(Tremula::Value)))
 end
 
 lib LibGC
@@ -35,11 +35,11 @@ private def overwrite_stack : Nil
 end
 
 # Fails if adding `count` keys isn't counted as about what they take.
-private def compare_memory(name : String, count : Int32, evict : Bool = false, & : TaskHive::Engine, String ->) : TaskHive::Engine
+private def compare_memory(name : String, count : Int32, evict : Bool = false, & : Tremula::Engine, String ->) : Tremula::Engine
   engine = if evict
-             TaskHive::Engine.new(shard_count: 16, max_memory_bytes: Int64::MAX, eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU)
+             Tremula::Engine.new(shard_count: 16, max_memory_bytes: Int64::MAX, eviction_policy: Tremula::EvictionPolicy::AllKeysLRU)
            else
-             TaskHive::Engine.new(shard_count: 16)
+             Tremula::Engine.new(shard_count: 16)
            end
   before = live_heap
   count.times { |i| yield engine, "key#{i}" }
@@ -53,16 +53,16 @@ end
 describe "Accounting for memory" do
   it "ends where it began once everything is deleted" do
     {
-      ->(e : TaskHive::Engine) { 20.times { e.list_push("s.items", ["x" * 100] of TaskHive::Value, left: false) } },
-      ->(e : TaskHive::Engine) { e.set("s.blob", "x" * 5000); nil },
-      ->(e : TaskHive::Engine) { 20.times { e.stream_add("s.events", "x" * 100) } },
-      ->(e : TaskHive::Engine) { 20.times { e.merge("s", options(blob: "x" * 5000)) } },
-      ->(e : TaskHive::Engine) { 20.times { |i| e.zset_add("s.z", [{i.to_i64.as(TaskHive::Value), 1.0}]) } },
+      ->(e : Tremula::Engine) { 20.times { e.list_push("s.items", ["x" * 100] of Tremula::Value, left: false) } },
+      ->(e : Tremula::Engine) { e.set("s.blob", "x" * 5000); nil },
+      ->(e : Tremula::Engine) { 20.times { e.stream_add("s.events", "x" * 100) } },
+      ->(e : Tremula::Engine) { 20.times { e.merge("s", options(blob: "x" * 5000)) } },
+      ->(e : Tremula::Engine) { 20.times { |i| e.zset_add("s.z", [{i.to_i64.as(Tremula::Value), 1.0}]) } },
     }.each do |grow|
-      engine = TaskHive::Engine.new(shard_count: 1)
+      engine = Tremula::Engine.new(shard_count: 1)
       before = engine.total_used_bytes
       10.times do
-        engine.set("s", options(blob: "", items: [] of TaskHive::Value))
+        engine.set("s", options(blob: "", items: [] of Tremula::Value))
         grow.call(engine)
         engine.total_used_bytes.should be > before
         engine.delete("s")
@@ -74,13 +74,13 @@ describe "Accounting for memory" do
 
   # The memory limit only protects the process if this is right.
   it "comes close to what the process takes" do
-    numbers = Array(TaskHive::Value).new(50) { |i| i.to_i64.as(TaskHive::Value) }
+    numbers = Array(Tremula::Value).new(50) { |i| i.to_i64.as(Tremula::Value) }
     scores = numbers.map { |member| {member, 1.0} }
-    fields = Hash(String, TaskHive::Value).new
+    fields = Hash(String, Tremula::Value).new
     20.times { |i| fields["field#{i}"] = i.to_i64 }
     later = Time.utc + 1.hour
     # Engines that go away meanwhile would distort it.
-    engines = Array(TaskHive::Engine).new
+    engines = Array(Tremula::Engine).new
 
     engines << compare_memory("numbers", 20_000) { |engine, key| engine.set(key, 1_i64) }
     engines << compare_memory("short texts", 20_000) { |engine, key| engine.set(key, "0123456789abcdef") }
@@ -98,7 +98,7 @@ describe "Accounting for memory" do
 
   it "doesn't keep notes about what was deleted" do
     now = Time.utc
-    engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU)
+    engine = Tremula::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: Tremula::EvictionPolicy::AllKeysLRU)
     engine.set("stays", 1_i64, expires_at: now + 1.minute, now: now)
     5_000.times do |i|
       engine.set("k#{i}", 1_i64, expires_at: now + 1.hour, now: now)
@@ -113,13 +113,13 @@ describe "Accounting for memory" do
 
   it "finds what can be evicted behind notes about what was deleted" do
     now = Time.utc
-    [TaskHive::EvictionPolicy::AllKeysLRU, TaskHive::EvictionPolicy::VolatileTTL].each do |policy|
-      engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: policy)
+    [Tremula::EvictionPolicy::AllKeysLRU, Tremula::EvictionPolicy::VolatileTTL].each do |policy|
+      engine = Tremula::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: policy)
       engine.set("lasting", 1_i64, now: now) if policy.volatile_ttl?
       1_000.times { |i| engine.set("gone#{i}", 1_i64, expires_at: now + 1.minute, now: now) }
       500.times { |i| engine.set("k#{i}", 1_i64, expires_at: now + 1.hour, now: now) }
       1_000.times { |i| engine.delete("gone#{i}") }
-      found = engine.shards[0].victims(100, now).map { |path| TaskHive::Paths.join(path) }
+      found = engine.shards[0].victims(100, now).map { |path| Tremula::Paths.join(path) }
       found.uniq.size.should eq 100
       found.all?(&.starts_with?("k")).should be_true
       found.should contain "k0"
@@ -131,18 +131,18 @@ describe "Accounting for memory" do
   end
 
   it "doesn't apply writes that it rejects for lack of memory" do
-    engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 2_000_i64)
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
-    Array.new(10) { |i| dispatcher.execute(request("set", "k#{i}", "x" * 1000)) }.last.as(TaskHive::ClientError).code.should eq "OOM"
+    engine = Tremula::Engine.new(shard_count: 1, max_memory_bytes: 2_000_i64)
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
+    Array.new(10) { |i| dispatcher.execute(request("set", "k#{i}", "x" * 1000)) }.last.as(Tremula::ClientError).code.should eq "OOM"
     engine.total_used_bytes.should be < 4_000
     kept = engine.children
-    dispatcher.execute(request("set", "other", "x" * 1000)).should be_a(TaskHive::ClientError)
+    dispatcher.execute(request("set", "other", "x" * 1000)).should be_a(Tremula::ClientError)
     engine.children.should eq kept
   end
 
   it "doesn't evict what no longer has a TTL under volatile-ttl" do
-    engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 2_000_i64, eviction_policy: TaskHive::EvictionPolicy::VolatileTTL)
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
+    engine = Tremula::Engine.new(shard_count: 1, max_memory_bytes: 2_000_i64, eviction_policy: Tremula::EvictionPolicy::VolatileTTL)
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
     engine.set("keep", "important", expires_at: Time.utc + 1.hour)
     engine.persist("keep")
     engine.set("drop", "x" * 1000, expires_at: Time.utc + 1.hour)
@@ -155,7 +155,7 @@ end
 describe "Expiry" do
   it "sweeps what was touched or changed after its TTL was set" do
     now = Time.utc
-    engine = TaskHive::Engine.new(shard_count: 1)
+    engine = Tremula::Engine.new(shard_count: 1)
     before = engine.total_used_bytes
     100.times do |i|
       engine.set("idle#{i}", "x", idle_ttl_ms: 10_000_i64, now: now)
@@ -173,18 +173,18 @@ end
 
 describe "Batches" do
   it "undo everything if one operation fails" do
-    engine = TaskHive::Engine.new(shard_count: 1)
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
+    engine = Tremula::Engine.new(shard_count: 1)
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
     engine.set("a", options(s: "text", n: 1_i64))
     before = engine.get("a")
     failed = dispatcher.execute(batch(request("set", "a.x", 1_i64), request("incr", "a.n"), request("del", "a.n"), request("incr", "a.s")))
-    failed.as(TaskHive::ClientError).code.should eq "WRONGTYPE"
+    failed.as(Tremula::ClientError).code.should eq "WRONGTYPE"
     engine.get("a").should eq before
   end
 
   it "are never seen half done" do
-    engine = TaskHive::Engine.new(shard_count: 1)
-    dispatcher = TaskHive::Commands::Dispatcher.new(engine)
+    engine = Tremula::Engine.new(shard_count: 1)
+    dispatcher = Tremula::Commands::Dispatcher.new(engine)
     write = ->(n : Int64) { dispatcher.execute(batch(request("set", "a.first", n), request("set", "a.second", n), request("set", "a.third", n))) }
     write.call(0_i64)
     stopped = Atomic(Bool).new(false)
@@ -194,7 +194,7 @@ describe "Batches" do
       readers.spawn do
         count = 0
         until stopped.get
-          seen = engine.get("a").as(Hash(String, TaskHive::Value))
+          seen = engine.get("a").as(Hash(String, Tremula::Value))
           count += 1 if seen["first"] != seen["second"] || seen["first"] != seen["third"]
         end
         torn.send(count)
@@ -208,7 +208,7 @@ end
 
 describe "Versions" do
   it "of a parent change with its descendants" do
-    engine = TaskHive::Engine.new
+    engine = Tremula::Engine.new
     engine.set("doc", options(a: 1_i64))
     version = engine.get_meta("doc").not_nil!["version"].as(Int64).to_u64
     engine.set("doc.a", 2_i64)
@@ -219,30 +219,30 @@ end
 
 describe "Shard depths" do
   it "can't be changed for a namespace in use" do
-    engine = TaskHive::Engine.new(shard_count: 4)
+    engine = Tremula::Engine.new(shard_count: 4)
     engine.set("s.k.v", 1_i64)
-    expect_raises(TaskHive::Error) { engine.set_depth("s", 2) }
+    expect_raises(Tremula::Error) { engine.set_depth("s", 2) }
     engine.get("s.k.v").should eq 1_i64
     engine.set_depth("t", 2)
     engine.set("t.k.v", 1_i64)
-    expect_raises(TaskHive::Error) { engine.remove_depth("t") }
+    expect_raises(Tremula::Error) { engine.remove_depth("t") }
   end
 end
 
 describe "Integers" do
   it "stay as they are when they would overflow" do
-    engine = TaskHive::Engine.new
+    engine = Tremula::Engine.new
     engine.set("n", Int64::MAX.to_s)
-    expect_raises(TaskHive::Error) { engine.incr_by("n", 1_i64) }
+    expect_raises(Tremula::Error) { engine.incr_by("n", 1_i64) }
     engine.get("n").should eq Int64::MAX.to_s
   end
 end
 
 describe "Shards that have been reset" do
   it "don't keep the data that they had" do
-    shards = Array.new(20) { |i| TaskHive::Shard.new(i) }
+    shards = Array.new(20) { |i| Tremula::Shard.new(i) }
     roots = shards.map do |shard|
-      shard.set(TaskHive::Paths.parse("a.b"), "x" * 100)
+      shard.set(Tremula::Paths.parse("a.b"), "x" * 100)
       WeakRef.new(shard.@root).tap { shard.reset! }
     end
     GC.collect

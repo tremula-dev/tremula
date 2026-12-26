@@ -2,7 +2,7 @@ require "./network_helper"
 
 # A cluster with the usual settings for what writes wait for.
 private def with_defaults(size : Int32, store_timeout : Time::Span = 500.milliseconds, **options, & : SplitCluster ->) : Nil
-  defaults = TaskHive::Cluster::Settings.new
+  defaults = Tremula::Cluster::Settings.new
   cluster = SplitCluster.new(size, **options) do |settings|
     settings.write_consistency = defaults.write_consistency
     settings.store_timeout = store_timeout
@@ -15,13 +15,13 @@ private def with_defaults(size : Int32, store_timeout : Time::Span = 500.millise
   end
 end
 
-private def value_of(client : TaskHive::Client, path : String) : TaskHive::Value
+private def value_of(client : Tremula::Client, path : String) : Tremula::Value
   client.get(path, consistency: "primary")
 end
 
 # Runs the block in another fiber, and returns what will have its result.
-private def future(&block : -> TaskHive::Value) : Channel(TaskHive::Value | Exception)
-  done = Channel(TaskHive::Value | Exception).new(1)
+private def future(&block : -> Tremula::Value) : Channel(Tremula::Value | Exception)
+  done = Channel(Tremula::Value | Exception).new(1)
   spawn do
     done.send(block.call)
   rescue ex
@@ -42,20 +42,20 @@ private class Writers
 
   def initialize(cluster : TestCluster)
     cluster.servers.each do |server|
-      client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+      client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
       # Enough for some to be on their way to the same slot together.
       12.times { spawn { @done.send(run(client)) } }
       @running += 12
     end
   end
 
-  private def run(client : TaskHive::Client) : Exception?
+  private def run(client : Tremula::Client) : Exception?
     until @stopped
       key, number = KEYS.sample, @number.add(1)
       begin
-        client.call("list.push", key, [number] of TaskHive::Value)
+        client.call("list.push", key, [number] of Tremula::Value)
         @mutex.synchronize { @confirmed[key] << number }
-      rescue ex : TaskHive::ClientError
+      rescue ex : Tremula::ClientError
         return ex unless ex.code.in?("NOSTORE", "TIMEOUT")
         sleep 5.milliseconds
       end
@@ -73,7 +73,7 @@ private class Writers
   def check(cluster : TestCluster) : Nil
     client = cluster.client(cluster.alive[0])
     KEYS.each do |key|
-      list = (value_of(client, key).as?(Array(TaskHive::Value)) || [] of TaskHive::Value).map(&.as(Int64))
+      list = (value_of(client, key).as?(Array(Tremula::Value)) || [] of Tremula::Value).map(&.as(Int64))
       list.size.should eq list.to_set.size
       (@confirmed[key] - list.to_set).should be_empty
     end
@@ -93,7 +93,7 @@ describe "The object store" do
       with_defaults(size, lease_ttl: 1.second) do |cluster|
         client = cluster.client(cluster.servers[0])
         30.times { |i| client.set("k#{i}", i.to_i64) }
-        client.set("many", Hash(String, TaskHive::Value){"a" => 1_i64})
+        client.set("many", Hash(String, Tremula::Value){"a" => 1_i64})
         cluster.servers.each(&.abort)
         cluster.add
         cluster.settle
@@ -109,16 +109,16 @@ describe "The object store" do
       client = cluster.client(cluster.servers[0])
       client.set("a", 1_i64)
       cluster.without_store do
-        took { expect_raises(TaskHive::ClientError, /NOSTORE.*may still take effect/) { client.incr("a") } }.should be < 2.5.seconds
+        took { expect_raises(Tremula::ClientError, /NOSTORE.*may still take effect/) { client.incr("a") } }.should be < 2.5.seconds
         # Each node finds out by itself.
         eventually { cluster.servers.all? { |server| cluster.node(server).control.outage >= 500 } }
         # From then on, nobody has to wait to find out.
         20.times do |i|
-          took { expect_raises(TaskHive::ClientError, /NOSTORE/) { client.incr("b#{i}") } }.should be < 1.second
+          took { expect_raises(Tremula::ClientError, /NOSTORE/) { client.incr("b#{i}") } }.should be < 1.second
         end
         20.times { |i| client.get("b#{i}").should be_nil }
-        expect_raises(TaskHive::ClientError, /NOSTORE/) { client.del("nothing") }
-        expect_raises(TaskHive::ClientError, /NOSTORE/) { client.call("flush") }
+        expect_raises(Tremula::ClientError, /NOSTORE/) { client.del("nothing") }
+        expect_raises(Tremula::ClientError, /NOSTORE/) { client.call("flush") }
         client.incr("a", consistency: "replicated").should eq 3
         client.incr("a", consistency: "eventual").should eq 4
         client.get("a").should eq 4
@@ -134,7 +134,7 @@ describe "The object store" do
       cluster.without_store do
         cluster.servers[1].abort
         {"durable", "replicated", "eventual"}.each do |consistency|
-          took { expect_raises(TaskHive::ClientError, /NOSTORE/) { client.incr(path, consistency: consistency) } }.should be < 2.5.seconds
+          took { expect_raises(Tremula::ClientError, /NOSTORE/) { client.incr(path, consistency: consistency) } }.should be < 2.5.seconds
         end
       end
       eventually { (client.incr(path) rescue nil) == 1 }
@@ -208,7 +208,7 @@ describe "The object store" do
       {b, c}.each { |server| cluster.stores[server].unreachable = true }
       cluster.split([a], [b, c])
       # This side can't promise anything any more.
-      keys.each { |key| expect_raises(TaskHive::ClientError, /NOSTORE|TIMEOUT/) { cluster.client(b).set("#{key}.lost", 1_i64) } if cluster.primary(key) != a }
+      keys.each { |key| expect_raises(Tremula::ClientError, /NOSTORE|TIMEOUT/) { cluster.client(b).set("#{key}.lost", 1_i64) } if cluster.primary(key) != a }
       keys.each do |key|
         eventually(10.seconds) { (cluster.client(a).set("#{key}.x", 1_i64) rescue false) }
         cluster.client(a).incr("#{key}.n").should eq 2
@@ -237,7 +237,7 @@ describe "The object store" do
       node = cluster.node(primary)
       node.slots.any? { |slot| slot.role.primary? && slot.writable? }.should be_true
       2.times do
-        expect_raises(TaskHive::ClientError, /TIMEOUT/) { former.incr("k") }
+        expect_raises(Tremula::ClientError, /TIMEOUT/) { former.incr("k") }
       end
       value_of(cluster.client(other), "k").should eq 2
     end
@@ -285,16 +285,16 @@ describe "The object store" do
       a, b, c = cluster.servers
       cluster.split([a, b], [c])
       sleep 500.milliseconds
-      took { expect_raises(TaskHive::ClientError, /TIMEOUT/) { cluster.client(c).set("k", 1_i64) } }.should be < 6.seconds
+      took { expect_raises(Tremula::ClientError, /TIMEOUT/) { cluster.client(c).set("k", 1_i64) } }.should be < 6.seconds
       cluster.client(a).set("k", 2_i64).should be_true
     end
   end
 end
 
-describe TaskHive::Storage::ObjectStorage do
+describe Tremula::Storage::ObjectStorage do
   it "knows how long it has been out of reach" do
     faulty = FaultyStore.new(ObjectStore::MemoryObjectStore.new)
-    storage = TaskHive::Storage::ObjectStorage.new(faulty)
+    storage = Tremula::Storage::ObjectStorage.new(faulty)
     storage.outage.should eq Time::Span.zero
     storage.create("a", Bytes[1])
     sleep 30.milliseconds
@@ -320,17 +320,48 @@ describe TaskHive::Storage::ObjectStorage do
     storage.outage.should be < 50.milliseconds
     done.receive
     storage.outage.should eq Time::Span.zero
+
+    # A large upload gets transfer allowance and doesn't immediately look like an outage.
+    large = Bytes.new(1024 * 1024) # 1 MiB -> 500ms allowance at 2 MiB/s
+    faulty.delay = 250.milliseconds
+    upload = Channel(Nil).new
+    spawn { storage.create("big", large); upload.send(nil) }
+    sleep 100.milliseconds
+    storage.outage.should eq Time::Span.zero
+    upload.receive
+    faulty.delay = nil
+    storage.outage.should eq Time::Span.zero
+  end
+
+  it "does not fail over a healthy node during a slow snapshot upload" do
+    with_defaults(3, store_timeout: 600.milliseconds, lease_ttl: 10.seconds) do |cluster|
+      target = cluster.servers[0]
+      client = cluster.client(target)
+      client.set("k", "value", consistency: "durable")
+      failovers_before = cluster.servers.sum { |s| cluster.node(s).control.failovers.value }
+
+      # Stall only snapshot creation on target for 1.5s (> max_outage of 300ms), while reads remain fast.
+      cluster.stores[target].before_create = ->(path : String) do
+        sleep 1.5.seconds if path.starts_with?("snap/")
+        nil
+      end
+      client.save
+      cluster.stores[target].before_create = nil
+
+      cluster.manifest.nodes.each_value.none?(&.suspended).should be_true
+      cluster.servers.sum { |s| cluster.node(s).control.failovers.value }.should eq failovers_before
+    end
   end
 end
 
 describe "Writes that a client sends without waiting for the replies" do
-  request = ->(op : String, path : String, value : TaskHive::Value) { TaskHive::Wire::Request.new(op, path, value) }
+  request = ->(op : String, path : String, value : Tremula::Value) { Tremula::Wire::Request.new(op, path, value) }
 
   it "share uploads, even if another node is the primary" do
     with_defaults(3, lease_ttl: 20.seconds) do |cluster|
       other = cluster.servers.find! { |server| server != cluster.primary("k") }
       cluster.stores.each_value(&.delay = 50.milliseconds)
-      pushes = (0_i64...200_i64).map { |i| request.call("list.push", "k", [i] of TaskHive::Value) }
+      pushes = (0_i64...200_i64).map { |i| request.call("list.push", "k", [i] of Tremula::Value) }
       # One after the other, it would take 10 seconds.
       took { cluster.client(other).pipeline(pushes).should eq (1..200).to_a }.should be < 2.seconds
       value_of(cluster.client(other), "k").should eq (0...200).to_a
@@ -344,9 +375,9 @@ describe "Writes that a client sends without waiting for the replies" do
       cluster.stores.each_value(&.delay = 10.milliseconds)
       requests = (0_i64...600_i64).flat_map do |i|
         # The second one changes nothing, so it leaves no trace.
-        [request.call("list.push", "k.list", [i] of TaskHive::Value), request.call("del", "k.last", nil), request.call("set", "k.last", i)]
+        [request.call("list.push", "k.list", [i] of Tremula::Value), request.call("del", "k.last", nil), request.call("set", "k.last", i)]
       end
-      results = Channel(Array(TaskHive::Value) | Exception).new(1)
+      results = Channel(Array(Tremula::Value) | Exception).new(1)
       spawn do
         results.send(cluster.client(other).pipeline(requests))
       rescue ex
@@ -354,7 +385,7 @@ describe "Writes that a client sends without waiting for the replies" do
       end
       eventually { value_of(cluster.client(other), "k.last").as?(Int64).try(&.> 50) || false }
       primary.abort
-      results.receive.as(Array(TaskHive::Value)).each_slice(3).with_index do |(pushed, _, set), i|
+      results.receive.as(Array(Tremula::Value)).each_slice(3).with_index do |(pushed, _, set), i|
         {pushed, set}.should eq({i + 1, true})
       end
       value_of(cluster.client(other), "k").should eq({"list" => (0...600).to_a, "last" => 599})
@@ -370,7 +401,7 @@ describe "Writes that a client sends without waiting for the replies" do
       ]
       client = cluster.client(other)
       results = requests.map { |single| future { client.call(single.op, single.path, single.value) } }.map(&.receive)
-      results[1].should be_a(TaskHive::ClientError)
+      results[1].should be_a(Tremula::ClientError)
       results.values_at(0, 2, 3, 4, 5).should eq({true, true, 1, 2, 2})
     end
   end
@@ -382,9 +413,9 @@ describe "Writes that a client sends without waiting for the replies" do
       peer = node.@peers.get(node.manifest.nodes[cluster.node(primary).id])
       slot = node.engine.router.route("k").slot.not_nil!
       writes = [request.call("set", "k.a", 1_i64), request.call("del", "k.b", nil), request.call("set", "k.b", 2_i64)]
-      value = writes.map_with_index { |write, i| [write.to_value, ["me", i.to_i64, 0_i64] of TaskHive::Value] of TaskHive::Value }
-      send = ->(rest : Array(Array(TaskHive::Value)), id : Int32) do
-        peer.call("cluster.write", value: rest.map(&.as(TaskHive::Value)), opts: options(slot: id.to_i64, consistency: "durable"), forwarded: true)
+      value = writes.map_with_index { |write, i| [write.to_value, ["me", i.to_i64, 0_i64] of Tremula::Value] of Tremula::Value }
+      send = ->(rest : Array(Array(Tremula::Value)), id : Int32) do
+        peer.call("cluster.write", value: rest.map(&.as(Tremula::Value)), opts: options(slot: id.to_i64, consistency: "durable"), forwarded: true)
       end
       # The reply to this may get lost. Then, the same is sent again.
       2.times { send.call(value, slot).should eq [[true, true], [true, 0]] }
@@ -392,13 +423,13 @@ describe "Writes that a client sends without waiting for the replies" do
       send.call(value[2..], slot).should eq [[true, true]]
       value_of(cluster.client(primary), "k").should eq({"a" => 1, "b" => 2})
 
-      expect_raises(TaskHive::ClientError, /BADREQUEST There is no slot 16/) { send.call(value, 16) }
-      expect_raises(TaskHive::ClientError, /TRYAGAIN/) { send.call(value, (slot + 1) % 16) }
-      expect_raises(TaskHive::ClientError, /BADREQUEST get is not a write/) do
-        send.call([[request.call("get", "k.a", nil).to_value, value[0][1]] of TaskHive::Value], slot)
+      expect_raises(Tremula::ClientError, /BADREQUEST There is no slot 16/) { send.call(value, 16) }
+      expect_raises(Tremula::ClientError, /TRYAGAIN/) { send.call(value, (slot + 1) % 16) }
+      expect_raises(Tremula::ClientError, /BADREQUEST get is not a write/) do
+        send.call([[request.call("get", "k.a", nil).to_value, value[0][1]] of Tremula::Value], slot)
       end
-      expect_raises(TaskHive::ClientError, /NOPERM/) do
-        cluster.client(primary).call("cluster.write", value: value.map(&.as(TaskHive::Value)), opts: options(slot: slot.to_i64, consistency: "durable"))
+      expect_raises(Tremula::ClientError, /NOPERM/) do
+        cluster.client(primary).call("cluster.write", value: value.map(&.as(Tremula::Value)), opts: options(slot: slot.to_i64, consistency: "durable"))
       end
     end
   end

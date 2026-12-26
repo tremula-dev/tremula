@@ -24,7 +24,7 @@ private def changes(cluster : TestCluster, span : Time::Span) : Int64
 end
 
 # Waits until clients at exactly one of the groups get writes done.
-private def progress_in_one(load : Workload, groups : Array(Array(TaskHive::Server))) : Nil
+private def progress_in_one(load : Workload, groups : Array(Array(Tremula::Server))) : Nil
   eventually(10.seconds) do
     load.reset
     sleep 200.milliseconds
@@ -119,7 +119,7 @@ describe "A network split" do
   it "can be followed by another one" do
     with_split_cluster(5, lease_ttl: 10.seconds) do |cluster|
       a, b, c, d, e = cluster.servers
-      under_workload(cluster) do |load|
+      under_workload(cluster) do |_|
         cluster.split([a, b, c], [d, e])
         sleep 600.milliseconds
         cluster.split([a, d, e], [b, c])
@@ -136,7 +136,7 @@ describe "A network split" do
   it "doesn't lose eventual writes of a node that is cut off" do
     with_split_cluster(3, lease_ttl: 10.seconds) do |cluster|
       a, b, c = cluster.servers
-      under_workload(cluster, consistency: "eventual") do |load|
+      under_workload(cluster, consistency: "eventual") do |_|
         cluster.split([a, b], [c])
         sleep 600.milliseconds
         cluster.heal
@@ -155,11 +155,13 @@ describe "A link that fails between two nodes" do
       with_split_cluster(size, lease_ttl: 10.seconds) do |cluster|
         a, b = cluster.servers
         under_workload(cluster) do |load|
+          failovers_before = cluster.servers.sum { |server| cluster.node(server).control.failovers.value }
           cluster.cut(a, b)
           sleep 200.milliseconds
-          # Copies may move once, but then nothing does any more.
-          eventually(10.seconds) { changes(cluster, 500.milliseconds) == 0 }
-          cluster.manifest.nodes.each_value.none?(&.suspended).should be_true
+          # Copies may move once, but then nothing does any more. A node that really was held up for
+          # longer than the timeout is replaced here, too, and needs a moment to come back.
+          eventually(10.seconds) { changes(cluster, 500.milliseconds) == 0 && cluster.manifest.nodes.each_value.none?(&.suspended) }
+          (cluster.servers.sum { |server| cluster.node(server).control.failovers.value } - failovers_before).should be <= 1
           load.progress(cluster.servers)
           cluster.heal
         end

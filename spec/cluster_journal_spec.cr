@@ -1,7 +1,7 @@
 require "file_utils"
 require "./network_helper"
 
-private def value_of(client : TaskHive::Client, path : String) : TaskHive::Value
+private def value_of(client : Tremula::Client, path : String) : Tremula::Value
   client.get(path, consistency: "primary")
 end
 
@@ -11,7 +11,7 @@ end
 
 # A cluster whose nodes have journals, and whose files are gone afterwards.
 private def with_journals(size : Int32, recovery_wait : Time::Span = 1.minute, journal_sync : Bool = false, **options, & : SplitCluster ->) : Nil
-  directory = File.tempname("taskhive", "journals")
+  directory = File.tempname("tremula", "journals")
   cluster = SplitCluster.new(0, **options)
   cluster.journals = directory
   cluster.recovery_wait = recovery_wait
@@ -46,12 +46,12 @@ private def at_once(keys : Array(String), &block : String ->) : Nil
 end
 
 # Reads in a way that waits for a primary.
-private def patiently(span : Time::Span = 20.seconds, & : -> TaskHive::Value) : TaskHive::Value
-  result : TaskHive::Value = nil
+private def patiently(span : Time::Span = 20.seconds, & : -> Tremula::Value) : Tremula::Value
+  result : Tremula::Value = nil
   eventually(span) do
     result = yield
     true
-  rescue TaskHive::ClientError
+  rescue Tremula::ClientError
     false
   end
   result
@@ -68,7 +68,7 @@ describe "A node with a journal" do
         cluster.stores.each_value(&.unreachable = true)
         30.times do |i|
           client.incr("n#{i}", i.to_i64, consistency: consistency)
-          client.call("list.push", "l#{i}", [i.to_i64] of TaskHive::Value, options(consistency: consistency))
+          client.call("list.push", "l#{i}", [i.to_i64] of Tremula::Value, options(consistency: consistency))
         end
         stopped = cluster.servers.dup
         stopped.each(&.abort)
@@ -133,7 +133,7 @@ describe "A node with a journal" do
 
       # The leases are over long before this ends, but this one can't know what the others had.
       client = cluster.client(cluster.restart(other))
-      answer = Channel(TaskHive::Value).new
+      answer = Channel(Tremula::Value).new
       spawn { answer.send(patiently(40.seconds) { client.incr("k1.n") }) }
       select
       when value = answer.receive
@@ -346,13 +346,13 @@ class CrashWorkload
 
   private def write(session : String) : Nil
     id = 0_i64
-    clients = Hash(TaskHive::Server, TaskHive::Client).new
+    clients = Hash(Tremula::Server, Tremula::Client).new
     until @stopped
       id += 1
       key = @keys.sample
       number = @number.add(1)
       if number % 2 == 0
-        repeat("list.push", "#{key}.list", [number] of TaskHive::Value, session, id, clients)
+        repeat("list.push", "#{key}.list", [number] of Tremula::Value, session, id, clients)
         @mutex.synchronize { @confirmed[key] << number }
       else
         repeat("incr", "#{key}.count", nil, session, id, clients)
@@ -367,8 +367,8 @@ class CrashWorkload
     @mutex.synchronize { @running -= 1 }
   end
 
-  private def repeat(op : String, path : String, value : TaskHive::Value, session : String, id : Int64, clients : Hash(TaskHive::Server, TaskHive::Client)) : Nil
-    write_id = [session, id, id] of TaskHive::Value
+  private def repeat(op : String, path : String, value : Tremula::Value, session : String, id : Int64, clients : Hash(Tremula::Server, Tremula::Client)) : Nil
+    write_id = [session, id, id] of Tremula::Value
     deadline = Time.instant + 40.seconds
     loop do
       begin
@@ -378,12 +378,12 @@ class CrashWorkload
           clients.each_value(&.close)
           clients.clear
           server = @cluster.alive.sample
-          clients[server] = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+          clients[server] = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
         end
         clients[server].call(op, path, value, options(write_id: write_id))
         return
-      rescue ex : IO::Error | TaskHive::ClientError | IndexError | NilAssertionError
-        raise ex if ex.is_a?(TaskHive::ClientError) && !ex.code.in?("TRYAGAIN", "CLOSED")
+      rescue ex : IO::Error | Tremula::ClientError | IndexError | NilAssertionError
+        raise ex if ex.is_a?(Tremula::ClientError) && !ex.code.in?("TRYAGAIN", "CLOSED")
         raise ex if Time.instant > deadline
         sleep 10.milliseconds
       end
@@ -402,7 +402,7 @@ class CrashWorkload
     @problems.first(3).should be_empty
     client = @cluster.client(@cluster.alive[0])
     @keys.each do |key|
-      list = (client.get("#{key}.list", consistency: "primary").as?(Array(TaskHive::Value)) || [] of TaskHive::Value).map(&.as(Int64))
+      list = (client.get("#{key}.list", consistency: "primary").as?(Array(Tremula::Value)) || [] of Tremula::Value).map(&.as(Int64))
       (@confirmed[key] - list).should be_empty
       list.size.should eq list.uniq.size
       (list - @confirmed[key]).should be_empty

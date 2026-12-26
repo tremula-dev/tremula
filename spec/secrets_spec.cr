@@ -1,10 +1,10 @@
 require "file_utils"
 require "./cluster_helper"
 
-private alias Token = TaskHive::Security::AuthToken
+private alias Token = Tremula::Security::AuthToken
 
 private def with_directory(&)
-  directory = File.tempname("taskhive", "secrets")
+  directory = File.tempname("tremula", "secrets")
   Dir.mkdir(directory)
   begin
     yield directory
@@ -13,13 +13,13 @@ private def with_directory(&)
   end
 end
 
-private def config(yaml : String) : TaskHive::Config
-  TaskHive::Config.from_yaml(yaml)
+private def config(yaml : String) : Tremula::Config
+  Tremula::Config.from_yaml(yaml)
 end
 
 # A server that uses these secrets, like the program starts it.
-private def with_server(secrets : TaskHive::Secrets, &)
-  server = TaskHive::Server.new(port: 0, auth: secrets.auth, tls_context: secrets.tls_context, workers: 2)
+private def with_server(secrets : Tremula::Secrets, &)
+  server = Tremula::Server.new(port: 0, auth: secrets.auth, tls_context: secrets.tls_context, workers: 2)
   server.secrets = secrets
   spawn server.start
   begin
@@ -61,15 +61,15 @@ describe Token do
   end
 end
 
-describe TaskHive::Secrets do
+describe Tremula::Secrets do
   it "replaces tokens while clients are connected" do
     with_directory do |directory|
       file = "#{directory}/tokens"
       File.write(file, "# Who may do what\none:first:*=rw\n\ntwo:second:*=rw\nthree:third:*=rw\n")
-      secrets = TaskHive::Secrets.new(config("acl_file: #{file}"))
+      secrets = Tremula::Secrets.new(config("acl_file: #{file}"))
       with_server(secrets) do |server, port|
         clients = {"one", "two", "three"}.map do |token|
-          TaskHive::Client.new("127.0.0.1", port).tap(&.auth(token))
+          Tremula::Client.new("127.0.0.1", port).tap(&.auth(token))
         end
         clients.each(&.set("k", 1_i64))
         secrets.reload(server).should be_false
@@ -79,11 +79,11 @@ describe TaskHive::Secrets do
         secrets.reload(server).should be_true
         clients[0].get("k").should eq 1
         eventually { clients[1].closed? && clients[2].closed? }
-        again = TaskHive::Client.new("127.0.0.1", port)
-        expect_raises(TaskHive::ClientError, /NOAUTH/) { again.auth("two") }
+        again = Tremula::Client.new("127.0.0.1", port)
+        expect_raises(Tremula::ClientError, /NOAUTH/) { again.auth("two") }
         again.auth("three")
         again.get("k").should eq 1
-        expect_raises(TaskHive::ClientError, /NOPERM/) { again.set("k", 2_i64) }
+        expect_raises(Tremula::ClientError, /NOPERM/) { again.set("k", 2_i64) }
         again.auth("four")
         again.set("k", 2_i64)
 
@@ -111,16 +111,16 @@ describe TaskHive::Secrets do
     with_directory do |directory|
       file = "#{directory}/tokens"
       File.write(file, "one:first:*=rw")
-      secrets = TaskHive::Secrets.new(config("acl_file: #{file}"))
+      secrets = Tremula::Secrets.new(config("acl_file: #{file}"))
       with_server(secrets) do |server, port|
         secrets.watch(server, 10.milliseconds)
         File.write(file, "two:first:*=rw")
         eventually do
-          client = TaskHive::Client.new("127.0.0.1", port)
+          client = Tremula::Client.new("127.0.0.1", port)
           client.auth("two")
           client.close
           true
-        rescue TaskHive::ClientError
+        rescue Tremula::ClientError
           false
         end
       end
@@ -132,20 +132,20 @@ describe TaskHive::Secrets do
       key, cert = make_certificate(directory)
       new_key, new_cert = make_certificate(directory, "new-")
       old_trust, new_trust = trusting(cert), trusting(new_cert)
-      secrets = TaskHive::Secrets.new(config("tls_cert: #{cert}\ntls_key: #{key}"))
+      secrets = Tremula::Secrets.new(config("tls_cert: #{cert}\ntls_key: #{key}"))
       with_server(secrets) do |server, port|
-        before = TaskHive::Client.new("localhost", port, tls: old_trust)
+        before = Tremula::Client.new("localhost", port, tls: old_trust)
         before.set("k", 1_i64)
 
         # Halfway through, they don't belong together.
         File.copy(new_cert, cert)
         secrets.reload(server).should be_false
-        TaskHive::Client.new("localhost", port, tls: old_trust).get("k").should eq 1
+        Tremula::Client.new("localhost", port, tls: old_trust).get("k").should eq 1
 
         File.copy(new_key, key)
         secrets.reload(server).should be_true
-        TaskHive::Client.new("localhost", port, tls: new_trust).get("k").should eq 1
-        expect_raises(OpenSSL::SSL::Error | IO::Error) { TaskHive::Client.new("localhost", port, tls: old_trust).ping }
+        Tremula::Client.new("localhost", port, tls: new_trust).get("k").should eq 1
+        expect_raises(OpenSSL::SSL::Error | IO::Error) { Tremula::Client.new("localhost", port, tls: old_trust).ping }
         before.get("k").should eq 1
       end
     end
@@ -161,7 +161,7 @@ describe TaskHive::Secrets do
         "store: mem://x\npeer_secret_file: #{directory}/short" => /at least 16/,
         "store: mem://x\npeer_secret_file: #{directory}/empty" => /no secret/,
         "tls_cert: x"                                          => /Both/,
-      }.each { |yaml, message| expect_raises(ArgumentError | File::Error, message) { TaskHive::Secrets.new(config(yaml)) } }
+      }.each { |yaml, message| expect_raises(ArgumentError | File::Error, message) { Tremula::Secrets.new(config(yaml)) } }
       expect_raises(ArgumentError, /needs a store/) { config("peer_secret_file: x").cluster_settings }
     end
   end
@@ -174,15 +174,15 @@ describe "The secret of a cluster" do
       former, other = "a" * 32, "b" * 32
       cluster = TestCluster.new
       begin
-        cluster.peer_secrets = [TaskHive::Secrets::IN_STORE]
+        cluster.peer_secrets = [Tremula::Secrets::IN_STORE]
         3.times { cluster.add }
         cluster.settle
         secrets = cluster.servers.map do
-          File.write(file, TaskHive::Secrets::IN_STORE)
-          TaskHive::Secrets.new(config("store: mem://x\npeer_secret_file: #{file}"))
+          File.write(file, Tremula::Secrets::IN_STORE)
+          Tremula::Secrets.new(config("store: mem://x\npeer_secret_file: #{file}"))
         end
         # From the one in the object store to one that isn't there, and then to another one.
-        [[TaskHive::Secrets::IN_STORE, former], [former, TaskHive::Secrets::IN_STORE], [former], [former, other], [other, former], [other]].each do |lines|
+        [[Tremula::Secrets::IN_STORE, former], [former, Tremula::Secrets::IN_STORE], [former], [former, other], [other, former], [other]].each do |lines|
           File.write(file, lines.join('\n'))
           cluster.servers.each_with_index do |server, i|
             secrets[i].reload(server).should be_true
@@ -194,8 +194,8 @@ describe "The secret of a cluster" do
         # Those who only know what was used before can't join any more.
         cluster.servers.each do |server|
           [former, cluster.manifest.secret].each do |secret|
-            client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
-            expect_raises(TaskHive::ClientError, /NOAUTH/) { client.auth(secret) }
+            client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
+            expect_raises(Tremula::ClientError, /NOAUTH/) { client.auth(secret) }
             client.close
           end
         end

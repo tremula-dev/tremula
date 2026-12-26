@@ -19,4 +19,12 @@ Style/NegatedConditionsInUnless:
 # `any?` is also the name of a type of argument.
 Performance/AnyInsteadOfEmpty:
   Excluded:
-    - src/taskhive/commands/schema.cr
+    - src/tremula/commands/schema.cr
+# Spec helper modules don't hold specs themselves.
+Lint/SpecFilename:
+  Excluded:
+    - spec/cluster_helper.cr
+    - spec/network_helper.cr
+Style/VerboseBlock:
+  Excluded:
+    - spec/**/*.cr

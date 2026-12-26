@@ -1,4 +1,4 @@
-# TaskHive
+# Tremula
 
 An in-memory, tree-structured distributed cache and key/value store written in Crystal.
 
@@ -14,13 +14,13 @@ Instead of a flat keyspace, the whole store is one tree, and every command works
 - **Subscriptions**: follow a stream, watch a subtree, or get a query's new result when it changes, on the same connection as everything else. A client that misses something is told so.
 - **Cluster**: all data is in memory on a primary and at least one replica. Any node takes any request. Every write is in an object store before the client gets its answer, unless it asks for less. That store also decides who is in charge, and is the only other thing a cluster needs.
 - **Protocol**: CBOR in 8-byte frames, specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) with test vectors.
-- **Operations**: backups, upgrades without interruption, checksums for everything that is stored, memory limits with eviction, limits for each client, ACLs by path prefix, TLS for clients and between nodes, new tokens and certificates without a restart, Prometheus metrics with alerts, an interactive shell, a container image, and a [Helm chart](deploy/helm/taskhive). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- **Operations**: backups, upgrades without interruption, checksums for everything that is stored, memory limits with eviction, limits for each client, ACLs by path prefix, TLS for clients and between nodes, new tokens and certificates without a restart, Prometheus metrics with alerts, an interactive shell, a container image, and a [Helm chart](deploy/helm/tremula). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Quick start
 
 ```shell
 shards install
-crystal build src/cli.cr -o bin/taskhive -Dexecution_context --release --no-debug
+crystal build src/cli.cr -o bin/tremula -Dexecution_context --release --no-debug
 ```
 
 On macOS with Homebrew's Crystal, add `--link-flags="-fuse-ld=ld"` if `lld` can't link.
@@ -28,15 +28,15 @@ On macOS with Homebrew's Crystal, add `--link-flags="-fuse-ld=ld"` if `lld` can'
 A cache on its own, without any persistence:
 
 ```shell
-./bin/taskhive --port 7420 --shard-depth sessions=2 --max-memory 1000000000 --eviction allkeys-lru
-./bin/taskhive shell --port 7420
+./bin/tremula --port 7420 --shard-depth sessions=2 --max-memory 1000000000 --eviction allkeys-lru
+./bin/tremula shell --port 7420
 ```
 
 From Crystal:
 
 ```crystal
-client = TaskHive::Client.new("127.0.0.1", 7420)
-client.set("sessions.s1", {"user" => "ada".as(TaskHive::Value), "views" => 0_i64.as(TaskHive::Value)}, idle_ttl_ms: 1_800_000_i64)
+client = Tremula::Client.new("127.0.0.1", 7420)
+client.set("sessions.s1", {"user" => "ada".as(Tremula::Value), "views" => 0_i64.as(Tremula::Value)}, idle_ttl_ms: 1_800_000_i64)
 client.incr("sessions.s1.views")
 client.get("sessions.s1.user") # => "ada"
 ```
@@ -46,23 +46,23 @@ client.get("sessions.s1.user") # => "ada"
 Nodes that use the same object store form a cluster. There is nothing else to configure, and no list of members:
 
 ```shell
-./bin/taskhive --port 7420 --store file:///tmp/hive --shard-depth sessions=2
-./bin/taskhive --port 7421 --store file:///tmp/hive
-./bin/taskhive --port 7422 --store file:///tmp/hive
+./bin/tremula --port 7420 --store file:///tmp/hive --shard-depth sessions=2
+./bin/tremula --port 7421 --store file:///tmp/hive
+./bin/tremula --port 7422 --store file:///tmp/hive
 ```
 
-`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, `--host 0.0.0.0`, and `--advertise-host` with an address that the other nodes can reach. If other machines can connect, TaskHive only starts with tokens (`--acl-file`), or with `--allow-unauthenticated` for a network where everybody may read and write everything. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
+`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, `--host 0.0.0.0`, and `--advertise-host` with an address that the other nodes can reach. If other machines can connect, Tremula only starts with tokens (`--acl-file`), or with `--allow-unauthenticated` for a network where everybody may read and write everything. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
 
 One node with a store works too. Its data survives restarts.
 
 ### In a container
 
 ```shell
-docker build -t taskhive .
-docker run -p 7420:7420 taskhive --allow-unauthenticated --max-memory 500000000 --eviction allkeys-lru
+docker build -t tremula .
+docker run -p 7420:7420 tremula --allow-unauthenticated --max-memory 500000000 --eviction allkeys-lru
 ```
 
-The image runs as a user without privileges, and listens on all interfaces. For Kubernetes, there is a [Helm chart](deploy/helm/taskhive), and [docs/OPERATIONS.md](docs/OPERATIONS.md#installing-it-in-kubernetes) explains how to install it. There is no published image yet.
+The image runs as a user without privileges, and listens on all interfaces. For Kubernetes, there is a [Helm chart](deploy/helm/tremula), and [docs/OPERATIONS.md](docs/OPERATIONS.md#installing-it-in-kubernetes) explains how to install it. There is no published image yet.
 
 All options can be in a YAML file (`--config`), with underscores and, for times, the unit in the name: `flush_interval_ms`. See `--help`.
 
@@ -83,7 +83,7 @@ All options can be in a YAML file (`--config`), with underscores and, for times,
 
 When a node starts again, it first makes sure that everything in its journal is in the object store, and gives the primaries what they lack. The journal is a buffer, not a copy of the data: what the object store has is deleted from it, so it normally takes a few dozen megabytes.
 
-The directory is `taskhive-journal/PORT` below the working directory, unless `--journal` names another one. It has to be the same after a restart, and each node needs its own. The Docker image uses `/var/lib/taskhive`, so mount a volume there. `--no-journal` turns the journal off, for machines without a disk that survives a restart. Without `--store` there is none.
+The directory is `tremula-journal/PORT` below the working directory, unless `--journal` names another one. It has to be the same after a restart, and each node needs its own. The Docker image uses `/var/lib/tremula`, so mount a volume there. `--no-journal` turns the journal off, for machines without a disk that survives a restart. Without `--store` there is none.
 
 **If only some nodes come back.** The others go on with what the object store has. That includes all `durable` writes, but it can lack `replicated` ones whose upload hadn't finished. These are added as soon as a node that has them in its journal is started again. With `--recovery-wait SECONDS`, slots wait for such a node first, which makes it less likely that anybody sees old data, but the outage longer.
 
@@ -171,7 +171,7 @@ A path is a dot-separated list of keys, each made of letters, digits, `_`, and `
 - If a node returns after more than an hour with increments or list and stream entries of which it doesn't know that they were confirmed, their clients may have repeated them somewhere else. They are left out, and `abandoned_writes` counts them.
 - Writes wait when there are 256 MB of them that the object store doesn't have yet, or a quarter of `--max-memory` if that is less, because the object store is slower than the clients or can't be reached.
 - Without the object store, no node can be replaced. Two copies are enough to survive one failure after the other, but not two within the same moment; use `--replication-factor 3` for that.
-- TaskHive hasn't been released yet. From the first release on, nodes of different versions can work together during an [upgrade](docs/OPERATIONS.md#upgrades), and later versions can read what earlier ones stored. Until then, anything can still change.
+- Tremula hasn't been released yet. From the first release on, nodes of different versions can work together during an [upgrade](docs/OPERATIONS.md#upgrades), and later versions can read what earlier ones stored. Until then, anything can still change.
 - A node only keeps a limited number of writes waiting (1024 for each connection, 100,000 altogether) and reads no more from its clients until there is room. Waiting writes are in the memory of the node that received them, so if that node crashes, only the client can repeat them.
 - Repeated writes are recognised for an hour after the last write of the same client to the slot.
 - With only one node, or `--replication-factor 1`, `replicated` writes wait for the object store, too. If a node fails within moments after it got a slot, the others take a second to go on without it, because it may have had writes that aren't stored.
@@ -206,13 +206,13 @@ An earlier version reached 1.5 to 1.8 million ops/s on one server when the machi
 crystal spec -Dexecution_context # on macOS, add --link-flags="-fuse-ld=ld"
 crystal tool format --check
 ameba src
-crystal run benchmarks/bench.cr --release -Dexecution_context # needs bin/taskhive
+crystal run benchmarks/bench.cr --release -Dexecution_context # needs bin/tremula
 ```
 
 Two more checks need Docker, and `helm`, `kind`, and `kubectl`. The second one installs the chart in a cluster of its own, and replaces, kills, and adds nodes there while clients write:
 
 ```shell
-docker build -t taskhive:test .
+docker build -t tremula:test .
 deploy/test/chart.sh
 deploy/test/kubernetes.sh
 ```

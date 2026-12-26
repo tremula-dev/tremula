@@ -38,7 +38,7 @@ jobs:
           git clone --depth 1 --branch v1.6.4 https://github.com/crystal-ameba/ameba /tmp/ameba
           cd /tmp/ameba && shards build --production
       - name: Lint
-        run: /tmp/ameba/bin/ameba src
+        run: /tmp/ameba/bin/ameba src spec benchmarks deploy/test/load.cr
 
   spec:
     name: Specs
@@ -57,10 +57,11 @@ jobs:
       - name: Release build
         run: |
           mkdir -p bin
-          crystal build src/cli.cr -o bin/taskhive -Dexecution_context --release --no-debug
+          crystal build src/cli.cr -o bin/tremula -Dexecution_context --release --no-debug
+          crystal build benchmarks/bench.cr --no-codegen
       - name: Specs
         env:
-          TASKHIVE_BIN: bin/taskhive
+          TREMULA_BIN: bin/tremula
         run: crystal spec -Dexecution_context --error-trace
 
   image:
@@ -73,38 +74,38 @@ jobs:
           persist-credentials: false
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Build
-        run: docker build --tag taskhive:ci .
+        run: docker build --tag tremula:ci .
       - name: Start
         run: |
-          docker run --detach --name taskhive taskhive:ci --allow-unauthenticated
+          docker run --detach --name tremula tremula:ci --allow-unauthenticated
           for _ in $(seq 30); do
-            docker exec taskhive taskhive shell -e ping && break
+            docker exec tremula tremula shell -e ping && break
             sleep 1
           done
-          docker exec taskhive taskhive shell -e 'set k 1' -e 'get k'
-          docker rm --force taskhive
-          docker run --rm taskhive:ci backup --help
+          docker exec tremula tremula shell -e 'set k 1' -e 'get k'
+          docker rm --force tremula
+          docker run --rm tremula:ci backup --help
       - name: Scan for vulnerabilities
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          image: taskhive:ci
+          image: tremula:ci
           severity-cutoff: high
           only-fixed: true
       - name: Check the chart
         run: |
-          docker run --rm --volume "$PWD/deploy/helm/taskhive/files:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /rules/alerts.yaml
-          cat > /tmp/taskhive <<'END'
+          docker run --rm --volume "$PWD/deploy/helm/tremula/files:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /rules/alerts.yaml
+          cat > /tmp/tremula <<'END'
           #!/bin/sh
           directory=$(dirname "$2")
-          exec docker run --rm --volume "$directory:$directory:ro" taskhive:ci "$@"
+          exec docker run --rm --volume "$directory:$directory:ro" tremula:ci "$@"
           END
-          chmod +x /tmp/taskhive
-          TMPDIR=/tmp deploy/test/chart.sh /tmp/taskhive
+          chmod +x /tmp/tremula
+          TMPDIR=/tmp deploy/test/chart.sh /tmp/tremula
       - name: Install kind
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
       - name: Run it in Kubernetes
         env:
-          IMAGE: taskhive:ci
+          IMAGE: tremula:ci
         run: deploy/test/kubernetes.sh

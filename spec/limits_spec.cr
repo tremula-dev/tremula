@@ -1,7 +1,7 @@
 require "./cluster_helper"
 
 private def with_server(**options, &)
-  server = TaskHive::Server.new(**options, port: 0, workers: 4)
+  server = Tremula::Server.new(**options, port: 0, workers: 4)
   spawn server.start
   begin
     yield server, server.port.not_nil!
@@ -10,13 +10,13 @@ private def with_server(**options, &)
   end
 end
 
-private def connect(port : Int32) : TaskHive::Client
-  TaskHive::Client.new("127.0.0.1", port)
+private def connect(port : Int32) : Tremula::Client
+  Tremula::Client.new("127.0.0.1", port)
 end
 
-describe TaskHive::Security::RateLimiter do
+describe Tremula::Security::RateLimiter do
   it "allows bursts, and counts large requests several times" do
-    allowance = TaskHive::Security::RateLimiter.new(10).for("a")
+    allowance = Tremula::Security::RateLimiter.new(10).for("a")
     now = Time.instant + 10.seconds
     waits = Array.new(12) { allowance.take(1, now) }
     waits[0...10].each(&.should(be_close(Time::Span.zero, 1.millisecond)))
@@ -27,38 +27,49 @@ describe TaskHive::Security::RateLimiter do
   end
 
   it "forgets clients that are gone" do
-    limiter = TaskHive::Security::RateLimiter.new(1_000_000)
+    limiter = Tremula::Security::RateLimiter.new(1_000_000)
     first = limiter.for("0")
     limiter.for("0").should be first
     10_000.times { |i| limiter.for(i.to_s) }
     limiter.for("0").should_not be first
   end
+
+  it "retains an active connection's allowance even while idle" do
+    limiter = Tremula::Security::RateLimiter.new(1_000_000)
+    held = limiter.acquire("active")
+    begin
+      10_000.times { |i| limiter.for("other-#{i}") }
+      limiter.for("active").should be held
+    ensure
+      held.release
+    end
+  end
 end
 
 # Fails to evict anything for the first few times.
-private class Hesitant < TaskHive::Engine::Evictor
-  def initialize(@evictor : TaskHive::Engine::Evictor, @failures : Int32)
+private class Hesitant < Tremula::Engine::Evictor
+  def initialize(@evictor : Tremula::Engine::Evictor, @failures : Int32)
   end
 
-  def evictable?(shard : TaskHive::Shard) : Bool
+  def evictable?(shard : Tremula::Shard) : Bool
     return @evictor.evictable?(shard) if @failures <= 0
     @failures -= 1
     false
   end
 
-  def evict(shard : TaskHive::Shard, path : TaskHive::Shard::Path) : Bool
+  def evict(shard : Tremula::Shard, path : Tremula::Shard::Path) : Bool
     @evictor.evict(shard, path)
   end
 end
 
-describe TaskHive::ProcessMemory do
+describe Tremula::ProcessMemory do
   it "gives freed memory back" do
     # The C library only returns what is at the end by itself.
     blocks = Array.new(50_000) { LibC.malloc(4000).as(UInt8*).tap(&.clear(4000)) }
     blocks.each_with_index { |block, i| LibC.free(block.as(Void*)) if i % 1000 != 999 }
-    before = TaskHive::ProcessMemory.used
-    TaskHive::ProcessMemory.release
-    if before && (after = TaskHive::ProcessMemory.used)
+    before = Tremula::ProcessMemory.used
+    Tremula::ProcessMemory.release
+    if before && (after = Tremula::ProcessMemory.used)
       after.should be < before - (100 << 20)
     end
     blocks.each_with_index { |block, i| LibC.free(block.as(Void*)) if i % 1000 == 999 }
@@ -66,14 +77,14 @@ describe TaskHive::ProcessMemory do
 
   it "collects garbage once there can be too much" do
     GC.collect
-    TaskHive::ProcessMemory.tidy(16_i64 << 20).should be_false
+    Tremula::ProcessMemory.tidy(16_i64 << 20).should be_false
     # The collector may be faster if there is little else on the heap.
     before = GC.prof_stats.gc_no
     20.times { Bytes.new(1 << 20) }
-    (TaskHive::ProcessMemory.tidy(16_i64 << 20) || GC.prof_stats.gc_no > before).should be_true
-    TaskHive::ProcessMemory.tidy(16_i64 << 20).should be_false
-    TaskHive::ProcessMemory.allowance(3_i64 << 30).should eq 1_i64 << 30
-    TaskHive::ProcessMemory.allowance(1_i64).should eq 64_i64 << 20
+    (Tremula::ProcessMemory.tidy(16_i64 << 20) || GC.prof_stats.gc_no > before).should be_true
+    Tremula::ProcessMemory.tidy(16_i64 << 20).should be_false
+    Tremula::ProcessMemory.allowance(3_i64 << 30).should eq 1_i64 << 30
+    Tremula::ProcessMemory.allowance(1_i64).should eq 64_i64 << 20
   end
 
   it "reads what the system says" do
@@ -81,16 +92,16 @@ describe TaskHive::ProcessMemory do
     Dir.mkdir_p(File.join(directory, "memory"))
     begin
       status = File.join(directory, "status")
-      TaskHive::ProcessMemory.used(status).should be_nil
-      File.write(status, "Name:\ttaskhive\nVmRSS:\t  300 kB\nRssAnon:\t     200 kB\n")
-      TaskHive::ProcessMemory.used(status).should eq 200 * 1024
-      TaskHive::ProcessMemory.limit(directory).should be_nil
+      Tremula::ProcessMemory.used(status).should be_nil
+      File.write(status, "Name:\ttremula\nVmRSS:\t  300 kB\nRssAnon:\t     200 kB\n")
+      Tremula::ProcessMemory.used(status).should eq 200 * 1024
+      Tremula::ProcessMemory.limit(directory).should be_nil
       File.write(File.join(directory, "memory", "memory.limit_in_bytes"), "9223372036854771712\n")
-      TaskHive::ProcessMemory.limit(directory).should be_nil
+      Tremula::ProcessMemory.limit(directory).should be_nil
       File.write(File.join(directory, "memory.max"), "max\n")
-      TaskHive::ProcessMemory.limit(directory).should be_nil
+      Tremula::ProcessMemory.limit(directory).should be_nil
       File.write(File.join(directory, "memory.max"), "1073741824\n")
-      TaskHive::ProcessMemory.limit(directory).should eq 1_i64 << 30
+      Tremula::ProcessMemory.limit(directory).should eq 1_i64 << 30
     ensure
       FileUtils.rm_r(directory)
     end
@@ -99,7 +110,7 @@ end
 
 describe "Limits" do
   it "let a client wait that asks for too much, and nobody else" do
-    auth = TaskHive::Security::AuthManager.new
+    auth = Tremula::Security::AuthManager.new
     auth.add_rule_spec("greedy:a:*=rw")
     auth.add_rule_spec("modest:b:*=rw")
     with_server(auth: auth, max_requests_per_second: 200) do |server, port|
@@ -128,7 +139,7 @@ describe "Limits" do
     with_server(max_request_bytes: 10_000) do |server, port|
       client = connect(port)
       client.set("k", "x" * 9_000)
-      expect_raises(TaskHive::ClientError, /TOOBIG.*up to 10000/) { client.set("k", "x" * 1_000_000) }
+      expect_raises(Tremula::ClientError, /TOOBIG.*up to 10000/) { client.set("k", "x" * 1_000_000) }
       client.get("k").as(String).size.should eq 9_000
       server.metrics.errors["TOOBIG"].should eq 1
       client.close
@@ -139,7 +150,7 @@ describe "Limits" do
     with_server(max_connections: 2) do |server, port|
       clients = Array.new(2) { connect(port).tap(&.ping) }
       surplus = connect(port)
-      expect_raises(TaskHive::ClientError, /BUSY/) { surplus.ping }
+      expect_raises(Tremula::ClientError, /BUSY/) { surplus.ping }
       eventually { surplus.closed? }
       server.metrics.refused.value.should eq 1
       clients[0].close
@@ -156,7 +167,7 @@ describe "Limits" do
       2.times { cluster.add }
       cluster.settle
       crowd = cluster.servers.flat_map { |server| Array.new(2) { connect(server.port.not_nil!).tap(&.ping) } }
-      expect_raises(TaskHive::ClientError | IO::Error) { connect(cluster.servers[0].port.not_nil!).ping }
+      expect_raises(Tremula::ClientError | IO::Error) { connect(cluster.servers[0].port.not_nil!).ping }
       # Another node can join, and take over.
       cluster.add
       cluster.settle
@@ -208,7 +219,7 @@ describe "Limits" do
       # Too much for one frame, though each part fits.
       parts = Bytes.new(40 * 1024 * 1024)
       2.times { |i| cluster.client(alive).set("both.p#{i}", parts, consistency: "eventual") }
-      expect_raises(TaskHive::ClientError, /TOOBIG/) { cluster.client(alive).get("both") }
+      expect_raises(Tremula::ClientError, /TOOBIG/) { cluster.client(alive).get("both") }
       cluster.client(alive).get("both.p1").as(Bytes).size.should eq parts.size
     end
   end
@@ -218,7 +229,7 @@ describe "Limits" do
     cluster = TestCluster.new(slots: 2)
     begin
       cluster.max_memory = 2_i64 * 1024 * 1024
-      cluster.eviction = TaskHive::EvictionPolicy::AllKeysLRU
+      cluster.eviction = Tremula::EvictionPolicy::AllKeysLRU
       2.times { cluster.add }
       cluster.settle
       client = cluster.client(cluster.servers[0])
@@ -244,7 +255,7 @@ describe "Limits" do
     cluster = TestCluster.new(slots: 2)
     begin
       cluster.max_memory = 1024_i64 * 1024
-      cluster.eviction = TaskHive::EvictionPolicy::VolatileTTL
+      cluster.eviction = Tremula::EvictionPolicy::VolatileTTL
       2.times { cluster.add }
       cluster.settle
       client = cluster.client(cluster.servers[0])
@@ -266,7 +277,7 @@ describe "Limits" do
     cluster = TestCluster.new(slots: 2)
     begin
       cluster.max_memory = 1024_i64 * 1024
-      cluster.eviction = TaskHive::EvictionPolicy::VolatileTTL
+      cluster.eviction = Tremula::EvictionPolicy::VolatileTTL
       cluster.add
       cluster.settle
       client = cluster.client(cluster.servers[0])
@@ -276,7 +287,7 @@ describe "Limits" do
       engine.evictor = Hesitant.new(engine.evictor.not_nil!, 5)
       20.times { |i| client.set("later#{i}", value, ttl_ms: 3_600_000_i64).should be_true }
       # These have no expiry, so that policy keeps them.
-      expect_raises(TaskHive::ClientError, /OOM/) { 200.times { |i| client.set("stays#{i}", value) } }
+      expect_raises(Tremula::ClientError, /OOM/) { 200.times { |i| client.set("stays#{i}", value) } }
     ensure
       cluster.close
     end
@@ -286,7 +297,7 @@ describe "Limits" do
     cluster = TestCluster.new
     begin
       cluster.max_memory = 4_i64 * 1024 * 1024
-      cluster.eviction = TaskHive::EvictionPolicy::AllKeysLRU
+      cluster.eviction = Tremula::EvictionPolicy::AllKeysLRU
       3.times { cluster.add }
       cluster.settle
       client = cluster.client(cluster.servers[0])

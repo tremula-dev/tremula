@@ -2,7 +2,7 @@
 #
 #   load HOST[:PORT] SECONDS [TOKEN]       LOAD_TLS=1 to connect with TLS
 #                                          LOAD_LIMIT_MS=N to fail if a write takes longer
-require "../../src/taskhive"
+require "../../src/tremula"
 
 host, _, port = ARGV[0].partition(':')
 seconds = ARGV[1].to_i
@@ -20,7 +20,7 @@ done = Channel(Nil).new
 
 CLIENTS.times do |i|
   spawn do
-    client = TaskHive::ClusterClient.new(seeds, token, tls)
+    client = Tremula::ClusterClient.new(seeds, token, tls)
     while Time.instant < deadline
       started = Time.instant
       begin
@@ -40,7 +40,7 @@ CLIENTS.times do |i|
 end
 CLIENTS.times { done.receive }
 
-client = TaskHive::ClusterClient.new(seeds, token, tls)
+client = Tremula::ClusterClient.new(seeds, token, tls)
 stored = Array.new(CLIENTS) { |i| client.get("load-#{run}-#{i}", consistency: "primary").as?(Int64) || 0_i64 }
 client.close
 puts "#{confirmed.sum} writes confirmed, #{stored.sum} stored, #{failures.size} failed, the longest took #{longest.max.total_milliseconds.round.to_i} ms"

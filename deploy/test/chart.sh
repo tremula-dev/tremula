@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Checks the chart without a cluster: that it is valid, and that mistakes are reported.
 #
-#   deploy/test/chart.sh [path to a taskhive program, to check the configuration with]
+#   deploy/test/chart.sh [path to a tremula program, to check the configuration with]
 set -euo pipefail
-cd "$(dirname "$0")/../helm/taskhive"
+cd "$(dirname "$0")/../helm/tremula"
 program=${1:-}
 
 for values in ci/*.yaml; do
@@ -15,9 +15,9 @@ for values in ci/*.yaml; do
   # Everything in the configuration has to be something that the program knows.
   if [ -n "$program" ]; then
     helm template test . --values "$values" --show-only templates/configmap.yaml |
-      sed -n '/taskhive.yml: |/,$p' | sed '1d;s/^    //' >"${TMPDIR:-/tmp}/taskhive-chart-$$.yml"
-    "$program" --config "${TMPDIR:-/tmp}/taskhive-chart-$$.yml" --version
-    rm "${TMPDIR:-/tmp}/taskhive-chart-$$.yml"
+      sed -n '/tremula.yml: |/,$p' | sed '1d;s/^    //' >"${TMPDIR:-/tmp}/tremula-chart-$$.yml"
+    "$program" --config "${TMPDIR:-/tmp}/tremula-chart-$$.yml" --version
+    rm "${TMPDIR:-/tmp}/tremula-chart-$$.yml"
   fi
 done
 

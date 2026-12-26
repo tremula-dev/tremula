@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/taskhive"
+require "../src/tremula"
 {% if flag?(:execution_context) %}
   require "fiber/execution_context"
 {% end %}
@@ -17,7 +17,7 @@ end
 private def wait_for_server(port : Int32) : Nil
   50.times do
     begin
-      c = TaskHive::Client.new("127.0.0.1", port)
+      c = Tremula::Client.new("127.0.0.1", port)
       c.ping
       c.close
       return
@@ -38,18 +38,18 @@ private def spawn_server_process(port : Int32, workers : Int32 = 4, store : Stri
   args << "--store=#{store}" if store
   # What writes to the cluster wait for: durable, unless this says something else.
   ENV["WRITE_CONSISTENCY"]?.try { |name| args << "--write-consistency=#{name}" }
-  Process.new("#{ENV["TASKHIVE_BIN"]? || "./bin/taskhive"}", args, output: Process::Redirect::Close, error: Process::Redirect::Close)
+  Process.new("#{ENV["TREMULA_BIN"]? || "./bin/tremula"}", args, output: Process::Redirect::Close, error: Process::Redirect::Close)
 end
 
 # Waits until every slot of the cluster has a primary and a replica.
 private def wait_for_replicas(port : Int32, nodes : Int32) : Nil
-  client = TaskHive::Client.new("127.0.0.1", port)
+  client = Tremula::Client.new("127.0.0.1", port)
   300.times do
     topology = client.cluster_topology
-    return if topology["nodes"].as(Hash(String, TaskHive::Value)).size == nodes &&
-              topology["slots"].as(Array(TaskHive::Value)).all? do |slot|
-                slot = slot.as(Hash(String, TaskHive::Value))
-                slot["primary"] && slot["in_sync"].as(Array(TaskHive::Value)).size == 1
+    return if topology["nodes"].as(Hash(String, Tremula::Value)).size == nodes &&
+              topology["slots"].as(Array(Tremula::Value)).all? do |slot|
+                slot = slot.as(Hash(String, Tremula::Value))
+                slot["primary"] && slot["in_sync"].as(Array(Tremula::Value)).size == 1
               end
     sleep 100.milliseconds
   end
@@ -58,27 +58,27 @@ ensure
   client.try &.close
 end
 
-private def make_session(i : Int32) : Hash(String, TaskHive::Value)
-  Hash(String, TaskHive::Value){
-    "user"  => Hash(String, TaskHive::Value){"id" => i.to_i64, "name" => "user_#{i}", "role" => "member"},
+private def make_session(i : Int32) : Hash(String, Tremula::Value)
+  Hash(String, Tremula::Value){
+    "user"  => Hash(String, Tremula::Value){"id" => i.to_i64, "name" => "user_#{i}", "role" => "member"},
     "views" => 0_i64,
-    "prefs" => Hash(String, TaskHive::Value){"theme" => "light"},
+    "prefs" => Hash(String, Tremula::Value){"theme" => "light"},
     "cart"  => [
-      Hash(String, TaskHive::Value){"sku" => "book-#{i}", "qty" => 1_i64}.as(TaskHive::Value),
-      Hash(String, TaskHive::Value){"sku" => "pen-#{i}", "qty" => 3_i64}.as(TaskHive::Value),
-    ] of TaskHive::Value,
+      Hash(String, Tremula::Value){"sku" => "book-#{i}", "qty" => 1_i64}.as(Tremula::Value),
+      Hash(String, Tremula::Value){"sku" => "pen-#{i}", "qty" => 3_i64}.as(Tremula::Value),
+    ] of Tremula::Value,
   }
 end
 
 private def seed_sessions(port : Int32, count : Int32) : Nil
-  client = TaskHive::Client.new("127.0.0.1", port)
+  client = Tremula::Client.new("127.0.0.1", port)
   batch_size = 64
   i = 0
   while i < count
     n = Math.min(batch_size, count - i)
-    reqs = Array(TaskHive::Wire::Request).new(n) do |offset|
+    reqs = Array(Tremula::Wire::Request).new(n) do |offset|
       idx = i + offset
-      TaskHive::Wire::Request.new("set", "sessions.s#{idx}", make_session(idx))
+      Tremula::Wire::Request.new("set", "sessions.s#{idx}", make_session(idx))
     end
     client.pipeline(reqs)
     i += n
@@ -88,20 +88,20 @@ end
 
 # Mixed realistic session workload (batch of 32 ops per pipeline call):
 #   50% nested leaf GET, 20% surgical INCR, 15% nested SET, 10% STREAM.ADD, 5% pathological filter query
-private def build_mixed_batch(rng : Random, session_count : Int32, batch_size : Int32 = 32) : Array(TaskHive::Wire::Request)
-  Array(TaskHive::Wire::Request).new(batch_size) do
+private def build_mixed_batch(rng : Random, session_count : Int32, batch_size : Int32 = 32) : Array(Tremula::Wire::Request)
+  Array(Tremula::Wire::Request).new(batch_size) do
     sid = rng.rand(session_count)
     roll = rng.rand(100)
     if roll < 50
-      TaskHive::Wire::Request.new("get", "sessions.s#{sid}.user.name")
+      Tremula::Wire::Request.new("get", "sessions.s#{sid}.user.name")
     elsif roll < 70
-      TaskHive::Wire::Request.new("incr", "sessions.s#{sid}.views")
+      Tremula::Wire::Request.new("incr", "sessions.s#{sid}.views")
     elsif roll < 85
-      TaskHive::Wire::Request.new("set", "sessions.s#{sid}.prefs.theme", "dark")
+      Tremula::Wire::Request.new("set", "sessions.s#{sid}.prefs.theme", "dark")
     elsif roll < 95
-      TaskHive::Wire::Request.new("stream.add", "sessions.s#{sid}.events", "click", opts: Hash(String, TaskHive::Value){"max_len" => 50_i64})
+      Tremula::Wire::Request.new("stream.add", "sessions.s#{sid}.events", "click", opts: Hash(String, Tremula::Value){"max_len" => 50_i64})
     else
-      TaskHive::Wire::Request.new("get", "sessions.s#{sid}.cart[?(@.qty > 1)].sku")
+      Tremula::Wire::Request.new("get", "sessions.s#{sid}.cart[?(@.qty > 1)].sku")
     end
   end
 end
@@ -125,7 +125,7 @@ private def run_loaded_benchmark(
     worker_fn = -> do
       rng = Random.new(1000 + cid)
       latencies = Array(Int64).new(batches_per_client)
-      c = TaskHive::Client.new("127.0.0.1", target_port)
+      c = Tremula::Client.new("127.0.0.1", target_port)
       begin
         batches_per_client.times do
           reqs = build_mixed_batch(rng, session_count, batch_size)
@@ -160,7 +160,7 @@ private def run_loaded_benchmark(
     label, format_num(ops_sec), batch_size, p50, p95, p99
 end
 
-puts "=== TaskHive v#{TaskHive::VERSION} Scaling Benchmark (Separate Server Processes, --release) ==="
+puts "=== Tremula v#{Tremula::VERSION} Scaling Benchmark (Separate Server Processes, --release) ==="
 puts "Workload: 50% nested GET, 20% INCR, 15% nested SET, 10% STREAM.ADD, 5% filter query"
 puts ""
 
@@ -211,7 +211,7 @@ puts "--- 3. Keyspace Size Scaling (32 concurrent clients, 1 server process) ---
   begin
     wait_for_server(p_sz)
     seed_sessions(p_sz, sz)
-    info_client = TaskHive::Client.new("127.0.0.1", p_sz)
+    info_client = Tremula::Client.new("127.0.0.1", p_sz)
     mem_mb = (info_client.info["used_memory"].as(Int64) / (1024.0 * 1024.0)).round(1)
     info_client.close
 
@@ -229,7 +229,7 @@ puts ""
 puts "--- 4. Horizontal Cluster Scaling (3 separate server processes, 1-hop ClusterClient) ---"
 base = rand(54_000..57_500)
 pa, pb, pc = base, base + 1, base + 2
-store = File.tempname("taskhive", "bench")
+store = File.tempname("tremula", "bench")
 Dir.mkdir(store)
 na, nb, nc = {pa, pb, pc}.map { |port| spawn_server_process(port, store: "file://#{store}") }
 begin
@@ -251,7 +251,7 @@ begin
     spawn do
       rng = Random.new(5000 + wid)
       lats = Array(Int64).new(ops_per_worker)
-      cc = TaskHive::ClusterClient.new([{"127.0.0.1", pa}, {"127.0.0.1", pb}, {"127.0.0.1", pc}])
+      cc = Tremula::ClusterClient.new([{"127.0.0.1", pa}, {"127.0.0.1", pb}, {"127.0.0.1", pc}])
       begin
         ops_per_worker.times do
           sid = rng.rand(10_000)
@@ -293,7 +293,7 @@ begin
     fn = -> do
       rng = Random.new(9000 + wid)
       lats = Array(Int64).new(batches_each)
-      cc = TaskHive::ClusterClient.new([{"127.0.0.1", pa}, {"127.0.0.1", pb}, {"127.0.0.1", pc}])
+      cc = Tremula::ClusterClient.new([{"127.0.0.1", pa}, {"127.0.0.1", pb}, {"127.0.0.1", pc}])
       begin
         batches_each.times do
           reqs = build_mixed_batch(rng, 10_000, 32)

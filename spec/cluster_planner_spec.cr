@@ -1,12 +1,12 @@
 require "spec"
-require "../src/taskhive/cluster/planner"
+require "../src/tremula/cluster/planner"
 
-private alias Manifest = TaskHive::Cluster::Manifest
-private alias Planner = TaskHive::Cluster::Planner
+private alias Manifest = Tremula::Cluster::Manifest
+private alias Planner = Tremula::Cluster::Planner
 
 private def manifest(slots : Int32, factor : Int32, nodes : Array(String)) : Manifest
   result = Manifest.new(
-    slots: Array.new(slots) { TaskHive::Cluster::Assignment.new },
+    slots: Array.new(slots) { Tremula::Cluster::Assignment.new },
     replication_factor: factor, default_depth: 1, lease_ttl_ms: 1000_i64, rules: Hash(String, Int32).new
   )
   nodes.each { |id| join(result, id) }
@@ -14,7 +14,7 @@ private def manifest(slots : Int32, factor : Int32, nodes : Array(String)) : Man
 end
 
 private def join(manifest : Manifest, id : String, leaving : Bool = false) : Nil
-  manifest.nodes[id] = TaskHive::Cluster::NodeInfo.new(id, id, "localhost", 1, leaving)
+  manifest.nodes[id] = Tremula::Cluster::NodeInfo.new(id, id, "localhost", 1, leaving)
 end
 
 # Lets every node make its changes, in random order, until nobody has any left. All
@@ -50,12 +50,12 @@ private def settle(manifest : Manifest, rng : Random, apart = Set({String, Strin
   settle(manifest, rng, apart) { }
 end
 
-private def check(slot : TaskHive::Cluster::Assignment) : Nil
+private def check(slot : Tremula::Cluster::Assignment) : Nil
   holders = [slot.primary] + slot.replicas
   holders.should eq holders.uniq
 end
 
-private def spread(manifest : Manifest, & : TaskHive::Cluster::Assignment -> Array(String)) : Int32
+private def spread(manifest : Manifest, & : Tremula::Cluster::Assignment -> Array(String)) : Int32
   counts = Hash(String, Int32).new(0)
   manifest.nodes.each_key { |id| counts[id] = 0 }
   manifest.slots.each { |slot| yield(slot).each { |id| counts[id] += 1 } }
@@ -66,7 +66,7 @@ describe Manifest do
   it "knows since when each node has had its copy" do
     first = manifest(1, 2, ["n0", "n1", "n2"])
     first.epoch = 10_i64
-    change = ->(base : Manifest, block : TaskHive::Cluster::Assignment -> Nil) do
+    change = ->(base : Manifest, block : Tremula::Cluster::Assignment -> Nil) do
       result = base.copy
       result.epoch = base.epoch + 1
       block.call(result.slots[0])
@@ -75,14 +75,14 @@ describe Manifest do
     end
     since = ->(manifest : Manifest) { ["n0", "n1", "n2"].map { |id| manifest.slots[0].held_since(id) } }
 
-    second = change.call(first, ->(slot : TaskHive::Cluster::Assignment) { slot.reload("n0"); slot.learners << "n1" })
+    second = change.call(first, ->(slot : Tremula::Cluster::Assignment) { slot.reload("n0"); slot.learners << "n1" })
     since.call(second).should eq [11, 11, 0]
     # What a node is to the slot doesn't matter.
-    third = change.call(second, ->(slot : TaskHive::Cluster::Assignment) { slot.learners.clear; slot.in_sync << "n1"; slot.promote("n1", keep_old: true); slot.learners << "n2" })
+    third = change.call(second, ->(slot : Tremula::Cluster::Assignment) { slot.learners.clear; slot.in_sync << "n1"; slot.promote("n1", keep_old: true); slot.learners << "n2" })
     since.call(third).should eq [11, 11, 12]
-    fourth = change.call(third, ->(slot : TaskHive::Cluster::Assignment) { slot.drop_replica("n0"); nil })
+    fourth = change.call(third, ->(slot : Tremula::Cluster::Assignment) { slot.drop_replica("n0"); nil })
     since.call(fourth).should eq [0, 11, 12]
-    fifth = change.call(fourth, ->(slot : TaskHive::Cluster::Assignment) { slot.learners << "n0"; nil })
+    fifth = change.call(fourth, ->(slot : Tremula::Cluster::Assignment) { slot.learners << "n0"; nil })
     since.call(fifth).should eq [14, 11, 12]
   end
 
@@ -103,7 +103,7 @@ describe Manifest do
   end
 end
 
-describe TaskHive::Cluster::Planner do
+describe Tremula::Cluster::Planner do
   {1, 2, 3}.each do |factor|
     it "spreads #{factor} copies evenly while nodes join, leave, and die" do
       8.times do |seed|
@@ -204,7 +204,7 @@ describe TaskHive::Cluster::Planner do
     cluster = manifest(8, 2, ["a", "b", "c"])
     settle(cluster, Random.new(3))
     cluster.rules["sessions"] = 2
-    cluster.indexes << TaskHive::Cluster::IndexDefinition.new("mail", "sessions", "user.email")
+    cluster.indexes << Tremula::Cluster::IndexDefinition.new("mail", "sessions", "user.email")
     Manifest.decode(cluster.encode).encode.should eq cluster.encode
   end
 

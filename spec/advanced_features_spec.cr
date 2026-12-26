@@ -1,9 +1,9 @@
 require "./spec_helper"
 
-describe "TaskHive Advanced Features & Optimizations" do
-  describe TaskHive::PathCache do
+describe "Tremula Advanced Features & Optimizations" do
+  describe Tremula::PathCache do
     it "interns common key segments and reuses complex suffix ASTs across dynamic prefixes without thrashing" do
-      cache = TaskHive::PathCache.new
+      cache = Tremula::PathCache.new
 
       # Simple dotted path -> fast-dot path, interns segments
       s1 = cache.parse("sessions.s1.user.name")
@@ -25,11 +25,11 @@ describe "TaskHive Advanced Features & Optimizations" do
 
   describe "Sliding / Idle TTLs" do
     it "refreshes parent expiration whenever any descendant is accessed" do
-      engine = TaskHive::Engine.new(shard_count: 2, depth_rules: {"sessions" => 2})
+      engine = Tremula::Engine.new(shard_count: 2, depth_rules: {"sessions" => 2})
       t0 = Time.utc(2026, 12, 24, 12, 0, 0)
 
-      engine.set("sessions.s1", Hash(String, TaskHive::Value){
-        "user" => Hash(String, TaskHive::Value){"name" => "Alice"},
+      engine.set("sessions.s1", Hash(String, Tremula::Value){
+        "user" => Hash(String, Tremula::Value){"name" => "Alice"},
       }, idle_ttl_ms: 10_000_i64, now: t0)
 
       # Touch descendant at t0 + 7s -> extends parent expiry to t0 + 17s
@@ -45,7 +45,7 @@ describe "TaskHive Advanced Features & Optimizations" do
 
   describe "Leases with Fencing Tokens & Guarded Atomic Batches" do
     it "enforces mutual exclusion, fencing tokens, and atomic owned scratch cleanup" do
-      engine = TaskHive::Engine.new(shard_count: 2)
+      engine = Tremula::Engine.new(shard_count: 2)
       t0 = Time.utc(2026, 12, 24, 12, 0, 0)
 
       acq1 = engine.lease_acquire("leases.job_1", ttl_ms: 5000_i64, owner: "worker-a", now: t0)
@@ -74,40 +74,40 @@ describe "TaskHive Advanced Features & Optimizations" do
     end
 
     it "executes guarded atomic multi-path batches and aborts cleanly on failed guards" do
-      engine = TaskHive::Engine.new(shard_count: 2, depth_rules: {"accounts" => 2})
-      disp = TaskHive::Commands::Dispatcher.new(engine)
+      engine = Tremula::Engine.new(shard_count: 2, depth_rules: {"accounts" => 2})
+      disp = Tremula::Commands::Dispatcher.new(engine)
 
-      disp.execute(TaskHive::Wire::Request.new("set", "accounts.a1", Hash(String, TaskHive::Value){
+      disp.execute(Tremula::Wire::Request.new("set", "accounts.a1", Hash(String, Tremula::Value){
         "credits" => 25_i64,
         "active"  => true,
       }))
 
       # Passing guards: deduct 10 credits, push item, append event atomically
-      ok_batch = TaskHive::Wire::Request.new("batch", path: "accounts.a1", value: [
-        TaskHive::Wire::Request.new("decr", "accounts.a1.credits", 10_i64).to_value.as(TaskHive::Value),
-        TaskHive::Wire::Request.new("list.push", "accounts.a1.items", ["sword".as(TaskHive::Value)]).to_value.as(TaskHive::Value),
-        TaskHive::Wire::Request.new("stream.add", "accounts.a1.events", "bought sword").to_value.as(TaskHive::Value),
-      ] of TaskHive::Value, opts: Hash(String, TaskHive::Value){
+      ok_batch = Tremula::Wire::Request.new("batch", path: "accounts.a1", value: [
+        Tremula::Wire::Request.new("decr", "accounts.a1.credits", 10_i64).to_value.as(Tremula::Value),
+        Tremula::Wire::Request.new("list.push", "accounts.a1.items", ["sword".as(Tremula::Value)]).to_value.as(Tremula::Value),
+        Tremula::Wire::Request.new("stream.add", "accounts.a1.events", "bought sword").to_value.as(Tremula::Value),
+      ] of Tremula::Value, opts: Hash(String, Tremula::Value){
         "guards" => [
-          Hash(String, TaskHive::Value){"path" => "accounts.a1.credits", "op" => ">=", "value" => 10_i64}.as(TaskHive::Value),
-          Hash(String, TaskHive::Value){"path" => "accounts.a1.active", "op" => "==", "value" => true}.as(TaskHive::Value),
-        ] of TaskHive::Value,
+          Hash(String, Tremula::Value){"path" => "accounts.a1.credits", "op" => ">=", "value" => 10_i64}.as(Tremula::Value),
+          Hash(String, Tremula::Value){"path" => "accounts.a1.active", "op" => "==", "value" => true}.as(Tremula::Value),
+        ] of Tremula::Value,
       })
-      res1 = disp.execute(ok_batch).as(Hash(String, TaskHive::Value))
+      res1 = disp.execute(ok_batch).as(Hash(String, Tremula::Value))
       res1["committed"].should eq true
       engine.get("accounts.a1.credits").should eq 15_i64
       engine.list_len("accounts.a1.items").should eq 1_i64
       engine.stream_len("accounts.a1.events").should eq 1_i64
 
       # Failing guard (credits >= 50): zero mutations occur
-      fail_batch = TaskHive::Wire::Request.new("batch", path: "accounts.a1", value: [
-        TaskHive::Wire::Request.new("decr", "accounts.a1.credits", 50_i64).to_value.as(TaskHive::Value),
-      ] of TaskHive::Value, opts: Hash(String, TaskHive::Value){
+      fail_batch = Tremula::Wire::Request.new("batch", path: "accounts.a1", value: [
+        Tremula::Wire::Request.new("decr", "accounts.a1.credits", 50_i64).to_value.as(Tremula::Value),
+      ] of Tremula::Value, opts: Hash(String, Tremula::Value){
         "guards" => [
-          Hash(String, TaskHive::Value){"path" => "accounts.a1.credits", "op" => ">=", "value" => 50_i64}.as(TaskHive::Value),
-        ] of TaskHive::Value,
+          Hash(String, Tremula::Value){"path" => "accounts.a1.credits", "op" => ">=", "value" => 50_i64}.as(Tremula::Value),
+        ] of Tremula::Value,
       })
-      res2 = disp.execute(fail_batch).as(Hash(String, TaskHive::Value))
+      res2 = disp.execute(fail_batch).as(Hash(String, Tremula::Value))
       res2["committed"].should eq false
       res2["failed_guard"].should eq 0_i64
       engine.get("accounts.a1.credits").should eq 15_i64
@@ -116,21 +116,21 @@ describe "TaskHive Advanced Features & Optimizations" do
 
   describe "Reactive live_query, Prefix ACLs & Observability" do
     it "pushes live_query diffs only on change, enforces prefix ACLs, and reports metrics/memory.top" do
-      auth = TaskHive::Security::AuthManager.new
+      auth = Tremula::Security::AuthManager.new
       auth.add_rule_spec("admin-secret:admin:*=rwsa")
       auth.add_rule_spec("app-secret:app:rooms=rws,config=r")
 
-      engine = TaskHive::Engine.new(shard_count: 2)
-      server = TaskHive::Server.new("127.0.0.1", 0, engine: engine, auth: auth)
+      engine = Tremula::Engine.new(shard_count: 2)
+      server = Tremula::Server.new("127.0.0.1", 0, engine: engine, auth: auth)
       port = server.port.not_nil!
       spawn server.start
       Fiber.yield
 
       begin
-        client = TaskHive::Client.new("127.0.0.1", port)
+        client = Tremula::Client.new("127.0.0.1", port)
         begin
           # Unauthenticated request rejected with NOAUTH
-          expect_raises(TaskHive::ClientError, /NOAUTH/) do
+          expect_raises(Tremula::ClientError, /NOAUTH/) do
             client.get("rooms.lobby")
           end
 
@@ -139,24 +139,24 @@ describe "TaskHive Advanced Features & Optimizations" do
 
           # Allowed: write under `rooms`
           client.set("rooms.lobby.users", [
-            Hash(String, TaskHive::Value){"name" => "Alice", "online" => true}.as(TaskHive::Value),
-            Hash(String, TaskHive::Value){"name" => "Bob", "online" => false}.as(TaskHive::Value),
-          ] of TaskHive::Value).should be_true
+            Hash(String, Tremula::Value){"name" => "Alice", "online" => true}.as(Tremula::Value),
+            Hash(String, Tremula::Value){"name" => "Bob", "online" => false}.as(Tremula::Value),
+          ] of Tremula::Value).should be_true
 
           # Denied: write under read-only `config`
-          expect_raises(TaskHive::ClientError, /NOPERM/) do
+          expect_raises(Tremula::ClientError, /NOPERM/) do
             client.set("config.flag", true)
           end
 
           # Reactive live_query: receives initial projection + updates only when projection changes
           lq = client.live_query("rooms.lobby.users[?(@.online == true)].name")
-          ev_init = lq.receive?(2.seconds).not_nil!.as(Hash(String, TaskHive::Value))
+          ev_init = lq.receive?(2.seconds).not_nil!.as(Hash(String, Tremula::Value))
           ev_init["event"].should eq "initial"
           ev_init["value"].should eq ["Alice"]
 
           # Toggle Bob online -> projected result changes to ["Alice", "Bob"]
           client.set("rooms.lobby.users[1].online", true)
-          ev_upd = lq.receive?(2.seconds).not_nil!.as(Hash(String, TaskHive::Value))
+          ev_upd = lq.receive?(2.seconds).not_nil!.as(Hash(String, Tremula::Value))
           ev_upd["event"].should eq "update"
           ev_upd["value"].should eq ["Alice", "Bob"]
 
@@ -166,10 +166,10 @@ describe "TaskHive Advanced Features & Optimizations" do
           client.auth("admin-secret")["name"].should eq "admin"
           m = client.metrics
           (m["total_commands"].as(Int64) > 0_i64).should be_true
-          m["path_cache"].as(Hash(String, TaskHive::Value))["interned_segments"].as(Int64).should be > 0_i64
+          m["path_cache"].as(Hash(String, Tremula::Value))["interned_segments"].as(Int64).should be > 0_i64
 
           top = client.memory_top(5_i64)
-          top.first.as(Hash(String, TaskHive::Value))["prefix"].should eq "rooms"
+          top.first.as(Hash(String, Tremula::Value))["prefix"].should eq "rooms"
         ensure
           client.close
         end

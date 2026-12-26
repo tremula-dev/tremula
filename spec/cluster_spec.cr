@@ -7,7 +7,7 @@ describe "A cluster" do
       cluster.servers.each do |server|
         3.times { |i| cluster.client(server).get("key#{i}").should eq i }
       end
-      cluster.client(cluster.servers[0]).cluster_topology["nodes"].as(Hash(String, TaskHive::Value)).size.should eq 3
+      cluster.client(cluster.servers[0]).cluster_topology["nodes"].as(Hash(String, Tremula::Value)).size.should eq 3
       # No node has everything.
       cluster.servers.each do |server|
         cluster.node(server).slots.count { |slot| !slot.role.none? }.should be < 16
@@ -52,27 +52,27 @@ describe "A cluster" do
   it "refuses requests that only nodes may send" do
     with_cluster(1) do |cluster|
       client = cluster.client(cluster.servers[0])
-      expect_raises(TaskHive::ClientError, /NOPERM/) { client.call("cluster.manifest") }
-      expect_raises(TaskHive::ClientError, /NOPERM/) { client.call("replica.append", value: [] of TaskHive::Value, opts: options(from: "x", epoch: 1_i64, echo: 0_i64, complete: true)) }
-      expect_raises(TaskHive::ClientError, /NOPERM/) { client.call("get", "a", forwarded: true) }
-      expect_raises(TaskHive::ClientError, /NOAUTH/) { client.auth("guess") }
+      expect_raises(Tremula::ClientError, /NOPERM/) { client.call("cluster.manifest") }
+      expect_raises(Tremula::ClientError, /NOPERM/) { client.call("replica.append", value: [] of Tremula::Value, opts: options(from: "x", epoch: 1_i64, echo: 0_i64, complete: true)) }
+      expect_raises(Tremula::ClientError, /NOPERM/) { client.call("get", "a", forwarded: true) }
+      expect_raises(Tremula::ClientError, /NOAUTH/) { client.auth("guess") }
     end
   end
 
   it "works across nodes when clients have to authenticate" do
     with_cluster do |cluster|
       2.times do
-        auth = TaskHive::Security::AuthManager.new
+        auth = Tremula::Security::AuthManager.new
         auth.add_rule_spec("secret:app:*=rw")
         cluster.add(auth)
       end
       cluster.settle
       client = cluster.client(cluster.servers[0])
-      expect_raises(TaskHive::ClientError, /NOAUTH/) { client.set("a", 1_i64) }
+      expect_raises(Tremula::ClientError, /NOAUTH/) { client.set("a", 1_i64) }
       client.auth("secret")
       20.times { |i| client.set("key#{i}", i.to_i64) }
       client.children.size.should eq 20
-      expect_raises(TaskHive::ClientError, /NOPERM/) { client.call("cluster.manifest") }
+      expect_raises(Tremula::ClientError, /NOPERM/) { client.call("cluster.manifest") }
     end
   end
 
@@ -80,15 +80,15 @@ describe "A cluster" do
     it "combines what all nodes have" do
       with_cluster(3) do |cluster|
         client = cluster.client(cluster.servers[1])
-        users = Hash(String, TaskHive::Value).new
-        30.times { |i| users["u#{i}"] = Hash(String, TaskHive::Value){"n" => i.to_i64} }
+        users = Hash(String, Tremula::Value).new
+        30.times { |i| users["u#{i}"] = Hash(String, Tremula::Value){"n" => i.to_i64} }
         client.set("sessions", users).should be_true
         client.set("other", 1_i64)
 
         cluster.servers.each do |server|
           client = cluster.client(server)
           client.call("get", "sessions", opts: options(consistency: "primary")).should eq users
-          client.call("children", "sessions", opts: options(consistency: "primary")).as(Array(TaskHive::Value)).size.should eq 30
+          client.call("children", "sessions", opts: options(consistency: "primary")).as(Array(Tremula::Value)).size.should eq 30
           eventually { client.children(".") == ["other", "sessions"] }
           client.call("dbsize").should eq 2
           client.exists?("sessions").should be_true
@@ -99,21 +99,21 @@ describe "A cluster" do
           client.call("memory.usage", "sessions").as(Int64).should be > 1000
           top = client.memory_top(1_i64)
           top.size.should eq 1
-          top[0].as(Hash(String, TaskHive::Value))["prefix"].should eq "sessions"
+          top[0].as(Hash(String, Tremula::Value))["prefix"].should eq "sessions"
         end
 
         client.expire("sessions", ttl_ms: 60_000_i64).should be_true
         eventually { client.pttl("sessions") > 0 }
         client.persist("sessions").should be_true
-        client.merge("sessions", Hash(String, TaskHive::Value){"u1" => Hash(String, TaskHive::Value){"m" => true}})
+        client.merge("sessions", Hash(String, Tremula::Value){"u1" => Hash(String, Tremula::Value){"m" => true}})
         client.get("sessions.u1").should eq({"n" => 1, "m" => true})
-        expect_raises(TaskHive::ClientError, /INVALIDPATH/) { client.incr("sessions") }
+        expect_raises(Tremula::ClientError, /INVALIDPATH/) { client.incr("sessions") }
 
         client.del("sessions").should eq 1
         client.del("sessions").should eq 0
         client.call("get", "sessions", opts: options(consistency: "primary")).should be_nil
         client.flush.should be_true
-        client.call("children", ".", opts: options(consistency: "primary")).should eq [] of TaskHive::Value
+        client.call("children", ".", opts: options(consistency: "primary")).should eq [] of Tremula::Value
         cluster.check_copies
       end
     end
@@ -124,20 +124,20 @@ describe "A cluster" do
         one.shard_set_depth("tenants", 3).should be_true
         eventually { two.shard_rules["tenants"]? == 3 }
         one.index_create("mail", "sessions", "user.mail")
-        expect_raises(TaskHive::ClientError, /already exists/) { two.index_create("mail", "sessions", "x") }
-        20.times { |i| two.set("sessions.s#{i}", Hash(String, TaskHive::Value){"user" => Hash(String, TaskHive::Value){"mail" => "m#{i % 4}"}}) }
+        expect_raises(Tremula::ClientError, /already exists/) { two.index_create("mail", "sessions", "x") }
+        20.times { |i| two.set("sessions.s#{i}", Hash(String, Tremula::Value){"user" => Hash(String, Tremula::Value){"mail" => "m#{i % 4}"}}) }
         {one, two}.each do |client|
           found = client.call("index.query", value: "m1", opts: options(name: "mail", consistency: "primary"))
           found.should eq ["sessions.s1", "sessions.s13", "sessions.s17", "sessions.s5", "sessions.s9"]
         end
-        expect_raises(TaskHive::ClientError, /while there is data/) { one.shard_set_depth("sessions", 3) }
+        expect_raises(Tremula::ClientError, /while there is data/) { one.shard_set_depth("sessions", 3) }
 
         # A node that joins later finds everything as well.
         cluster.add
         cluster.settle
         three = cluster.client(cluster.servers[2])
         three.shard_rules["tenants"].should eq 3
-        three.index_query("mail", "m2").as(Array(TaskHive::Value)).size.should eq 5
+        three.index_query("mail", "m2").as(Array(Tremula::Value)).size.should eq 5
         three.index_drop("mail").should be_true
         eventually { one.index_list.empty? }
       end
@@ -149,15 +149,15 @@ describe "A cluster" do
       cluster.servers.each_with_index do |server, i|
         client = cluster.client(server)
         result = client.batch([
-          TaskHive::Wire::Request.new("set", "cart#{i}.a", 1_i64),
-          TaskHive::Wire::Request.new("incr", "cart#{i}.a", 4_i64),
+          Tremula::Wire::Request.new("set", "cart#{i}.a", 1_i64),
+          Tremula::Wire::Request.new("incr", "cart#{i}.a", 4_i64),
         ], consistency: "replicated")
         result["results"].should eq [true, 5]
-        expect_raises(TaskHive::ClientError, /CROSSSLOT/) do
-          client.batch(Array.new(10) { |j| TaskHive::Wire::Request.new("set", "k#{j}", 1_i64) })
+        expect_raises(Tremula::ClientError, /CROSSSLOT/) do
+          client.batch(Array.new(10) { |j| Tremula::Wire::Request.new("set", "k#{j}", 1_i64) })
         end
-        expect_raises(TaskHive::ClientError, /CROSSSLOT/) do
-          client.call("hll.merge", "cart1.h", opts: options(sources: Array.new(10) { |j| "k#{j}".as(TaskHive::Value) }))
+        expect_raises(Tremula::ClientError, /CROSSSLOT/) do
+          client.call("hll.merge", "cart1.h", opts: options(sources: Array.new(10) { |j| "k#{j}".as(Tremula::Value) }))
         end
       end
       cluster.check_copies
@@ -170,7 +170,7 @@ describe "A cluster" do
         done = Channel(Exception?).new
         cluster.servers.each_with_index do |server, i|
           spawn do
-            client = TaskHive::Client.new("127.0.0.1", server.port.not_nil!)
+            client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
             300.times do |j|
               client.set("mine#{i}.k#{j % 7}", j.to_i64)
               client.get("mine#{i}.k#{j % 7}").should eq j
@@ -182,13 +182,13 @@ describe "A cluster" do
         end
         3.times { done.receive.try { |ex| raise ex } }
 
-        smart = TaskHive::ClusterClient.new("127.0.0.1", cluster.servers[0].port.not_nil!)
+        smart = Tremula::ClusterClient.new("127.0.0.1", cluster.servers[0].port.not_nil!)
         200.times do |j|
           smart.set("smart.k#{j % 7}", j.to_i64)
           smart.get("smart.k#{j % 7}").should eq j
         end
-        smart.pipeline(Array.new(100) { |j| TaskHive::Wire::Request.new("set", "p#{j}", j.to_i64) }).should eq Array.new(100, true)
-        smart.pipeline(Array.new(100) { |j| TaskHive::Wire::Request.new("get", "p#{j}") }).should eq (0...100).to_a
+        smart.pipeline(Array.new(100) { |j| Tremula::Wire::Request.new("set", "p#{j}", j.to_i64) }).should eq Array.new(100, true)
+        smart.pipeline(Array.new(100) { |j| Tremula::Wire::Request.new("get", "p#{j}") }).should eq (0...100).to_a
         smart.close
       end
     end
@@ -199,14 +199,14 @@ describe "A cluster" do
         replica = cluster.replica("page")
         node = cluster.node(replica)
         slot = node.slots[node.engine.router.route("page").slot.not_nil!]
-        eventually { node.local_route(TaskHive::DottedPath.try_parse("page").not_nil!) != nil }
+        eventually { node.local_route(Tremula::DottedPath.try_parse("page").not_nil!) != nil }
         # The primary isn't needed for this.
         cluster.without_store do
           cluster.primary("page").abort
           cluster.client(replica).get("page").should eq "text"
           slot.role.replica?.should be_true
         end
-        expect_raises(TaskHive::ClientError, /BADREQUEST/) { cluster.client(replica).get("page", consistency: "replicated") }
+        expect_raises(Tremula::ClientError, /BADREQUEST/) { cluster.client(replica).get("page", consistency: "replicated") }
       end
     end
 
@@ -224,7 +224,7 @@ describe "A cluster" do
             slot = primary.slots[primary.engine.router.route("d#{i}").slot.not_nil!]
             slot.stored.should eq slot.log.last_seq
           end
-          expect_raises(TaskHive::ClientError, /BADREQUEST/) { client.set("a", 1_i64, consistency: "primary") }
+          expect_raises(Tremula::ClientError, /BADREQUEST/) { client.set("a", 1_i64, consistency: "primary") }
         end
       end
     end
@@ -232,7 +232,7 @@ describe "A cluster" do
     it "can wait for many confirmations at once" do
       with_cluster(2) do |cluster|
         client = cluster.client(cluster.servers[0])
-        requests = Array.new(2000) { |i| TaskHive::Wire::Request.new("incr", "count#{i % 5}", opts: options(consistency: "replicated")) }
+        requests = Array.new(2000) { |i| Tremula::Wire::Request.new("incr", "count#{i % 5}", opts: options(consistency: "replicated")) }
         client.pipeline(requests).size.should eq 2000
         client.get("count0", consistency: "primary").should eq 400
         cluster.check_copies
@@ -324,11 +324,11 @@ describe "A cluster" do
       with_cluster(2) do |cluster|
         one, two = cluster.servers.map { |server| cluster.client(server) }
         events = one.watch("sessions.a")
-        one.set("sessions.a", Hash(String, TaskHive::Value){"x" => 1_i64}, ttl_ms: 150_i64)
+        one.set("sessions.a", Hash(String, Tremula::Value){"x" => 1_i64}, ttl_ms: 150_i64)
         one.set("sessions.b.c", 1_i64)
-        events.receive?(2.seconds).as(Hash(String, TaskHive::Value))["op"].should eq "set"
+        events.receive?(2.seconds).as(Hash(String, Tremula::Value))["op"].should eq "set"
         two.get("sessions.a.x").should eq 1
-        events.receive?(2.seconds).as(Hash(String, TaskHive::Value))["op"].should eq "expired"
+        events.receive?(2.seconds).as(Hash(String, Tremula::Value))["op"].should eq "expired"
         two.get("sessions.a.x").should be_nil
         cluster.check_copies
         eventually do
@@ -340,7 +340,7 @@ describe "A cluster" do
     it "keeps a session alive that is only read from a replica" do
       with_cluster(2) do |cluster|
         path = "sessions.alive"
-        cluster.client(cluster.primary(path)).set(path, Hash(String, TaskHive::Value){"user" => 1_i64}, idle_ttl_ms: 400_i64, consistency: "replicated")
+        cluster.client(cluster.primary(path)).set(path, Hash(String, Tremula::Value){"user" => 1_i64}, idle_ttl_ms: 400_i64, consistency: "replicated")
         client = cluster.client(cluster.replica(path))
         12.times do
           sleep 100.milliseconds
@@ -356,14 +356,14 @@ describe "A cluster" do
     store = ObjectStore::MemoryObjectStore.new
     settings = TestCluster.new.settings
     servers = Array.new(2) do |i|
-      engine = TaskHive::Engine.new(shard_count: 16, max_memory_bytes: 400_000_i64, eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU)
-      server = TaskHive::Server.new(port: 0, engine: engine, storage: TaskHive::Storage::ObjectStorage.new(store), settings: settings, node_name: "n#{i}")
+      engine = Tremula::Engine.new(shard_count: 16, max_memory_bytes: 400_000_i64, eviction_policy: Tremula::EvictionPolicy::AllKeysLRU)
+      server = Tremula::Server.new(port: 0, engine: engine, storage: Tremula::Storage::ObjectStorage.new(store), settings: settings, node_name: "n#{i}")
       spawn { server.start }
       server
     end
     nodes = servers.map(&.cluster.not_nil!)
     eventually(15.seconds) { nodes.all? { |node| node.slots.count(&.role.primary?) == 8 && node.slots.count(&.role.replica?) == 8 } }
-    client = TaskHive::Client.new("127.0.0.1", servers[0].port.not_nil!)
+    client = Tremula::Client.new("127.0.0.1", servers[0].port.not_nil!)
     1000.times { |i| client.set("big#{i}", "x" * 1000) }
     nodes.each(&.engine.total_used_bytes.should be < 500_000)
     client.call("dbsize").as(Int64).should be_close(300, 150)
@@ -382,12 +382,12 @@ describe "A cluster" do
           everything = client.watch(".", buffer_size: 1000)
           writer = cluster.client(cluster.servers[(i + 1) % 3])
           writer.stream_add("events#{i}", "hello")
-          stream.receive?(2.seconds).as(Hash(String, TaskHive::Value))["payload"].should eq "hello"
+          stream.receive?(2.seconds).as(Hash(String, Tremula::Value))["payload"].should eq "hello"
           10.times { |j| writer.set("w#{i}x#{j}", j.to_i64) }
           paths = Set(String).new
           while paths.size < 11
             event = everything.receive?(2.seconds) || fail("Missing events, got #{paths}")
-            paths << event.as(Hash(String, TaskHive::Value))["path"].as(String)
+            paths << event.as(Hash(String, Tremula::Value))["path"].as(String)
           end
           client.unsubscribe(stream)
           client.unsubscribe(everything)
@@ -399,12 +399,12 @@ describe "A cluster" do
       with_cluster(2) do |cluster|
         client = cluster.client(cluster.servers[0])
         query = client.live_query("sessions", buffer_size: 100)
-        query.receive?(2.seconds).as(Hash(String, TaskHive::Value))["value"].should be_nil
+        query.receive?(2.seconds).as(Hash(String, Tremula::Value))["value"].should be_nil
         writer = cluster.client(cluster.servers[1])
         5.times { |i| writer.set("sessions.s#{i}", i.to_i64) }
-        latest : TaskHive::Value = nil
-        until latest.as?(Hash(String, TaskHive::Value)).try(&.size) == 5
-          latest = (query.receive?(2.seconds) || fail("Missing updates")).as(Hash(String, TaskHive::Value))["value"]
+        latest : Tremula::Value = nil
+        until latest.as?(Hash(String, Tremula::Value)).try(&.size) == 5
+          latest = (query.receive?(2.seconds) || fail("Missing updates")).as(Hash(String, Tremula::Value))["value"]
         end
       end
     end
@@ -415,14 +415,14 @@ describe "A cluster" do
         primary = cluster.primary(path)
         sub = cluster.client(primary).watch(path)
         cluster.client(primary).cluster_drain
-        event = sub.receive?(5.seconds).as(Hash(String, TaskHive::Value))
+        event = sub.receive?(5.seconds).as(Hash(String, Tremula::Value))
         event["event"].should eq "closed"
         event["reason"].should eq "moved"
         # Following it again leads to the new primary.
         eventually { cluster.node(primary).drained? || cluster.primary(path) != primary }
         again = cluster.client(primary).watch(path)
         cluster.client(primary).set(path, 1_i64)
-        again.receive?(2.seconds).as(Hash(String, TaskHive::Value))["op"].should eq "set"
+        again.receive?(2.seconds).as(Hash(String, Tremula::Value))["op"].should eq "set"
       end
     end
   end

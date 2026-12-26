@@ -1,16 +1,16 @@
 require "./network_helper"
 
-private def value_of(client : TaskHive::Client, path : String) : TaskHive::Value
+private def value_of(client : Tremula::Client, path : String) : Tremula::Value
   client.get(path, consistency: "primary")
 end
 
 # A key, the servers that have it, primary first, and all others.
-private def pick(cluster : TestCluster) : {String, TaskHive::Server, TaskHive::Server, Array(TaskHive::Server)}
+private def pick(cluster : TestCluster) : {String, Tremula::Server, Tremula::Server, Array(Tremula::Server)}
   primary, replica = cluster.primary("k"), cluster.replica("k")
   {"k", primary, replica, cluster.servers - [primary, replica]}
 end
 
-private def council(cluster : TestCluster, server : TaskHive::Server) : TaskHive::Cluster::Council
+private def council(cluster : TestCluster, server : Tremula::Server) : Tremula::Cluster::Council
   cluster.node(server).@council
 end
 
@@ -28,7 +28,7 @@ describe "A node that can't reach another one" do
       client.call("dbsize").should eq 100
       # Errors arrive as they are.
       100.times do |i|
-        expect_raises(TaskHive::ClientError, /WRONGTYPE/) { client.call("list.push", "k#{i}", [1_i64] of TaskHive::Value) }
+        expect_raises(Tremula::ClientError, /WRONGTYPE/) { client.call("list.push", "k#{i}", [1_i64] of Tremula::Value) }
       end
       client.call("flush")
       client.call("dbsize").should eq 0
@@ -43,7 +43,7 @@ describe "A node that can't reach another one" do
       before = client.watch(key)
       cluster.cut(a, b)
       # Nobody waits in vain for changes that don't arrive.
-      event = before.receive?(3.seconds).as(Hash(String, TaskHive::Value))
+      event = before.receive?(3.seconds).as(Hash(String, Tremula::Value))
       event["event"].should eq "closed"
       event["reason"].should eq "node_lost"
 
@@ -51,11 +51,11 @@ describe "A node that can't reach another one" do
       one = client.watch(key)
       all = client.watch(".", buffer_size: 1000)
       cluster.client(c).set(key, 1_i64)
-      one.receive?(3.seconds).as(Hash(String, TaskHive::Value))["path"].should eq key
-      all.receive?(3.seconds).as(Hash(String, TaskHive::Value))["path"].should eq key
+      one.receive?(3.seconds).as(Hash(String, Tremula::Value))["path"].should eq key
+      all.receive?(3.seconds).as(Hash(String, Tremula::Value))["path"].should eq key
       # Only once, although they pass through a third node.
       cluster.client(c).set(key, 2_i64)
-      all.receive?(3.seconds).as(Hash(String, TaskHive::Value))["path"].should eq key
+      all.receive?(3.seconds).as(Hash(String, Tremula::Value))["path"].should eq key
       all.receive?(100.milliseconds).should be_nil
     end
   end
@@ -63,10 +63,10 @@ describe "A node that can't reach another one" do
   it "doesn't take part in a cluster where nobody passes on requests for clients" do
     with_split_cluster(3) do |cluster|
       client = cluster.client(cluster.servers[0])
-      request = TaskHive::Wire::Request.new("get", "x").to_value
-      expect_raises(TaskHive::ClientError, /NOPERM/) { client.call("cluster.relay", value: request, opts: options(to: cluster.node(cluster.servers[1]).id)) }
-      expect_raises(TaskHive::ClientError, /NOPERM/) do
-        client.call("replica.salvage", value: [] of TaskHive::Value, opts: options(slot: 0_i64, term: 1_i64, seq: 1_i64, seqs: [] of TaskHive::Value))
+      request = Tremula::Wire::Request.new("get", "x").to_value
+      expect_raises(Tremula::ClientError, /NOPERM/) { client.call("cluster.relay", value: request, opts: options(to: cluster.node(cluster.servers[1]).id)) }
+      expect_raises(Tremula::ClientError, /NOPERM/) do
+        client.call("replica.salvage", value: [] of Tremula::Value, opts: options(slot: 0_i64, term: 1_i64, seq: 1_i64, seqs: [] of Tremula::Value))
       end
     end
   end
@@ -81,7 +81,7 @@ describe "A node that is cut off" do
       20.times { |i| client.incr("e#{i}", consistency: "eventual") }
       nodes = cluster.servers.map { |server| cluster.node(server) }
       nodes.each(&.manifest.voters.size.should(eq(3)))
-      store = TaskHive::Storage::SlotStore.new(TaskHive::Storage::ObjectStorage.new(cluster.stores[cluster.servers[0]]))
+      store = Tremula::Storage::SlotStore.new(Tremula::Storage::ObjectStorage.new(cluster.stores[cluster.servers[0]]))
       nodes.each { |node| store.withdrawal(node.id).should be_nil }
       # What they said when they had to stop, in the order in which they did.
       stopped = Array(String).new
@@ -115,7 +115,7 @@ describe "A node that is cut off" do
     with_split_cluster(5, lease_ttl: 20.seconds) do |cluster|
       key, d, e, others = pick(cluster)
       cluster.client(d).set(key, 1_i64, consistency: "durable")
-      store = TaskHive::Storage::SlotStore.new(TaskHive::Storage::ObjectStorage.new(cluster.store))
+      store = Tremula::Storage::SlotStore.new(Tremula::Storage::ObjectStorage.new(cluster.store))
       {d, e}.each { |server| 3.times { store.fence(cluster.node(server).id) } }
       cluster.split(others, [d, e])
       eventually(5.seconds) { (value_of(cluster.client(others[0]), key) rescue nil) == 1 }
@@ -184,7 +184,7 @@ describe "A node that is cut off" do
       # Both copies return it, but it only counts once.
       others.sum { |server| cluster.node(server).conflicting_writes }.should eq 1
       eventually { cluster.alive.none? { |server| cluster.node(server).lost_writes? } }
-      cluster.client(a).call("metrics").as(Hash(String, TaskHive::Value)).keys.should contain("salvaged_writes")
+      cluster.client(a).call("metrics").as(Hash(String, Tremula::Value)).keys.should contain("salvaged_writes")
     end
   end
 

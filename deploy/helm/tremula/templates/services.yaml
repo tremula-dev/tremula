@@ -1,0 +1,40 @@
+# For clients. Any node takes any request.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tremula.fullname" . }}
+  labels:
+    {{- include "tremula.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: tremula
+      port: {{ .Values.service.port }}
+      targetPort: tremula
+  selector:
+    {{- include "tremula.selector" . | nindent 4 }}
+---
+# Gives each pod a name. Its port is also how Prometheus finds the metrics.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "tremula.nodes" . }}
+  labels:
+    {{- include "tremula.labels" . | nindent 4 }}
+    tremula-metrics: "true"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: tremula
+      port: 7420
+      targetPort: tremula
+    - name: admin
+      port: 7421
+      targetPort: admin
+  selector:
+    {{- include "tremula.selector" . | nindent 4 }}
