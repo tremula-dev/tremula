@@ -42,7 +42,7 @@ module TaskHive
       getter approx_bytes : Int64
 
       def initialize(@id : StreamId, @payload : Value)
-        @approx_bytes = 32_i64 + ValueHelpers.estimate_bytes(@payload)
+        @approx_bytes = 64_i64 + ValueHelpers.estimate_bytes(@payload)
       end
 
       def to_value : Hash(String, Value)
@@ -81,13 +81,20 @@ module TaskHive
       property max_len : Int64?
       property max_age_ms : Int64?
       getter groups : Hash(String, ConsumerGroup)
-      getter approx_bytes : Int64
+      # What the entries take.
+      @approx_bytes : Int64
+      # What an entry that a consumer hasn't acknowledged takes.
+      PENDING_BYTES = 128_i64
 
       def initialize(@max_len : Int64? = nil, @max_age_ms : Int64? = nil)
         @entries = Array(StreamEntry).new
         @last_id = StreamId::MIN
         @groups = Hash(String, ConsumerGroup).new
         @approx_bytes = 96_i64
+      end
+
+      def approx_bytes : Int64
+        @approx_bytes + @groups.each_value.sum(0_i64) { |group| PENDING_BYTES * (1 + group.pending.size) }
       end
 
       def size : Int64

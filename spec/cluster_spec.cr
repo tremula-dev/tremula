@@ -31,6 +31,24 @@ describe "A cluster" do
     end
   end
 
+  it "lets go of saved writes, also where the primary has moved to another node" do
+    cluster = TestCluster.new { |settings| settings.max_log_bytes = 4_i64 * 1024 * 1024 }
+    begin
+      # The first one is the primary of everything until the others are there.
+      cluster.add
+      cluster.settle
+      2.times { cluster.add }
+      cluster.settle
+      client = cluster.client(cluster.servers[0])
+      300.times { |i| client.set("key#{i}", "x" * 10_000) }
+      # A sixteenth of a quarter of that for each slot.
+      eventually { cluster.servers.all? { |server| cluster.node(server).slots.all? { |slot| slot.log.bytes <= 65_536 } } }
+      cluster.check_copies
+    ensure
+      cluster.close
+    end
+  end
+
   it "refuses requests that only nodes may send" do
     with_cluster(1) do |cluster|
       client = cluster.client(cluster.servers[0])

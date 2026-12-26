@@ -430,6 +430,18 @@ module TaskHive
       end
     end
 
+    @evicted = Atomic(Int64).new(0_i64)
+
+    # How many ownership roots were deleted because the memory was full.
+    def evicted : Int64
+      @evicted.get
+    end
+
+    # Counts what was evicted in another way than by `make_room` and `trim_memory`.
+    def count_evicted(count : Int32) : Nil
+      @evicted.add(count.to_i64)
+    end
+
     # How many shards eviction compares to choose what to remove.
     EVICTION_CANDIDATES = 8
 
@@ -466,10 +478,12 @@ module TaskHive
       end
 
       candidates.sort_by!(&.[2])
-      candidates.any? do |shard, path, _|
+      evicted = candidates.any? do |shard, path, _|
         next evictor.evict(shard, path) if evictor
         shard.delete(path, now) > 0
       end
+      @evicted.add(1_i64) if evicted
+      evicted
     end
 
     # The ownership roots in the tree of one shard.

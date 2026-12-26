@@ -1,5 +1,6 @@
 require "./types"
 require "./engine"
+require "./histogram"
 
 module TaskHive
   # Lightweight in-memory observability collector tracking command throughput,
@@ -20,30 +21,43 @@ module TaskHive
       (@total_commands.add(1_i64) & 15_i64) == 0_i64
     end
 
-    def record_error : Nil
-      @total_errors.add(1_i64)
-    end
+    # How long it took until writes were confirmed, for about one in 16.
+    getter confirmations = Histogram.new
+    # How long the server worked on requests, for one in 16.
+    getter durations = Histogram.new(Histogram::FAST)
+    # Connections that were refused because there were too many, and requests that had to wait.
+    getter refused = Counter.new
+    getter throttled = Counter.new
 
-    def record_sample(op : String, elapsed_us : Int64, error : Bool = false) : Nil
-      @total_errors.add(1_i64) if error
+    @error_codes = Hash(String, Int64).new(0_i64)
 
-      @mutex.synchronize do
-        @op_counts[op] = (@op_counts[op]? || 0_i64) + 16_i64
-        if @latencies_us.size < LATENCY_WINDOW
-          @latencies_us << elapsed_us
-        else
-          @latencies_us[@latency_idx] = elapsed_us
-          @latency_idx = (@latency_idx + 1) % LATENCY_WINDOW
-        end
+    class Counter
+      @value = Atomic(Int64).new(0_i64)
+
+      def increment : Nil
+        @value.add(1_i64)
+      end
+
+      def value : Int64
+        @value.get
       end
     end
 
-    def record(op : String, elapsed_us : Int64, error : Bool = false) : Nil
-      @total_commands.add(1_i64)
-      @total_errors.add(1_i64) if error
+    def record_error(code : String) : Nil
+      @total_errors.add(1_i64)
+      @mutex.synchronize { @error_codes[code] += 1 }
+    end
 
+    # How often requests have failed, by error code.
+    def errors : Hash(String, Int64)
+      @mutex.synchronize { @error_codes.dup }
+    end
+
+    def record_sample(op : String, elapsed : Time::Span) : Nil
+      @durations.add(elapsed)
+      elapsed_us = elapsed.total_microseconds.to_i64
       @mutex.synchronize do
-        @op_counts[op] = (@op_counts[op]? || 0_i64) + 1_i64
+        @op_counts[op] = (@op_counts[op]? || 0_i64) + 16_i64
         if @latencies_us.size < LATENCY_WINDOW
           @latencies_us << elapsed_us
         else
@@ -67,6 +81,7 @@ module TaskHive
       Hash(String, Value){
         "total_commands" => @total_commands.get,
         "total_errors"   => @total_errors.get,
+        "errors"         => errors.transform_values(&.as(Value)),
         "latency_p50_us" => p50,
         "latency_p95_us" => p95,
         "latency_p99_us" => p99,

@@ -37,10 +37,12 @@ module TaskHive
   # `own_bytes` is what the node takes by itself, without its children, so that a
   # write only has to account for the nodes it touches.
   class Node
-    NODE_OVERHEAD  = 64_i64
-    MAP_BYTES      = 64_i64
-    LIST_BYTES     = 48_i64
-    ENTRY_OVERHEAD = 32_i64
+    # What the memory limit relies on. A spec compares these with what the process takes.
+    NODE_OVERHEAD  = 144_i64
+    MAP_BYTES      = 192_i64
+    LIST_BYTES     = 112_i64
+    ENTRY_OVERHEAD =  96_i64
+    MEMBER_BYTES   =  56_i64
 
     property value : NodeValue
     property expires_at : Time?
@@ -68,6 +70,11 @@ module TaskHive
 
     def self.entry_bytes(key : String) : Int64
       ENTRY_OVERHEAD + key.bytesize
+    end
+
+    # What a member of a set takes.
+    def self.member_bytes(member : Value) : Int64
+      MEMBER_BYTES + ValueHelpers.estimate_bytes(member)
     end
 
     # Text and bytes are placed in `slab`. Nulls inside collections are dropped.
@@ -217,9 +224,9 @@ module TaskHive
     def compute_own_bytes : Int64
       NODE_OVERHEAD + case v = @value
       in String, Bytes        then 32_i64 + v.bytesize
-      in SlabHandle           then 16_i64 + v.len
-      in Int64, Float64, Time then 16_i64
-      in Bool                 then 8_i64
+      in SlabHandle           then v.reserved_bytes
+      in Int64, Float64, Time then 0_i64
+      in Bool                 then 0_i64
       in MapData
         total = MAP_BYTES
         v.each { |key, _| total += Node.entry_bytes(key) }
@@ -227,7 +234,7 @@ module TaskHive
       in ListData then LIST_BYTES
       in SetData
         total = MAP_BYTES
-        v.each { |item| total += ValueHelpers.estimate_bytes(item) }
+        v.each { |item| total += Node.member_bytes(item) }
         total
       in Data::StreamData, Data::SortedSetData, Data::BloomFilterData, Data::HyperLogLogData, Data::TimeSeriesData
         v.approx_bytes

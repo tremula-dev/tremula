@@ -29,7 +29,9 @@ module TaskHive
           name = request.value.as(String?)
           drain(name)
           Hash(String, Value){"node" => name || @name, "leaving" => true}
-        when "save"            then Deferred.blocking { save(forwarded) }
+        when "cluster.upgrade"
+          Deferred.blocking { Hash(String, Value){"format" => upgrade.to_i64} }
+        when "save"            then Deferred.blocking { save(request, forwarded) }
         when "index.create"    then create_index(request)
         when "index.drop"      then drop_index(request)
         when "shard.set_depth" then set_depth(request.path.not_nil!, request.value.as(Int64).to_i32)
@@ -412,14 +414,17 @@ module TaskHive
 
       # --- Administration ---
 
-      private def save(forwarded : Bool) : Commands::Response
-        total = checkpoint_all
+      private def save(request : Wire::Request, forwarded : Bool) : Commands::Response
+        repair = request.opts.try(&.["all"]?) == true
+        before = @store.write_names if repair && !forwarded
+        epoch = @manifest.epoch
+        total = checkpoint_all(repair)
         return total if forwarded
         others = @manifest.nodes.values.reject { |node| node.id == @id }
         results = Channel(Int64 | Exception).new(others.size)
         others.each do |node|
           spawn do
-            saved = ask(node, Wire::Request.new("save"), 5.minutes)
+            saved = ask(node, Wire::Request.new("save", opts: request.opts), 5.minutes)
             results.send(saved.as(Int64))
           rescue ex
             results.send(ex)
@@ -430,6 +435,12 @@ module TaskHive
           in Int64     then total += result
           in Exception then raise ClientError.new("ERR", "Not all nodes could save their slots: #{result.message}")
           end
+        end
+        if before
+          if total < @slots.size || @manifest.epoch != epoch
+            raise ClientError.new("ERR", "Only #{total} of #{@slots.size} slots could be saved for sure, because the cluster is changing. Try it again")
+          end
+          @store.collect_garbage(@manifest.nodes.keys, before) { @control.relist.slots.map(&.term) }
         end
         total
       end
@@ -489,6 +500,7 @@ module TaskHive
         manifest.rules.each { |prefix, depth| rules[prefix] = depth.to_i64 }
         Hash(String, Value){
           "epoch"              => manifest.epoch,
+          "format"             => manifest.format.to_i64,
           "node"               => @id,
           "replication_factor" => manifest.replication_factor.to_i64,
           "slot_count"         => manifest.slot_count.to_i64,

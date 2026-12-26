@@ -124,6 +124,15 @@ module TaskHive
       end
     end
 
+    # Raised for a request that is larger than the server allows. The connection can go on.
+    class TooLargeError < ClientError
+      getter header : Header
+
+      def initialize(@header : Header, limit : Int32)
+        super("TOOBIG", "The request has #{@header.payload_len} bytes, but this server only takes up to #{limit}")
+      end
+    end
+
     # High-throughput buffered frame reader that coalesces socket reads into
     # 16 KiB chunks, exposes non-blocking `has_buffered?` for pipeline write
     # coalescing, and avoids per-frame payload allocations when `copy_payload: false`.
@@ -146,11 +155,17 @@ module TaskHive
         @pos < @limit
       end
 
-      def read_frame(copy_payload : Bool = true, max_payload : Int32 = MAX_FRAME_BYTES) : Frame
+      # A frame of more than `max_payload` ends the connection, and with more than `limit`, it is skipped
+      # and raises `TooLargeError`.
+      def read_frame(copy_payload : Bool = true, max_payload : Int32 = MAX_FRAME_BYTES, limit : Int32 = max_payload) : Frame
         header_buf = uninitialized UInt8[HEADER_SIZE]
         read_exact(header_buf.to_slice)
         header = Header.decode(header_buf.to_slice, max_payload)
         payload_len = header.payload_len
+        if payload_len > limit
+          skip(payload_len.to_i64)
+          raise TooLargeError.new(header, limit)
+        end
 
         payload : Bytes = if payload_len == 0
           Bytes.empty
@@ -165,6 +180,15 @@ module TaskHive
         end
 
         Frame.new(header.type, header.id, payload, header.flags)
+      end
+
+      private def skip(bytes : Int64) : Nil
+        waste = Bytes.new(Math.min(bytes, BUFFER_SIZE.to_i64))
+        while bytes > 0
+          part = waste[0, Math.min(bytes, waste.size.to_i64)]
+          read_exact(part)
+          bytes -= part.size
+        end
       end
 
       private def receive(into : Bytes) : Int32

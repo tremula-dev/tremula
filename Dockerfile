@@ -1,15 +1,13 @@
-# Until the shards that TaskHive depends on are published, their checkouts have to be next
-# to it, and are part of the build context:
-#
-#   docker build -t taskhive -f taskhive/Dockerfile ..
+# docker build -t taskhive .
 FROM crystallang/crystal:1.22.3 AS build
 
-COPY pathological /src/pathological
-COPY object-store /src/object-store
-COPY taskhive /src/taskhive
-WORKDIR /src/taskhive
-RUN shards install --production \
-  && crystal build src/cli.cr -o /usr/local/bin/taskhive -Dexecution_context --release --no-debug
+WORKDIR /src
+# These change less often than the rest.
+COPY shard.yml shard.lock ./
+COPY vendor vendor
+RUN shards install --production --frozen
+COPY src src
+RUN crystal build src/cli.cr -o /usr/local/bin/taskhive -Dexecution_context --release --no-debug
 
 # The same release as the image above is based on, whose libraries the program needs.
 FROM ubuntu:26.04
@@ -21,13 +19,20 @@ COPY --from=build /usr/local/bin/taskhive /usr/local/bin/taskhive
 RUN ["taskhive", "--version"]
 # The journal is in the working directory. Mount a volume here, so that it survives when the
 # container is replaced.
-RUN useradd --system --user-group taskhive \
+RUN groupadd --gid 10001 taskhive \
+  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /var/lib/taskhive --shell /usr/sbin/nologin taskhive \
   && install -d -o taskhive -g taskhive -m 700 /var/lib/taskhive
-USER taskhive
+# Kubernetes can only tell from a number that this isn't root.
+USER 10001:10001
 WORKDIR /var/lib/taskhive
 VOLUME /var/lib/taskhive
-# This listens on all interfaces, because nothing could connect otherwise. It only starts
-# with `--acl`, or with `--allow-unauthenticated` if everybody who can reach the port may read and write
-# everything. Use TLS as well if the network isn't trusted.
+# Nothing could connect otherwise. It only starts with `--acl-file`, or with `--allow-unauthenticated` if everybody
+# who can reach the port may read and write everything. Use TLS as well if the network isn't trusted.
+ENV TASKHIVE_HOST=0.0.0.0
+# The garbage collector returns memory that one collection found unused, instead of after six. It keeps
+# up to twice as much otherwise when large values are replaced all the time.
+ENV GC_UNMAP_THRESHOLD=1
 EXPOSE 7420
-ENTRYPOINT ["taskhive", "--host", "0.0.0.0"]
+# With TLS or another port, replace this: --health-cmd "taskhive shell --tls-ca=... -e ping"
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s CMD ["taskhive", "shell", "-e", "ping"]
+ENTRYPOINT ["taskhive"]

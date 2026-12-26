@@ -1,4 +1,5 @@
 require "./cluster_helper"
+require "weak_ref"
 
 private def request(op : String, path : String? = nil, value : TaskHive::Value = nil) : TaskHive::Wire::Request
   TaskHive::Wire::Request.new(op, path, value)
@@ -6,6 +7,47 @@ end
 
 private def batch(*requests) : TaskHive::Wire::Request
   request("batch", value: requests.to_a.map(&.to_value.as(TaskHive::Value)))
+end
+
+lib LibGC
+  fun enumerate_reachable_objects_inner = GC_enumerate_reachable_objects_inner(callback : (Void*, LibC::SizeT, Void*) ->, data : Void*)
+end
+
+# What is in use on the heap. The statistics of the collector count a page as used if anything on it is.
+private def live_heap : Int64
+  overwrite_stack
+  2.times { GC.collect }
+  total = 0_i64
+  add = ->(_object : Void*, size : LibC::SizeT, sum : Void*) do
+    # From half a page on, objects have pages of their own.
+    sum.as(Int64*).value += size > 2048 ? (size.to_i64 + 4095) // 4096 * 4096 : size.to_i64
+    nil
+  end
+  LibGC.enumerate_reachable_objects_inner(add, pointerof(total).as(Void*))
+  total
+end
+
+# What earlier calls have left there would keep what they had used.
+@[NoInline]
+private def overwrite_stack : Nil
+  unused = uninitialized UInt8[100_000]
+  unused.to_slice.fill(0_u8)
+end
+
+# Fails if adding `count` keys isn't counted as about what they take.
+private def compare_memory(name : String, count : Int32, evict : Bool = false, & : TaskHive::Engine, String ->) : TaskHive::Engine
+  engine = if evict
+             TaskHive::Engine.new(shard_count: 16, max_memory_bytes: Int64::MAX, eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU)
+           else
+             TaskHive::Engine.new(shard_count: 16)
+           end
+  before = live_heap
+  count.times { |i| yield engine, "key#{i}" }
+  actual = live_heap - before + engine.shards.sum { |shard| shard.@slab.live_bytes }
+  ratio = engine.total_used_bytes / actual
+  puts "#{name} #{ratio.round(2)}" if ENV["SHOW"]?
+  fail "#{name}: counted #{engine.total_used_bytes // count} bytes each, but they take #{actual // count}" unless 0.75 < ratio < 1.35
+  engine
 end
 
 describe "Accounting for memory" do
@@ -27,6 +69,64 @@ describe "Accounting for memory" do
       end
       engine.total_used_bytes.should eq before
       engine.shards[0].@slab.live_bytes.should eq 0
+    end
+  end
+
+  # The memory limit only protects the process if this is right.
+  it "comes close to what the process takes" do
+    numbers = Array(TaskHive::Value).new(50) { |i| i.to_i64.as(TaskHive::Value) }
+    scores = numbers.map { |member| {member, 1.0} }
+    fields = Hash(String, TaskHive::Value).new
+    20.times { |i| fields["field#{i}"] = i.to_i64 }
+    later = Time.utc + 1.hour
+    # Engines that go away meanwhile would distort it.
+    engines = Array(TaskHive::Engine).new
+
+    engines << compare_memory("numbers", 20_000) { |engine, key| engine.set(key, 1_i64) }
+    engines << compare_memory("short texts", 20_000) { |engine, key| engine.set(key, "0123456789abcdef") }
+    engines << compare_memory("long texts", 10_000) { |engine, key| engine.set(key, "x" * (key.hash % 3000)) }
+    engines << compare_memory("maps", 3_000) { |engine, key| engine.set(key, fields) }
+    engines << compare_memory("lists", 2_000) { |engine, key| engine.set(key, numbers) }
+    engines << compare_memory("sets", 2_000) { |engine, key| engine.set_add(key, numbers) }
+    engines << compare_memory("sorted sets", 2_000) { |engine, key| engine.zset_add(key, scores) }
+    engines << compare_memory("what expires", 10_000) { |engine, key| engine.set(key, 1_i64, expires_at: later) }
+    engines << compare_memory("what can be evicted", 10_000, evict: true) { |engine, key| engine.set(key, 1_i64) }
+    # What this leaves behind is only collected later.
+    engines << compare_memory("streams", 1_000) { |engine, key| 200.times { engine.stream_add(key, "0123456789abcdef") } }
+    engines.size.should eq 10
+  end
+
+  it "doesn't keep notes about what was deleted" do
+    now = Time.utc
+    engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU)
+    engine.set("stays", 1_i64, expires_at: now + 1.minute, now: now)
+    5_000.times do |i|
+      engine.set("k#{i}", 1_i64, expires_at: now + 1.hour, now: now)
+      engine.delete("k#{i}")
+    end
+    engine.total_expiry_entries.should be < 200
+    engine.total_used_bytes.should be < 100_000
+    engine.sweep_expired(now + 2.minutes, 1_000)
+    engine.exists?("stays", now: now + 2.minutes).should be_false
+    engine.dbsize(now + 2.minutes).should eq 0
+  end
+
+  it "finds what can be evicted behind notes about what was deleted" do
+    now = Time.utc
+    [TaskHive::EvictionPolicy::AllKeysLRU, TaskHive::EvictionPolicy::VolatileTTL].each do |policy|
+      engine = TaskHive::Engine.new(shard_count: 1, max_memory_bytes: 100_000_000_i64, eviction_policy: policy)
+      engine.set("lasting", 1_i64, now: now) if policy.volatile_ttl?
+      1_000.times { |i| engine.set("gone#{i}", 1_i64, expires_at: now + 1.minute, now: now) }
+      500.times { |i| engine.set("k#{i}", 1_i64, expires_at: now + 1.hour, now: now) }
+      1_000.times { |i| engine.delete("gone#{i}") }
+      found = engine.shards[0].victims(100, now).map { |path| TaskHive::Paths.join(path) }
+      found.uniq.size.should eq 100
+      found.all?(&.starts_with?("k")).should be_true
+      found.should contain "k0"
+      # What has expired is left for the sweep.
+      engine.shards[0].victims(100, now + 2.hours).should be_empty
+      engine.sweep_expired(now + 2.hours, 10_000)
+      engine.dbsize(now + 2.hours).should eq(policy.volatile_ttl? ? 1 : 0)
     end
   end
 
@@ -135,5 +235,18 @@ describe "Integers" do
     engine.set("n", Int64::MAX.to_s)
     expect_raises(TaskHive::Error) { engine.incr_by("n", 1_i64) }
     engine.get("n").should eq Int64::MAX.to_s
+  end
+end
+
+describe "Shards that have been reset" do
+  it "don't keep the data that they had" do
+    shards = Array.new(20) { |i| TaskHive::Shard.new(i) }
+    roots = shards.map do |shard|
+      shard.set(TaskHive::Paths.parse("a.b"), "x" * 100)
+      WeakRef.new(shard.@root).tap { shard.reset! }
+    end
+    GC.collect
+    # Something that looks like the address of one can be anywhere on the stack.
+    roots.count(&.value).should be <= 2
   end
 end

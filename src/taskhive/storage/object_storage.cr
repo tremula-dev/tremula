@@ -4,7 +4,9 @@ require "object-store-s3"
 require "object-store-gcs"
 require "object-store-azure"
 require "../errors"
+require "../histogram"
 require "./directory"
+require "./envelope"
 
 module TaskHive
   module Storage
@@ -18,6 +20,10 @@ module TaskHive
       @@memory_mutex = Mutex.new
 
       getter label : String
+
+      # Which formats this node can read, and the one that it writes.
+      property formats : Range(Int32, Int32) = Format::ALL
+      property format : Int32 = Format::OLDEST
 
       def initialize(@store : ObjectStore, @prefix : String = "", @label : String = "custom")
       end
@@ -65,35 +71,102 @@ module TaskHive
         )
       end
 
+      # Raises `DamagedError` if the object isn't what was stored.
       def get?(name : String) : Bytes?
-        attempt { @store.get_if_exists("#{@prefix}#{name}") }
+        verified(name) do
+          bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return nil
+          Envelope.unwrap(name, bytes, @formats)
+        end
       end
 
-      # Up to `size` bytes from the start of an object, or nil if there is none.
+      # The part of an object that was stored as its head, or nil if there is no such object. `size` is
+      # how much to read at first, which should normally be enough.
       def head?(name : String, size : Int32) : Bytes?
-        attempt do
-          @store.get_range("#{@prefix}#{name}", 0_i64, size.to_i64)
-        rescue ObjectStore::NotFoundError | File::NotFoundError
-          nil
+        verified(name) do
+          bytes = repeated(Operation::Get) do
+            @store.get_range("#{@prefix}#{name}", 0_i64, size.to_i64)
+          rescue ObjectStore::NotFoundError | File::NotFoundError
+            nil
+          end
+          return nil unless bytes
+          Envelope.head?(name, bytes, @formats) || begin
+            bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return nil
+            Envelope.head?(name, bytes, @formats) || raise DamagedError.new("#{name} in the object store is damaged: it is too short")
+          end
         end
       end
 
       # Returns false if the object exists already. After an error it may or may not have
-      # been created, and may even appear later.
-      def create(name : String, data : Bytes) : Bool
-        attempt { @store.put_if_absent("#{@prefix}#{name}", data) }
+      # been created, and may even appear later. The first `head` bytes can be read on their own.
+      def create(name : String, data : Bytes, head : Int32 = 0) : Bool
+        create_object(name, Envelope.wrap(data, @format, head))
+      end
+
+      # The same for what was written into an `Envelope.buffer`, which isn't copied.
+      def create(name : String, buffer : IO::Memory, head : Int32 = 0) : Bool
+        create_object(name, Envelope.seal(buffer.to_slice, @format, head))
+      end
+
+      private def create_object(name : String, bytes : Bytes) : Bool
+        sent = 0
+        created = repeated(Operation::Create, bytes.size) do
+          sent += 1
+          @store.put_if_absent("#{@prefix}#{name}", bytes)
+        end
+        # The first of several requests can have worked without an answer.
+        created || (sent > 1 && repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } == bytes)
+      end
+
+      # Writes an object no matter what is there. Only for repairs: nothing else ever changes.
+      def replace(name : String, buffer : IO::Memory) : Nil
+        bytes = Envelope.seal(buffer.to_slice, @format)
+        repeated(Operation::Create, bytes.size) { @store.put("#{@prefix}#{name}", bytes) }
+      end
+
+      # How often something has been found to be damaged.
+      @damaged = Atomic(Int64).new(0_i64)
+
+      def damaged : Int64
+        @damaged.get
+      end
+
+      # Reads something once more if it is damaged. Maybe that only happened on the way.
+      private def verified(name : String, & : -> Bytes) : Bytes
+        begin
+          yield
+        rescue DamagedError
+          yield
+        end
+      rescue ex : DamagedError
+        @damaged.add(1)
+        raise ex
       end
 
       # The names that start with `prefix`, sorted.
       def list(prefix : String) : Array(String)
-        attempt { @store.list("#{@prefix}#{prefix}") }.map(&.lchop(@prefix)).sort!
+        repeated(Operation::List) { @store.list("#{@prefix}#{prefix}") }.map(&.lchop(@prefix)).sort!
       end
 
       def delete(names : Array(String)) : Nil
-        attempt { @store.delete_many(names.map { |name| "#{@prefix}#{name}" }) } unless names.empty?
+        attempt(Operation::Delete) { @store.delete_many(names.map { |name| "#{@prefix}#{name}" }) } unless names.empty?
       end
 
       # --- Whether it can be reached ---
+
+      enum Operation
+        Get
+        Create
+        List
+        Delete
+      end
+
+      # How long requests took, by operation, and how many of them failed.
+      getter durations : Hash(Operation, Histogram) = Operation.values.to_h { |operation| {operation, Histogram.new} }
+      @failures = Hash(Operation, Int64).new(0_i64)
+
+      def failures : Hash(Operation, Int64)
+        @health.synchronize { @failures.dup }
+      end
 
       @health = Mutex.new
       @succeeded_at = Time.instant
@@ -113,7 +186,65 @@ module TaskHive
         end
       end
 
-      private def attempt(&)
+      # When to send a request again that has no answer. Even good object stores need seconds for one in some
+      # thousand requests, and all writes of a node would wait for that. Large objects get more time.
+      REPEAT_AFTER     = {250.milliseconds, 1.second}
+      BYTES_PER_SECOND = 20 * 1024 * 1024
+      # So that a slow object store doesn't get even more to do.
+      MAX_REPEATED = 8
+
+      @repeated = Atomic(Int64).new(0_i64)
+      @repeating = Atomic(Int32).new(0)
+
+      # How many requests were sent again.
+      def repeated_requests : Int64
+        @repeated.get
+      end
+
+      # Runs the block again if it takes too long, and returns what is there first. It only fails if all fail.
+      private def repeated(operation : Operation, size : Int32 = 0, &block : -> T) : T forall T
+        results = Channel(T | Exception).new(REPEAT_AFTER.size + 1)
+        start = -> do
+          spawn do
+            result = begin
+              attempt(operation) { block.call }
+            rescue ex
+              ex
+            end
+            results.send(result)
+          end
+          nil
+        end
+        start.call
+        running, extra = 1, 0
+        started = Time.instant
+        allowance = (size / BYTES_PER_SECOND).seconds
+        begin
+          loop do
+            result = if (wait = REPEAT_AFTER[extra]?) && @repeating.get < MAX_REPEATED
+                       select
+                       when answer = results.receive then answer
+                       when timeout(Math.max(started + wait + allowance - Time.instant, Time::Span.zero))
+                         extra += 1
+                         running += 1
+                         @repeating.add(1)
+                         @repeated.add(1_i64)
+                         start.call
+                         next
+                       end
+                     else
+                       results.receive
+                     end
+            return result unless result.is_a?(Exception)
+            running -= 1
+            raise result if running == 0
+          end
+        ensure
+          @repeating.sub(extra)
+        end
+      end
+
+      private def attempt(operation : Operation, &)
         started = Time.instant
         number = @health.synchronize do
           @open[@requests += 1] = started
@@ -125,7 +256,9 @@ module TaskHive
           worked = true
           result
         ensure
+          @durations[operation].add(Time.instant - started)
           @health.synchronize do
+            @failures[operation] += 1 unless worked
             @open.delete(number)
             if worked
               @succeeded_at = Time.instant

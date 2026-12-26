@@ -30,6 +30,9 @@ module TaskHive
         end
       end
 
+      # A member is in the hash and in the ordered list.
+      MEMBER_BYTES = 128_i64
+
       @scores : Hash(Value, Float64)
       @ordered : Array(Item)
       getter approx_bytes : Int64
@@ -59,7 +62,7 @@ module TaskHive
         else
           @scores[member] = score
           insert_ordered(Item.new(score, member))
-          @approx_bytes += 40_i64 + ValueHelpers.estimate_bytes(member)
+          @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member)
           true
         end
       end
@@ -67,7 +70,7 @@ module TaskHive
       def remove(member : Value) : Bool
         if old_score = @scores.delete(member)
           remove_ordered(Item.new(old_score, member))
-          @approx_bytes = Math.max(96_i64, @approx_bytes - (40_i64 + ValueHelpers.estimate_bytes(member)))
+          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(member)))
           true
         else
           false
@@ -124,7 +127,7 @@ module TaskHive
           break if @ordered.empty?
           item = @ordered.shift
           @scores.delete(item.member)
-          @approx_bytes = Math.max(96_i64, @approx_bytes - (40_i64 + ValueHelpers.estimate_bytes(item.member)))
+          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(item.member)))
           popped << item
         end
         popped
@@ -136,7 +139,7 @@ module TaskHive
           break if @ordered.empty?
           item = @ordered.pop
           @scores.delete(item.member)
-          @approx_bytes = Math.max(96_i64, @approx_bytes - (40_i64 + ValueHelpers.estimate_bytes(item.member)))
+          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(item.member)))
           popped << item
         end
         popped

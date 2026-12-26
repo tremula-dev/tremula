@@ -34,6 +34,11 @@ module TaskHive
       def initialize(@secret : String? = nil, @tls : Bool | OpenSSL::SSL::Context::Client = false)
       end
 
+      # Changes what new connections use.
+      def access(secret : String, tls : Bool | OpenSSL::SSL::Context::Client) : Nil
+        @mutex.synchronize { @secret, @tls = secret, tls }
+      end
+
       # An open connection to the node. Raises `IO::Error` if there is none to be had.
       def get(node : NodeInfo) : Client
         peer = @mutex.synchronize { @peers[node.id] ||= Peer.new }
@@ -100,9 +105,10 @@ module TaskHive
 
       # Opens a connection that the caller must close.
       def connect(node : NodeInfo, timeout : Time::Span = CONNECT_TIMEOUT) : Client
-        client = Client.new(node.host, node.port, tls: @tls, connect_timeout: timeout)
+        secret, tls = @mutex.synchronize { {@secret, @tls} }
+        client = Client.new(node.host, node.port, tls: tls, connect_timeout: timeout, tls_name: node.tls_name)
         begin
-          @secret.try { |secret| client.call(Wire::Request.new("auth", value: secret), timeout: timeout) }
+          client.call(Wire::Request.new("auth", value: secret), timeout: timeout) if secret
         rescue ex
           client.close
           raise ex.is_a?(ClientError) ? IO::Error.new("Node #{node.id} rejects this one: #{ex.message}") : ex

@@ -13,13 +13,18 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
+  # Not published on its own yet.
   pathological:
-    path: ../pathological
+    path: vendor/pathological
   object-store:
-    path: ../object-store/object-store
+    github: object-store-cr/object-store
+    version: ~> 1.0.0
   object-store-s3:
-    path: ../object-store/object-store-s3
+    github: object-store-cr/object-store-s3
+    version: ~> 1.0.0
   object-store-gcs:
-    path: ../object-store/object-store-gcs
+    github: object-store-cr/object-store-gcs
+    version: ~> 1.0.0
   object-store-azure:
-    path: ../object-store/object-store-azure
+    github: object-store-cr/object-store-azure
+    version: ~> 1.0.0

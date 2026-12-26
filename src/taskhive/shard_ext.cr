@@ -125,7 +125,7 @@ module TaskHive
       change(SetData, "a set", SetData.new) do |set|
         added = members.select { |member| set.add?(member) }
         changed = !added.empty?
-        grown = added.sum(0_i64) { |member| ValueHelpers.estimate_bytes(member) }
+        grown = added.sum(0_i64) { |member| Node.member_bytes(member) }
         added.size.to_i64
       end
     end
@@ -134,7 +134,7 @@ module TaskHive
       change_existing(SetData, "a set", 0_i64) do |set|
         removed = members.select { |member| set.delete(member) }
         changed = !removed.empty?
-        grown = -removed.sum(0_i64) { |member| ValueHelpers.estimate_bytes(member) }
+        grown = -removed.sum(0_i64) { |member| Node.member_bytes(member) }
         removed.size.to_i64
       end
     end

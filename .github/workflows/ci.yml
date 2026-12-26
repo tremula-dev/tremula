@@ -7,23 +7,19 @@ on:
   schedule:
     # New vulnerabilities are found in old images, too.
     - cron: "0 6 * * 1"
+  # For releases.
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-
-# The shards that TaskHive depends on have to be next to it (see shard.yml), so every job checks out
-# all of them.
-env:
-  OBJECT_STORES: object-store object-store-s3 object-store-gcs object-store-azure
 
 defaults:
   run:
     shell: bash
-    working-directory: taskhive
 
 jobs:
   lint:
@@ -32,43 +28,32 @@ jobs:
     container: crystallang/crystal:1.22.3
     timeout-minutes: 15
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: taskhive
           persist-credentials: false
-      - &pathological
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ github.repository_owner }}/pathological
-          path: pathological
-          persist-credentials: false
-      - &object_stores
-        name: Check out the object stores
-        run: |
-          for name in $OBJECT_STORES; do
-            git clone --depth 1 "https://github.com/object-store-cr/$name" "../object-store/$name"
-          done
       - name: Format
-        run: crystal tool format --check src spec benchmarks
+        run: crystal tool format --check src spec benchmarks deploy
       - name: Install ameba
-        working-directory: .
         run: |
-          git clone --depth 1 --branch v1.6.4 https://github.com/crystal-ameba/ameba ameba
-          cd ameba && shards build --production
+          git clone --depth 1 --branch v1.6.4 https://github.com/crystal-ameba/ameba /tmp/ameba
+          cd /tmp/ameba && shards build --production
       - name: Lint
-        run: ../ameba/bin/ameba src
+        run: /tmp/ameba/bin/ameba src
 
   spec:
     name: Specs
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     container: crystallang/crystal:1.22.3
     timeout-minutes: 45
     steps:
-      - *checkout
-      - *pathological
-      - *object_stores
-      - run: shards install
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shards install --frozen
       - name: Release build
         run: |
           mkdir -p bin
@@ -79,25 +64,47 @@ jobs:
         run: crystal spec -Dexecution_context --error-trace
 
   image:
-    name: Docker image
+    name: Image and chart
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
-      - *checkout
-      - *pathological
-      - *object_stores
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Build
-        working-directory: .
-        run: docker build -t taskhive:ci -f taskhive/Dockerfile .
+        run: docker build --tag taskhive:ci .
       - name: Start
         run: |
-          docker run -d --name taskhive taskhive:ci --allow-unauthenticated
-          sleep 2
-          docker logs taskhive 2>&1 | grep "listening on port 7420"
-          docker rm -f taskhive
+          docker run --detach --name taskhive taskhive:ci --allow-unauthenticated
+          for _ in $(seq 30); do
+            docker exec taskhive taskhive shell -e ping && break
+            sleep 1
+          done
+          docker exec taskhive taskhive shell -e 'set k 1' -e 'get k'
+          docker rm --force taskhive
+          docker run --rm taskhive:ci backup --help
       - name: Scan for vulnerabilities
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: taskhive:ci
           severity-cutoff: high
           only-fixed: true
+      - name: Check the chart
+        run: |
+          docker run --rm --volume "$PWD/deploy/helm/taskhive/files:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /rules/alerts.yaml
+          cat > /tmp/taskhive <<'END'
+          #!/bin/sh
+          directory=$(dirname "$2")
+          exec docker run --rm --volume "$directory:$directory:ro" taskhive:ci "$@"
+          END
+          chmod +x /tmp/taskhive
+          TMPDIR=/tmp deploy/test/chart.sh /tmp/taskhive
+      - name: Install kind
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: Run it in Kubernetes
+        env:
+          IMAGE: taskhive:ci
+        run: deploy/test/kubernetes.sh

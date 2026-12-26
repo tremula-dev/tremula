@@ -104,12 +104,12 @@ describe "S3" do
     with_s3 do
       storage = TaskHive::Storage::ObjectStorage.open("s3://hive/some/prefix")
       names = Array.new(20) { |i| "log/#{i.to_s.rjust(2, '0')}" }
-      names.each { |name| storage.create(name, name.to_slice).should be_true }
+      names.each { |name| storage.create(name, name.to_slice, head: 3).should be_true }
       storage.create(names[3], "other".to_slice).should be_false
       storage.get?(names[3]).should eq names[3].to_slice
       storage.get?("nothing").should be_nil
-      storage.head?(names[3], 3).should eq "log".to_slice
-      storage.head?("nothing", 3).should be_nil
+      storage.head?(names[3], 100).should eq "log".to_slice
+      storage.head?("nothing", 100).should be_nil
       storage.list("log/").should eq names
       storage.delete(names.first(15))
       storage.list("").should eq names.last(5)

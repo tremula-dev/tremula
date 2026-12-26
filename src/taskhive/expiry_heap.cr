@@ -24,8 +24,19 @@ module TaskHive
       sift_up(@heap.size - 1)
     end
 
+    # Keeps only the entries for which the block returns true.
+    def select!(& : ExpiryEntry -> Bool) : Nil
+      @heap.select! { |entry| yield entry }
+      (@heap.size // 2 - 1).downto(0) { |index| sift_down(index) }
+    end
+
     def peek? : ExpiryEntry?
       @heap.first?
+    end
+
+    # Yields all of them, roughly in their order. Only the first one is certain to be the next.
+    def each(& : ExpiryEntry ->) : Nil
+      @heap.each { |entry| yield entry }
     end
 
     def pop? : ExpiryEntry?

@@ -72,35 +72,31 @@ module TaskHive
       snap = @server.metrics.snapshot
       pc = @server.engine.path_cache.stats
 
-      io << "# HELP taskhive_commands_total Total commands processed.\n"
-      io << "# TYPE taskhive_commands_total counter\n"
-      io << "taskhive_commands_total " << snap["total_commands"] << "\n"
+      metrics = @server.metrics
+      engine = @server.engine
+      io << "# HELP taskhive_build_info Version of this server.\n# TYPE taskhive_build_info gauge\n"
+      io << "taskhive_build_info{version=\"" << VERSION << "\",format=\"" << Storage::Format::CURRENT << "\"} 1\n"
+      counter(io, "commands_total", "Commands processed.", snap["total_commands"].as(Int64))
+      counter(io, "errors_total", "Commands that failed.", snap["total_errors"].as(Int64))
+      samples(io, "command_errors_total", "counter", "Commands that failed, by error code.", "code", metrics.errors)
+      gauge(io, "used_memory_bytes", "Memory used by the data and what belongs to it, estimated.", engine.total_used_bytes)
+      gauge(io, "max_memory_bytes", "The limit for that, or 0.", engine.budget.limit)
+      gauge(io, "heap_bytes", "Memory of the garbage collector. Long texts are elsewhere.", GC.stats.heap_size.to_i64)
+      ProcessMemory.used.try { |bytes| gauge(io, "process_memory_bytes", "Memory that the process has for all it does.", bytes) }
+      ProcessMemory.limit.try { |bytes| gauge(io, "process_memory_limit_bytes", "The system ends the process if it needs more.", bytes) }
+      counter(io, "evicted_total", "Ownership roots deleted because the memory was full.", engine.evicted)
+      gauge(io, "connections", "Active connections, including other nodes.", @server.connection_count)
+      counter(io, "refused_connections_total", "Connections refused because there were too many.", metrics.refused.value)
+      counter(io, "throttled_requests_total", "Requests that had to wait because their client had made too many.", metrics.throttled.value)
+      gauge(io, "subscriptions", "Active push subscriptions.", @server.broker.subscription_count)
+      counter(io, "dropped_push_events_total", "Push events dropped due to slow consumers.", @server.broker.dropped_events)
+      @server.secrets.try do |secrets|
+        gauge(io, "secrets_loaded_timestamp_seconds", "When the tokens and certificates in use were read.", secrets.loaded_at.to_unix)
+        gauge(io, "secrets_failing", "Whether newer tokens or certificates can't be used because of a mistake.", secrets.failing? ? 1 : 0)
+      end
 
-      io << "# HELP taskhive_errors_total Total command errors.\n"
-      io << "# TYPE taskhive_errors_total counter\n"
-      io << "taskhive_errors_total " << snap["total_errors"] << "\n"
-
-      io << "# HELP taskhive_used_memory_bytes Approximate memory used across all shards.\n"
-      io << "# TYPE taskhive_used_memory_bytes gauge\n"
-      io << "taskhive_used_memory_bytes " << @server.engine.total_used_bytes << "\n"
-
-      io << "# HELP taskhive_connections Active client connections.\n"
-      io << "# TYPE taskhive_connections gauge\n"
-      io << "taskhive_connections " << @server.connection_count << "\n"
-
-      io << "# HELP taskhive_subscriptions Active push subscriptions.\n"
-      io << "# TYPE taskhive_subscriptions gauge\n"
-      io << "taskhive_subscriptions " << @server.broker.subscription_count << "\n"
-
-      io << "# HELP taskhive_dropped_push_events_total Push events dropped due to slow consumers.\n"
-      io << "# TYPE taskhive_dropped_push_events_total counter\n"
-      io << "taskhive_dropped_push_events_total " << @server.broker.dropped_events << "\n"
-
-      io << "# HELP taskhive_latency_microseconds Command latency percentiles in microseconds.\n"
-      io << "# TYPE taskhive_latency_microseconds gauge\n"
-      io << "taskhive_latency_microseconds{quantile=\"0.5\"} " << snap["latency_p50_us"] << "\n"
-      io << "taskhive_latency_microseconds{quantile=\"0.95\"} " << snap["latency_p95_us"] << "\n"
-      io << "taskhive_latency_microseconds{quantile=\"0.99\"} " << snap["latency_p99_us"] << "\n"
+      io << "# HELP taskhive_command_duration_seconds Time that the server worked on commands, for one in 16. Waiting for confirmation isn't included.\n# TYPE taskhive_command_duration_seconds histogram\n"
+      metrics.durations.write(io, "taskhive_command_duration_seconds")
 
       io << "# HELP taskhive_path_cache_segment_hits_total Interned path segment hits.\n"
       io << "# TYPE taskhive_path_cache_segment_hits_total counter\n"
@@ -112,6 +108,8 @@ module TaskHive
     private def write_cluster_metrics(io : IO, cluster : Cluster::Node) : Nil
       manifest = cluster.manifest
       gauge(io, "cluster_nodes", "Number of nodes in the cluster.", manifest.nodes.size)
+      gauge(io, "cluster_format", "Format that the cluster uses (see cluster.upgrade).", manifest.format)
+      gauge(io, "cluster_upgradable", "Whether all nodes know a newer format than that.", manifest.nodes.each_value.min_of?(&.formats.end).try(&.>(manifest.format)) ? 1 : 0)
       gauge(io, "cluster_epoch", "Epoch of the cluster manifest in effect.", manifest.epoch)
       gauge(io, "cluster_lease_valid", "Whether this node may act as a primary.", cluster.leased? ? 1 : 0)
 
@@ -126,6 +124,11 @@ module TaskHive
       gauge(io, "underreplicated_slots", "Slots of this primary with fewer in-sync copies than wanted.", waiting)
       gauge(io, "unreplicated_writes", "Writes of this primary that not all in-sync replicas have.", led.sum(0_i64) { |slot| slot.log.last_seq - slot.committed })
       gauge(io, "unsaved_writes", "Writes of this primary that are not in the object store.", led.sum(0_i64) { |slot| slot.log.last_seq - slot.stored })
+      gauge(io, "held_writes", "Writes from clients of this node that wait to be confirmed.", cluster.held_writes)
+      counter(io, "failovers_total", "Failed nodes that this one has replaced by others.", cluster.failovers)
+      io << "# HELP taskhive_write_confirmation_seconds Time until writes were confirmed, for one in 16.\n# TYPE taskhive_write_confirmation_seconds histogram\n"
+      @server.metrics.confirmations.write(io, "taskhive_write_confirmation_seconds")
+      write_store_metrics(io, cluster.storage)
       gauge(io, "log_bytes", "Memory for writes kept for replicas and the object store.", cluster.slots.sum(0_i64, &.log.bytes))
       counter(io, "salvaged_writes_total", "Writes from nodes that were cut off which this primary has made up for.", cluster.salvaged_writes)
       counter(io, "conflicting_writes_total", "Those of them that lost to a newer change, in part or as a whole.", cluster.conflicting_writes)
@@ -136,12 +139,30 @@ module TaskHive
       end
     end
 
+    private def write_store_metrics(io : IO, storage : Storage::ObjectStorage) : Nil
+      io << "# HELP taskhive_store_request_duration_seconds Time that requests to the object store took.\n# TYPE taskhive_store_request_duration_seconds histogram\n"
+      storage.durations.each do |operation, histogram|
+        histogram.write(io, "taskhive_store_request_duration_seconds", "operation=\"#{operation.to_s.downcase}\"")
+      end
+      failures = storage.failures
+      counts = storage.durations.keys.to_h { |operation| {operation.to_s.downcase, failures[operation]? || 0_i64} }
+      samples(io, "store_errors_total", "counter", "Requests to the object store that failed.", "operation", counts)
+      counter(io, "store_repeated_requests_total", "Requests to the object store that were sent again because there was no answer yet.", storage.repeated_requests)
+      gauge(io, "store_outage_seconds", "For how long the object store couldn't be reached, or 0.", storage.outage.total_seconds.round(3))
+      counter(io, "store_damaged_objects_total", "Objects in the object store that were found to be damaged.", storage.damaged)
+    end
+
+    private def samples(io : IO, name : String, type : String, help : String, label : String, values : Hash(String, Int64)) : Nil
+      io << "# HELP taskhive_" << name << ' ' << help << "\n# TYPE taskhive_" << name << ' ' << type << '\n'
+      values.each { |key, value| io << "taskhive_" << name << '{' << label << "=\"" << key << "\"} " << value << '\n' }
+    end
+
     private def counter(io : IO, name : String, help : String, value : Int) : Nil
       io << "# HELP taskhive_" << name << ' ' << help << "\n# TYPE taskhive_" << name << " counter\n"
       io << "taskhive_" << name << ' ' << value << '\n'
     end
 
-    private def gauge(io : IO, name : String, help : String, value : Int) : Nil
+    private def gauge(io : IO, name : String, help : String, value : Int | Float64) : Nil
       io << "# HELP taskhive_" << name << ' ' << help << "\n# TYPE taskhive_" << name << " gauge\n"
       io << "taskhive_" << name << ' ' << value << '\n'
     end

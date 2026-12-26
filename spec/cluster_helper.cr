@@ -103,6 +103,12 @@ class TestCluster
   property journals : String?
   property? journal_sync = false
   property recovery_wait : Time::Span = 1.minute
+  # What the next nodes can use, as if they were another version.
+  property formats : Range(Int32, Int32) = TaskHive::Storage::Format::ALL
+  property peer_secrets : Array(String)?
+  property max_connections = 0
+  property max_memory = 0_i64
+  property eviction = TaskHive::EvictionPolicy::NoEviction
   @names = Hash(TaskHive::Server, String).new
 
   # Starts a node, or, with `name`, the next run of one that isn't running any more.
@@ -113,9 +119,11 @@ class TestCluster
     @journals.try { |directory| settings.journal ||= File.join(directory, name) }
     settings.journal_sync = journal_sync?
     settings.recovery_wait = @recovery_wait
+    settings.formats = @formats
+    engine = TaskHive::Engine.new(shard_count: @slots, max_memory_bytes: @max_memory, eviction_policy: @eviction) if @max_memory > 0
     server = TaskHive::Server.new(
-      port: 0, storage: TaskHive::Storage::ObjectStorage.new(faulty), settings: settings,
-      node_name: name, workers: 2, auth: auth, idle_timeout: idle_timeout
+      port: 0, storage: TaskHive::Storage::ObjectStorage.new(faulty), settings: settings, engine: engine,
+      node_name: name, workers: 2, auth: auth, idle_timeout: idle_timeout, max_connections: @max_connections, peer_secrets: @peer_secrets
     )
     @servers << server
     @stores[server] = faulty

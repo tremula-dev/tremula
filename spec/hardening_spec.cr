@@ -36,6 +36,13 @@ describe TaskHive::AdminHttpServer do
         metrics = http(port, "/metrics").body
         metrics.should contain("taskhive_commands_total")
         metrics.should contain("taskhive_cluster_nodes 2")
+        # Every line is well-formed, and nothing is there twice.
+        samples = metrics.lines.reject(&.starts_with?('#'))
+        samples.each(&.should(match(/\Ataskhive_[a-z_]+(\{([a-z]+="[^"]*",?)+\})? [-0-9.e+]+\z/)))
+        names = samples.map(&.rpartition(' ')[0])
+        names.uniq.size.should eq names.size
+        types = metrics.lines.select(&.starts_with?("# TYPE")).map(&.split[2])
+        types.uniq.size.should eq metrics.lines.count(&.starts_with?("# HELP"))
         http(port, "/other").status_code.should eq 404
 
         cluster.servers[0].close
@@ -62,6 +69,43 @@ describe TaskHive::AdminHttpServer do
         admin.close
         server.abort
       end
+    end
+  end
+end
+
+describe "Metrics" do
+  it "tell about failures of nodes and of the object store" do
+    cluster = TestCluster.new { |settings| settings.store_timeout = 200.milliseconds }
+    port = free_port
+    admin : TaskHive::AdminHttpServer? = nil
+    begin
+      3.times { cluster.add }
+      cluster.settle
+      admin = http_server = TaskHive::AdminHttpServer.new(cluster.servers[0], port: port)
+      spawn http_server.start
+      value = ->(name : String) do
+        line = http(port, "/metrics").body.lines.find(&.starts_with?("taskhive_#{name} "))
+        line.try(&.split.last.to_f) || 0.0
+      end
+      client = cluster.client(cluster.servers[0])
+      40.times { client.set("k", 1_i64, consistency: "durable") }
+      value.call("write_confirmation_seconds_count").should be > 0
+      value.call(%(store_request_duration_seconds_count{operation="create"})).should be > 0
+      value.call(%(store_errors_total{operation="create"})).should eq 0
+      value.call("store_outage_seconds").should be < 0.1
+
+      cluster.servers[2].abort
+      eventually { cluster.alive.sum { |server| cluster.node(server).failovers } >= 1 }
+
+      cluster.without_store do
+        expect_raises(TaskHive::ClientError, /NOSTORE/) { client.set("k", 2_i64, consistency: "durable") }
+        value.call("store_outage_seconds").should be > 0
+        value.call(%(store_errors_total{operation="create"})).should be > 0
+        value.call(%(command_errors_total{code="NOSTORE"})).should eq 1
+      end
+    ensure
+      admin.try(&.close)
+      cluster.close
     end
   end
 end

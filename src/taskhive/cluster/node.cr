@@ -2,6 +2,7 @@ require "../engine"
 require "../engine_index"
 require "../pubsub"
 require "../fast_clock"
+require "../process_memory"
 require "../commands/dispatcher"
 require "../storage/slot_store"
 require "./control"
@@ -39,6 +40,8 @@ module TaskHive
 
       # The part of a log that is kept for replicas that were away for a moment.
       TAIL_BYTES = 64_i64 * 1024 * 1024
+      # The writes that are kept may take a quarter of what the data may, but always this much.
+      MIN_LOG_BYTES = 16_i64 * 1024 * 1024
       # How many slots change hands in one go.
       HANDOFFS       = 16
       SWEEP_INTERVAL = 100.milliseconds
@@ -55,6 +58,7 @@ module TaskHive
       @replicators = Hash(String, Replicator).new
       @upstreams = Hash(String, Upstream).new
       @log_budget = LogBudget.new
+      @max_log_bytes : Int64
       # The number of the latest segment, and which node it is of.
       @segments = 0_i64
       @segments_of = ""
@@ -94,6 +98,7 @@ module TaskHive
         @host : String,
         @port : Int32,
         tls : Bool | OpenSSL::SSL::Context::Client = false,
+        peer_secret : String? = nil,
       )
         @manifest = manifest = @control.manifest
         unless @engine.router.slot_count == manifest.slot_count
@@ -101,10 +106,12 @@ module TaskHive
         end
         Consistency.for_write(@settings.write_consistency)
         @id = NodeInfo.new_id(@name)
+        limit = @engine.budget.limit
+        @max_log_bytes = limit > 0 ? Math.min(@settings.max_log_bytes, Math.max(limit // 4, MIN_LOG_BYTES)) : @settings.max_log_bytes
         @lease = Lease.new(@storage, @id, manifest.lease_ttl_ms)
         @watch = LeaseWatch.new(@storage, manifest.lease_ttl_ms)
         @store = Storage::SlotStore.new(@storage)
-        @peers = PeerPool.new(manifest.secret, tls)
+        @peers = PeerPool.new(peer_secret || manifest.secret, tls)
         @council = Council.new(@id, @control, @lease, @peers, @lane)
         @disk = @settings.journal.try { |directory| DiskLog.new(directory, manifest.secret, @settings.journal_sync?) }
         run = Random::Secure.hex(8)
@@ -223,8 +230,10 @@ module TaskHive
       end
 
       private def join_manifest : Manifest
-        info = NodeInfo.new(@id, @name, @host, @port, journal: !@disk.nil?)
+        info = NodeInfo.new(@id, @name, @host, @port, journal: !@disk.nil?, formats: @settings.formats, tls_name: @settings.tls_name)
         change = ->(draft : Manifest) do
+          # It may have changed since this node was started.
+          Storage::Format.check(draft.format, @settings.formats, "The cluster")
           draft.nodes[@id] = info
           @settings.replication_factor.try { |factor| draft.replication_factor = factor }
           Planner.place(draft)
@@ -319,6 +328,25 @@ module TaskHive
         @joined && @council.certain? && @slots.none?(&.role.loading?)
       end
 
+      # How often this node has found something in the object store to be damaged.
+      def damaged_objects : Int64
+        @storage.damaged
+      end
+
+      def storage : Storage::ObjectStorage
+        @storage
+      end
+
+      # How many failed nodes this one has replaced by others.
+      def failovers : Int64
+        @control.failovers.value
+      end
+
+      # Changes how this node connects to others from now on.
+      def peer_access(secret : String, tls : Bool | OpenSSL::SSL::Context::Client) : Nil
+        @peers.access(secret, tls)
+      end
+
       # Whether this node would currently be allowed to act as a primary.
       def leased? : Bool
         @lease.valid?
@@ -338,6 +366,7 @@ module TaskHive
           return if manifest.epoch <= @epoch || !@joined
           previous = @manifest
           @manifest = manifest
+          @storage.format = manifest.format
           @engine.router.rules = manifest.rules unless @engine.router.rules == manifest.rules
           @peers.keep_only(manifest.nodes.keys)
           @upstreams.select! { |id, _| manifest.nodes.has_key?(id) }
@@ -376,6 +405,7 @@ module TaskHive
           unless current || (!assignment.from_storage? && slot.take_over(assignment.term))
             Log.error { "Slot #{slot.id} should be here, but isn't. Loading it from the object store" } unless assignment.from_storage?
             slot.start_loading(assignment.term)
+            @data_dropped.set(true)
             signal(@load_requests)
           end
           configure(slot, assignment)
@@ -400,6 +430,7 @@ module TaskHive
       private def release(slot : Slot) : Nil
         return if slot.role.none?
         slot.leave
+        @data_dropped.set(true)
         @engine.indexes.all.each(&.clear(slot.id))
       end
 
@@ -652,7 +683,7 @@ module TaskHive
         # any more that wouldn't be found here.
         manifest = @control.manifest
         manifest.nodes.each_value { |node| @store.fence(node.id) if node.suspended && node.id != @id }
-        @store.recover(loading.keys.to_set).each do |id, recovered|
+        @store.recover(loading.keys.to_set) do |id, recovered|
           slot = @slots[id]
           loaded = slot.finish_loading(loading[id]) do
             unless recovered.state.nil?
@@ -708,6 +739,8 @@ module TaskHive
       MIN_FLUSH_GAP = 1.millisecond
       # Whether the next upload comes without another request.
       @flush_requested = Atomic(Bool).new(false)
+      # Whether the data of slots was removed since the memory of that was last given back.
+      @data_dropped = Atomic(Bool).new(false)
 
       # Uploads what has just been written as soon as possible.
       @[AlwaysInline]
@@ -722,7 +755,7 @@ module TaskHive
       # Lets go of what the object store has.
       private def trim : Nil
         now = Cluster.clock
-        return if now - @trimmed_at < TRIM_INTERVAL_MS && @log_budget.used <= @settings.max_log_bytes
+        return if now - @trimmed_at < TRIM_INTERVAL_MS && @log_budget.used <= @max_log_bytes
         @trimmed_at = now
         trim_logs
         @disk.try { |disk| trim_journal(disk) }
@@ -752,7 +785,7 @@ module TaskHive
         written
       end
 
-      MAX_SEGMENT_BYTES = 16_i64 * 1024 * 1024
+      MAX_SEGMENT_BYTES = 4_i64 * 1024 * 1024
 
       # Writes everything to the object store that all replicas have, or, with `all`, also what
       # they don't have.
@@ -828,20 +861,20 @@ module TaskHive
       end
 
       private def trim_logs : Nil
-        keep = TAIL_BYTES // @slots.size
+        keep = Math.min(TAIL_BYTES, @max_log_bytes // 4) // @slots.size
         @slots.each { |slot| slot.trim(keep) if slot.log.bytes > keep }
-        return if @log_budget.used <= @settings.max_log_bytes
+        return if @log_budget.used <= @max_log_bytes
         # Slow replicas may not use up the memory. What the object store doesn't have yet stays, and
         # new writes wait for that (`crowded?`).
         @slots.sort_by { |slot| -slot.log.bytes }.each do |slot|
-          break if @log_budget.used <= @settings.max_log_bytes
+          break if @log_budget.used <= @max_log_bytes
           slot.trim(0_i64, force: true)
         end
       end
 
       # Whether there are too many writes that the object store doesn't have.
       private def crowded? : Bool
-        return false if @log_budget.used <= @settings.max_log_bytes
+        return false if @log_budget.used <= @max_log_bytes
         # Maybe some of them just haven't been dropped yet.
         signal(@flush_requests)
         true
@@ -852,6 +885,7 @@ module TaskHive
 
       private def checkpoint_regularly : Nil
         pause(Math.min(1.second, @settings.checkpoint_interval))
+        ProcessMemory.release if @data_dropped.swap(false)
         interval = @settings.checkpoint_interval.total_milliseconds.to_i64
         @slots.each do |slot|
           return if @closed
@@ -865,7 +899,7 @@ module TaskHive
       end
 
       # Writes a snapshot of the slot. Returns false if that isn't possible at the moment.
-      private def checkpoint(slot : Slot, patience_ms : Int64 = 10_000_i64) : Bool
+      private def checkpoint(slot : Slot, patience_ms : Int64 = 10_000_i64, repair : Bool = false) : Bool
         term, base, state, seq, last_term = slot.synchronize do
           return false unless slot.role.primary?
           {slot.term, slot.base} + slot.dump
@@ -877,7 +911,8 @@ module TaskHive
           sleep 5.milliseconds
         end
         return false unless @lease.valid?
-        @store.write_snapshot(slot.id, term, seq, base, last_term, state)
+        # Most are about as large as the last one.
+        slot.snapshot_bytes = @store.write_snapshot(slot.id, term, seq, base, last_term, state, repair, size: slot.snapshot_bytes.to_i64 * 9 // 8)
         return false unless @lease.valid? && (slot.stored >= seq || unfenced?)
         slot.snapshot!(term, seq)
         true
@@ -896,14 +931,17 @@ module TaskHive
       end
 
       # Writes snapshots of all slots this node is the primary of, unless there are
-      # current ones. Returns how many slots are saved.
-      def checkpoint_all : Int64
+      # current ones. Returns how many slots are saved. With `repair`, those that are there are
+      # checked, and nothing that this node wrote before is needed afterwards.
+      def checkpoint_all(repair : Bool = false) : Int64
         saved = 0_i64
         @slots.each do |slot|
           next unless slot.role.primary?
-          current = slot.synchronize { slot.snapshot == slot.log.last_seq || slot.log.last_seq == 0 }
-          saved += 1 if current || checkpoint(slot)
+          current = slot.synchronize { (slot.snapshot == slot.log.last_seq && !repair) || slot.log.last_seq == 0 }
+          saved += 1 if current || checkpoint(slot, repair: repair)
         end
+        # The latest segment always stays, so there has to be another one.
+        unfenced? if repair && saved > 0
         saved
       end
 
@@ -1009,9 +1047,23 @@ module TaskHive
         end
       end
 
-      # Whether this node has given away all its slots.
+      # Lets the cluster use the newest format that all its nodes know. After that, older versions can't
+      # join any more. Returns the format.
+      def upgrade : Int32
+        change do |draft|
+          newest = draft.nodes.each_value.min_of(&.formats.end)
+          next false if newest <= draft.format
+          draft.format = newest
+          true
+        end
+        @manifest.format
+      end
+
+      # Whether this node has given away all its slots, or nobody is left to take them, because all nodes are
+      # being stopped.
       def drained? : Bool
-        @manifest.slots.none?(&.holds?(@id))
+        manifest = @manifest
+        manifest.slots.none?(&.holds?(@id)) || manifest.nodes.each_value.none? { |node| node.id != @id && !node.leaving && !node.suspended }
       end
 
       # Leaves the cluster in an orderly way: in-sync replicas take over at once, and what

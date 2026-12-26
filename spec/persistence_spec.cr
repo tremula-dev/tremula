@@ -166,10 +166,12 @@ describe TaskHive::Storage::ObjectStorage do
       storage.create("x/2", "two".to_slice).should be_true
       storage.get?("x/1").should eq "one".to_slice
       storage.get?("x/3").should be_nil
-      storage.head?("x/2", 2).should eq "tw".to_slice
-      storage.head?("x/3", 2).should be_nil
-      storage.list("x/").should eq ["x/1", "x/2"]
-      storage.delete(["x/1", "x/3"])
+      storage.create("x/4", "head and body".to_slice, head: 4).should be_true
+      # Also if it is longer than what is read first.
+      {100, TaskHive::Storage::Envelope::SIZE + 1}.each { |size| storage.head?("x/4", size).should eq "head".to_slice }
+      storage.head?("x/3", 100).should be_nil
+      storage.list("x/").should eq ["x/1", "x/2", "x/4"]
+      storage.delete(["x/1", "x/3", "x/4"])
       storage.list("").should eq ["x/2"]
       File.exists?("#{directory}/new/one/x/2").should be_true
     end

@@ -9,6 +9,7 @@ require "./engine"
 require "./pubsub"
 require "./metrics"
 require "./security/auth"
+require "./security/rate_limiter"
 require "./commands/dispatcher"
 require "./cluster/routing"
 require "./wire/frame"
@@ -38,6 +39,9 @@ module TaskHive
     @tls_context : OpenSSL::SSL::Context::Server?
     @workers : Int32
     @max_connections : Int32
+    @limiter : Security::RateLimiter?
+    # The largest request that is accepted from clients.
+    getter max_request_bytes : Int32
     @idle_timeout : Time::Span?
     {% if flag?(:execution_context) %}
       @worker_ctx : Fiber::ExecutionContext::Parallel? = nil
@@ -65,6 +69,9 @@ module TaskHive
       peer_tls : Bool | OpenSSL::SSL::Context::Client = false,
       max_connections : Int32 = 0,
       idle_timeout : Time::Span? = nil,
+      max_requests_per_second : Int32 = 0,
+      max_request_bytes : Int32 = Wire::MAX_FRAME_BYTES,
+      peer_secrets : Array(String)? = nil,
     )
       socket = TCPServer.new(host, port, backlog: 512)
       port = socket.local_address.port # resolves port 0
@@ -79,17 +86,39 @@ module TaskHive
         tls_context: tls_context,
         workers: workers,
         max_connections: max_connections,
-        idle_timeout: idle_timeout
+        idle_timeout: idle_timeout,
+        max_requests_per_second: max_requests_per_second,
+        max_request_bytes: max_request_bytes
       ) do |broker|
         next nil unless storage && control
-        auth.peer_secret = control.manifest.secret
+        auth.peer_secrets = secrets = Server.resolve(peer_secrets, control.manifest)
         address = advertise_host || (host.in?("0.0.0.0", "::") ? System.hostname : host)
         Cluster::Node.new(
           engine: engine, broker: broker, storage: storage, control: control, settings: settings,
-          name: node_name || "#{address}:#{advertise_port || port}", host: address, port: advertise_port || port, tls: peer_tls
+          name: node_name || "#{address}:#{advertise_port || port}", host: address, port: advertise_port || port, tls: peer_tls, peer_secret: secrets.first
         )
       end
     end
+
+    # What nodes authenticate with: these secrets, or by default the one in the manifest.
+    protected def self.resolve(secrets : Array(String)?, manifest : Cluster::Manifest) : Array(String)
+      return [manifest.secret] unless secrets
+      secrets.map { |secret| secret == Secrets::IN_STORE ? manifest.secret : secret }
+    end
+
+    # Uses other tokens and certificates from now on. Clients whose token is gone, or has other
+    # permissions, lose their connection.
+    def use(secrets : Secrets) : Nil
+      @tls_context = secrets.tls_context
+      if cluster = @cluster
+        @auth.peer_secrets = own = Server.resolve(secrets.peer_secrets, cluster.manifest)
+        cluster.peer_access(own.first, secrets.peer_tls)
+      end
+      @connections_mutex.synchronize { @connections.select(&.outdated?(@auth)) }.each(&.close_socket)
+    end
+
+    # Set if there are files with tokens or certificates.
+    property secrets : Secrets?
 
     def self.unix(
       path : String,
@@ -109,12 +138,15 @@ module TaskHive
       @workers : Int32 = System.cpu_count.to_i32,
       @max_connections : Int32 = 0,
       @idle_timeout : Time::Span? = nil,
+      max_requests_per_second : Int32 = 0,
+      @max_request_bytes : Int32 = Wire::MAX_FRAME_BYTES,
       & : SubscriptionBroker -> Cluster::Node?
     )
       {% if flag?(:execution_context) %}
         w = Math.max(1, @workers)
         @worker_ctx = Fiber::ExecutionContext::Parallel.new("taskhive-workers", maximum: w) if w > 1
       {% end %}
+      @limiter = Security::RateLimiter.new(max_requests_per_second) if max_requests_per_second > 0
       @broker = broker = SubscriptionBroker.new
       @metrics = MetricsCollector.new
       @dispatcher = Commands::Dispatcher.new(@engine, broker)
@@ -134,6 +166,8 @@ module TaskHive
       else
         spawn expire_loop
       end
+      limit = @engine.budget.limit
+      spawn collect_garbage(ProcessMemory.allowance(limit)) if limit > 0
 
       Log.info do
         "TaskHive v#{VERSION} listening on #{@socket.is_a?(TCPServer) ? "port #{port}" : "a Unix socket"}#{" with TLS" if @tls_context}" \
@@ -144,8 +178,10 @@ module TaskHive
         client = @socket.accept?
         break unless client
 
-        if @max_connections > 0 && connection_count >= @max_connections
-          Log.warn { "Max connections (#{@max_connections}) reached; rejecting client" }
+        # Other nodes are still let in then, or a crowd of clients could make this one look dead.
+        surplus = @max_connections > 0 && client_count >= @max_connections
+        if surplus && connection_count >= @max_connections + RESERVE
+          refused
           client.close rescue nil
           next
         end
@@ -160,25 +196,38 @@ module TaskHive
           client.tcp_keepalive_count = 3
         end
 
-        spawn_connection(client)
+        spawn_connection(client, surplus)
       end
     rescue ex : IO::Error
       Log.debug { "Accept loop stopped: #{ex.message}" } unless @stopped
     end
 
-    private def spawn_connection(client : Socket) : Nil
+    # How many more connections than `max_connections` can wait to say who they are.
+    RESERVE = 256
+
+    private def refused : Nil
+      @metrics.refused.increment
+      now = Time.instant
+      return if (last = @refused_at) && now - last < 10.seconds
+      @refused_at = now
+      Log.warn { "There are #{@max_connections} clients already. More are refused" }
+    end
+
+    @refused_at : Time::Instant?
+
+    private def spawn_connection(client : Socket, surplus : Bool) : Nil
       {% if flag?(:execution_context) %}
         if ctx = @worker_ctx
-          ctx.spawn { serve(client) }
+          ctx.spawn { serve(client, surplus) }
           return
         end
       {% end %}
-      spawn { serve(client) }
+      spawn { serve(client, surplus) }
     end
 
     HANDSHAKE_TIMEOUT = 10.seconds
 
-    private def serve(client : Socket) : Nil
+    private def serve(client : Socket, surplus : Bool) : Nil
       io : IO = client
       if tls_context = @tls_context
         # This waits for the client, so it must not hold up the others.
@@ -193,8 +242,28 @@ module TaskHive
         client.read_timeout = @idle_timeout
       end
       connection = ClientConnection.new(@next_conn_id.add(1_u64) + 1_u64, io, self)
+      connection.surplus = surplus
+      if surplus || @auth.enabled?
+        # Nobody can take up a place without saying who they are.
+        client.read_timeout = HANDSHAKE_TIMEOUT
+        connection.on_auth = -> { client.read_timeout = @idle_timeout; nil }
+      end
+      # Without tokens, the address is all there is to tell clients apart.
+      connection.allowance = @limiter.try(&.for(address_of(client))) unless @auth.enabled?
       @connections_mutex.synchronize { @connections << connection }
       connection.run
+    end
+
+    private def address_of(client : Socket) : String
+      client.as?(TCPSocket).try(&.remote_address.address) || ""
+    rescue Socket::Error
+      ""
+    end
+
+    # Refuses a request without looking at it.
+    def refuse(error : Wire::TooLargeError, connection : ClientConnection) : Nil
+      @metrics.record_error(error.code)
+      connection.write_error(error.header.id, error) unless error.header.flags.no_reply?
     end
 
     # Executes one request frame. Raises `Wire::ProtocolError` for frames that a client
@@ -209,7 +278,6 @@ module TaskHive
       sample_metrics = @metrics.tick_and_should_sample?
       start_t = sample_metrics ? Time.instant : nil
       op_name = "unknown"
-      had_error = false
 
       begin
         raw = Wire::Codec.decode_raw_request(frame.payload)
@@ -217,6 +285,7 @@ module TaskHive
         return if try_fast_path(raw, frame, connection, flush)
 
         request = raw.to_request
+        reject_surplus(request, connection) if connection.surplus?
         Commands::Schema.validate!(request)
         authorize!(request, frame, connection)
 
@@ -228,11 +297,11 @@ module TaskHive
 
         response = execute(request, frame, connection)
         if response.is_a?(Cluster::Deferred)
-          reply_later(frame.id, response, connection, reply)
+          reply_later(frame.id, response, connection, reply, start_t)
           # Earlier replies may have been held back, but this one can take a while.
           connection.flush if flush && reply
         elsif response.is_a?(ClientError)
-          had_error = true
+          @metrics.record_error(response.code)
           connection.write_error(frame.id, response, flush: flush) if reply
         elsif reply
           connection.write_value(frame.id, response, flush: flush)
@@ -240,15 +309,13 @@ module TaskHive
       rescue ex : IO::Error
         raise ex
       rescue ex : Exception
-        had_error = true
         error = ex.as?(ClientError) || ClientError.new("ERR", ex.message || ex.class.name)
-        connection.write_error(frame.id, error, flush: flush) if reply
+        @metrics.record_error(error.code)
+        connection.write_error(frame.id, error, flush: flush || error.code == "BUSY") if reply
+        connection.close_socket if error.code == "BUSY"
       ensure
         if st = start_t
-          elapsed_us = (Time.instant - st).total_microseconds.to_i64
-          @metrics.record_sample(op_name || "unknown", elapsed_us, error: had_error || false)
-        elsif had_error
-          @metrics.record_error
+          @metrics.record_sample(op_name || "unknown", Time.instant - st)
         end
       end
 
@@ -257,10 +324,14 @@ module TaskHive
     end
 
     # Replies once the response is there, without holding up the requests that follow.
-    private def reply_later(id : UInt16, response : Cluster::Deferred, connection : ClientConnection, wanted : Bool) : Nil
+    private def reply_later(id : UInt16, response : Cluster::Deferred, connection : ClientConnection, wanted : Bool, started : Time::Instant?) : Nil
       connection.expect_reply
       response.start do |result|
-        @metrics.record_error if result.is_a?(ClientError)
+        if result.is_a?(ClientError)
+          @metrics.record_error(result.code)
+        elsif started
+          @metrics.confirmations.add(Time.instant - started)
+        end
         connection.deliver(id, result, wanted)
       end
     end
@@ -268,7 +339,7 @@ module TaskHive
     # Zero-allocation path for dotted GET, and for INCR by one when nothing has to
     # observe the write. Returns false if the request needs the general path.
     private def try_fast_path(raw : Wire::RawRequest, frame : Wire::Frame, connection : ClientConnection, flush : Bool) : Bool
-      return false if @auth.enabled? || frame.flags.no_reply? || !raw.value.nil? || raw.opts
+      return false if @auth.enabled? || connection.surplus? || frame.flags.no_reply? || !raw.value.nil? || raw.opts
       return false if frame.flags.forwarded? && !connection.auth_token.try(&.peer?)
       op = raw.op
       return false unless op == "get" || op == "incr"
@@ -296,6 +367,14 @@ module TaskHive
       return false unless @engine.indexes.empty? && @broker.subscription_count == 0 && @engine.budget.limit == 0
       connection.write_value(frame.id, shard.incr_by_dotted(dp, depth, 1_i64, FastClock.now), flush: flush)
       true
+    end
+
+    # Ends the connection unless it turns out to be from another node.
+    private def reject_surplus(request : Wire::Request, connection : ClientConnection) : Nil
+      return if connection.auth_token.try(&.peer?)
+      return if request.op == "auth" && @auth.authenticate(request.value.as(String)).try(&.peer?)
+      refused
+      raise ClientError.new("BUSY", "This server has as many clients as it is allowed to have")
     end
 
     private def authorize!(request : Wire::Request, frame : Wire::Frame, connection : ClientConnection) : Nil
@@ -366,6 +445,12 @@ module TaskHive
     private def authenticate!(secret : String, connection : ClientConnection) : Security::AuthToken
       token = @auth.authenticate(secret) || raise ClientError.new("NOAUTH", "Invalid authentication token")
       connection.auth_token = token
+      # It may have been replaced in the meantime.
+      raise ClientError.new("NOAUTH", "Invalid authentication token") unless @auth.current?(token)
+      connection.allowance = token.peer? ? nil : @limiter.try(&.for(token.digest))
+      connection.surplus = false if token.peer?
+      connection.on_auth.try(&.call)
+      token
     end
 
     def unregister(connection : ClientConnection) : Nil
@@ -376,6 +461,18 @@ module TaskHive
 
     def connection_count : Int32
       @connections_mutex.synchronize { @connections.size }
+    end
+
+    # Without the connections of other nodes.
+    private def client_count : Int32
+      @connections_mutex.synchronize { @connections.count { |connection| !connection.auth_token.try(&.peer?) } }
+    end
+
+    private def collect_garbage(allowance : Int64) : Nil
+      until @closed
+        sleep 50.milliseconds
+        ProcessMemory.tidy(allowance)
+      end
     end
 
     def close : Nil
@@ -615,6 +712,12 @@ module TaskHive
     # The requests that wait for the cluster.
     getter session = Cluster::Session.new
     property auth_token : Security::AuthToken? = nil
+    # Whether there were too many clients already when it came.
+    property? surplus = false
+    # Called when the client has said who it is.
+    property on_auth : (-> Nil)?
+    # What it may still do, if that is limited.
+    property allowance : Security::RateLimiter::Allowance?
 
     # Guards the socket, the encode buffer, and the subscription table. Sharing it
     # is what guarantees that no Push follows the reply to an `unsubscribe`.
@@ -637,7 +740,13 @@ module TaskHive
       reader = Wire::BufferedFrameReader.new(@socket) { expects_replies? }
       until @server.stopped?
         return rest if @server.closed? && !peer?
-        frame = reader.read_frame(copy_payload: false, max_payload: max_payload)
+        begin
+          frame = reader.read_frame(copy_payload: false, max_payload: max_payload, limit: limit)
+        rescue ex : Wire::TooLargeError
+          @server.refuse(ex, self)
+          next
+        end
+        throttle(frame.payload.size)
         @server.handle(frame, self, flush: !reader.has_buffered?)
       end
     rescue ex : Wire::ProtocolError
@@ -661,6 +770,26 @@ module TaskHive
       until @socket.closed?
         sleep 5.milliseconds
       end
+    end
+
+    # Waits if the client has done more than it may.
+    private def throttle(bytes : Int32) : Nil
+      wait = @allowance.try(&.take(bytes)) || return
+      return if wait <= Time::Span.zero
+      @server.metrics.throttled.increment
+      # Earlier replies may have been held back.
+      flush
+      sleep wait
+    end
+
+    # Whether the client has a token that it couldn't get any more.
+    def outdated?(auth : Security::AuthManager) : Bool
+      token = @auth_token
+      token ? !auth.current?(token) : false
+    end
+
+    private def limit : Int32
+      peer? ? Wire::MAX_FRAME_BYTES : Math.min(max_payload, @server.max_request_bytes)
     end
 
     private def max_payload : Int32

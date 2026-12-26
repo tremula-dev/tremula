@@ -207,7 +207,8 @@ usable.
 | `NOSTORE` | The object store can't be reached, so the write isn't persistent. See [Consistency](#consistency) |
 | `TIMEOUT` | The write couldn't be confirmed in time. See [Consistency](#consistency) |
 | `NOREPLICAS` | The server isn't part of a cluster, so there can't be `replicated` writes |
-| `TOOBIG` | The result doesn't fit in a frame |
+| `TOOBIG` | The result doesn't fit in a frame, or the request is larger than this server allows (`--max-request-bytes`) |
+| `BUSY` | The server has as many clients as it is allowed to have. It closes the connection |
 | `ERR` | Anything else |
 
 Clients must accept codes that aren't listed here. Messages are for people and may change.
@@ -230,7 +231,8 @@ given a `token`:
 | `slots` | the number of slots |
 
 If the server requires authentication, everything except `hello`, `auth`, and `ping` fails with
-`NOAUTH` until `hello` or `auth` succeeds. A token grants read, write, subscribe, and admin
+`NOAUTH` until `hello` or `auth` succeeds. Connections that send nothing for 10 seconds before that are
+closed, and so are those whose token is taken away or gets other permissions. A token grants read, write, subscribe, and admin
 permission by path prefix. Every path a request touches is checked, including `sources`,
 `watch_prefix`, and the operations and guards of a batch.
 
@@ -424,7 +426,7 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 | `metrics` | - | - | - | map of request metrics. In a cluster, it has `salvaged_writes`, `conflicting_writes`, and `abandoned_writes`, too: see [Writes that were left behind](#writes-that-were-left-behind) |
 | `dbsize` | - | - | - | int: number of root keys |
 | `flush` | - | - | - | true. Removes everything |
-| `save` | - | - | - | int: slots saved. Writes complete copies of all slots to the object store. This happens by itself from time to time |
+| `save` | - | - | `all` bool | int: slots saved. Writes complete copies of the slots that have changed to the object store. This happens by itself from time to time. With `all`, it writes or checks all of them, and replaces what is damaged there |
 | `memory.usage` | yes | - | - | int: approximate bytes, or null |
 | `memory.stats` | - | - | - | `{used_bytes, expiry_entries}` |
 | `memory.top` | - | - | `limit` int | array describing the largest subtrees |
@@ -459,14 +461,16 @@ With 256 slots, a `default_depth` of 1, and the rule `sessions` = 2:
 |---|---|---|---|---|
 | `cluster.topology` | - | - | - | see below |
 | `cluster.drain` | - | text? | - | `{node, leaving}`. Moves everything off a node before it is shut down. The value is the node's name, by default the receiving node |
+| `cluster.upgrade` | - | - | - | `{format}`. Uses the newest format that all nodes know. See [Versions](#versions) |
 
 These need admin permission on `*`. The topology is a map:
 
 | Key | Meaning |
 |---|---|
 | `epoch` | grows with every change |
+| `format` | the format that the cluster uses |
 | `node` | the id of the node that replied |
-| `nodes` | map of node id to `{name, host, port, leaving, suspended}`. A suspended node didn't respond to the others. Don't send requests to it, and don't wait for its replies |
+| `nodes` | map of node id to `{name, host, port, tls_name, leaving, suspended, version, formats}`. `tls_name` is what the certificate of the node is for, or null if that is its `host`. `formats` has the oldest and the newest format that it knows. A suspended node didn't respond to the others. Don't send requests to it, and don't wait for its replies |
 | `slots` | array with a `{primary, term, in_sync, learners}` for each slot. `primary` is a node id, or null; `in_sync` has the ids of the replicas |
 | `slot_count`, `replication_factor`, `default_depth` | the cluster's settings |
 | `rules` | map of prefix to shard depth |
@@ -478,9 +482,9 @@ answered, with the same `write_id`s.
 
 #### Between nodes
 
-The rest is for nodes only, and is not a stable interface: all nodes of a cluster have to run the same
-version of TaskHive. They authenticate with a
-secret that they share through the object store. The FORWARDED flag is reserved for them, too. If a primary can't be
+The rest is for nodes only, and is not a stable interface. It may change with the format of the cluster
+(see [Versions](#versions)). Nodes authenticate with a secret from a file, or by default with one that they
+share through the object store. The FORWARDED flag is reserved for them, too. If a primary can't be
 reached, they ask each other for a read with the `consistency` `outdated`, which any copy answers.
 
 | Operation | Path | Value | Options | Result |
@@ -606,6 +610,38 @@ and nobody waits.
 TaskHive hasn't been released, so anything here can still change without notice.
 
 Clients must ignore map keys they don't know.
+
+### Versions
+
+What nodes store and what they tell each other has a *format*, a number that every version of TaskHive
+can increase. This is what makes it possible to replace the nodes of a running cluster one by one:
+
+- The manifest has the format that the cluster uses, and for each node those that it knows. A node that
+  doesn't know the format of the cluster can't join.
+- Newer nodes keep to the format of the cluster. So the older ones understand everything, and it is still
+  possible to go back to them.
+- `cluster.upgrade` raises the format to the newest one that all nodes know. After that, older versions can't
+  join any more. New features that need the format only work from then on.
+
+Anything that an older version would misunderstand needs a new format: another meaning of something stored,
+new write operations, or new fields that must not be ignored. A version knows all formats that it can read. If one is
+too old, `taskhive backup` and `taskhive restore` of a version in between bring the data into a newer one.
+
+### Objects
+
+Everything in the object store starts with 20 bytes:
+
+| Bytes | Meaning |
+|---|---|
+| 0-3 | `TKHV` |
+| 4-5 | the format |
+| 6-7 | 0 |
+| 8-11 | the size of the head. That is a part at the start of the data that can be read without the rest |
+| 12-15 | CRC-32 of the data after the head |
+| 16-19 | CRC-32 of the first 16 bytes and the head |
+
+An object that isn't what its checksums say is read once more. If it is still wrong, nobody uses it. A slot
+that needs it isn't loaded, rather than with something missing; all others are.
 
 ## Test vectors
 

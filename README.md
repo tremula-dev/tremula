@@ -4,7 +4,7 @@ An in-memory, tree-structured distributed cache and key/value store written in C
 
 Instead of a flat keyspace, the whole store is one tree, and every command works on a path in it. A session can be one structured object: change a field deep inside it, expire it as a whole, or let its parts expire with it.
 
-> **Status: beta.** The cluster is new. It is tested against killed nodes, network splits, crashes of all nodes, stalled replicas, and object store outages, but not yet in production, and not yet against real S3, Google Cloud Storage, or Azure. See [Limits](#limits).
+> **Status: beta.** The cluster is new. It is tested against killed nodes, network splits, crashes of all nodes, stalled replicas, and object store outages, and in a local Kubernetes cluster with a server that speaks the S3 protocol. It has not been in production yet, nor used with real S3, Google Cloud Storage, or Azure. See [Limits](#limits).
 
 ## What it does
 
@@ -14,7 +14,7 @@ Instead of a flat keyspace, the whole store is one tree, and every command works
 - **Subscriptions**: follow a stream, watch a subtree, or get a query's new result when it changes, on the same connection as everything else. A client that misses something is told so.
 - **Cluster**: all data is in memory on a primary and at least one replica. Any node takes any request. Every write is in an object store before the client gets its answer, unless it asks for less. That store also decides who is in charge, and is the only other thing a cluster needs.
 - **Protocol**: CBOR in 8-byte frames, specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) with test vectors.
-- **Operations**: memory limits with eviction, ACLs by path prefix, TLS for clients and between nodes, `/healthz`, `/readyz`, Prometheus `/metrics`, and an interactive shell.
+- **Operations**: backups, upgrades without interruption, checksums for everything that is stored, memory limits with eviction, limits for each client, ACLs by path prefix, TLS for clients and between nodes, new tokens and certificates without a restart, Prometheus metrics with alerts, an interactive shell, a container image, and a [Helm chart](deploy/helm/taskhive). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Quick start
 
@@ -51,9 +51,18 @@ Nodes that use the same object store form a cluster. There is nothing else to co
 ./bin/taskhive --port 7422 --store file:///tmp/hive
 ```
 
-`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, `--host 0.0.0.0`, and `--advertise-host` with an address that the other nodes can reach. If other machines can connect, TaskHive only starts with `--acl`, or with `--allow-unauthenticated` for a network where everybody may read and write everything. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
+`file://` is for nodes on one machine. Otherwise use `s3://bucket/prefix`, `gs://bucket/prefix`, or `az://container/prefix`, with credentials in the usual environment variables of each provider, `--host 0.0.0.0`, and `--advertise-host` with an address that the other nodes can reach. If other machines can connect, TaskHive only starts with tokens (`--acl-file`), or with `--allow-unauthenticated` for a network where everybody may read and write everything. The node that starts first decides the number of slots, the lease time, and the initial shard depths.
 
 One node with a store works too. Its data survives restarts.
+
+### In a container
+
+```shell
+docker build -t taskhive .
+docker run -p 7420:7420 taskhive --allow-unauthenticated --max-memory 500000000 --eviction allkeys-lru
+```
+
+The image runs as a user without privileges, and listens on all interfaces. For Kubernetes, there is a [Helm chart](deploy/helm/taskhive), and [docs/OPERATIONS.md](docs/OPERATIONS.md#installing-it-in-kubernetes) explains how to install it. There is no published image yet.
 
 All options can be in a YAML file (`--config`), with underscores and, for times, the unit in the name: `flush_interval_ms`. See `--help`.
 
@@ -160,20 +169,20 @@ A path is a dot-separated list of keys, each made of letters, digits, `_`, and `
 - A node that pauses for longer than `--failover-timeout`, for example on an overloaded machine, is replaced although it is alive. No write is lost by that, but slots move back and forth. Raise the timeout if the log often says that nodes "don't respond" and they were fine; writes then wait longer after a real failure.
 - Until a node that was cut off is back, writes that only it has are missing. For confirmed ones, that takes a split that isolates all copies of a slot, from the object store as well, for longer than about a second. If these nodes crash before they are back, such writes are missing until they are started again, and lost if their journals are. `durable` writes aren't affected, and nor are `replicated` ones with a copy on the side that goes on.
 - If a node returns after more than an hour with increments or list and stream entries of which it doesn't know that they were confirmed, their clients may have repeated them somewhere else. They are left out, and `abandoned_writes` counts them.
-- Writes wait when there are 256 MB of them that the object store doesn't have yet, because it is slower than the clients or can't be reached.
+- Writes wait when there are 256 MB of them that the object store doesn't have yet, or a quarter of `--max-memory` if that is less, because the object store is slower than the clients or can't be reached.
 - Without the object store, no node can be replaced. Two copies are enough to survive one failure after the other, but not two within the same moment; use `--replication-factor 3` for that.
-- TaskHive hasn't been released yet. All nodes of a cluster have to be of the same version, and what one version has stored may not be readable by the next.
+- TaskHive hasn't been released yet. From the first release on, nodes of different versions can work together during an [upgrade](docs/OPERATIONS.md#upgrades), and later versions can read what earlier ones stored. Until then, anything can still change.
 - A node only keeps a limited number of writes waiting (1024 for each connection, 100,000 altogether) and reads no more from its clients until there is room. Waiting writes are in the memory of the node that received them, so if that node crashes, only the client can repeat them.
 - Repeated writes are recognised for an hour after the last write of the same client to the slot.
 - With only one node, or `--replication-factor 1`, `replicated` writes wait for the object store, too. If a node fails within moments after it got a slot, the others take a second to go on without it, because it may have had writes that aren't stored.
 - Batches are atomic within one slot, which means below one ownership root. Nothing is atomic across slots.
 - An ownership root can't be larger than what one node can hold, nor be busier than one node can handle.
-- The shard depth of a namespace can only be changed while it is empty, and the number of slots never.
+- The shard depth of a namespace can only be changed while it is empty. The number of slots of a cluster is fixed, too. Only a [restore into a new cluster](docs/OPERATIONS.md#changing-the-number-of-slots) can change them, during which nothing can be written.
 - Saving a complete copy of a slot, or sending one to a new replica, pauses that slot while it is encoded.
 - After a crash, a node without a journal that comes back alone waits for its own old lease to end before it takes writes.
-- `--max-memory` counts replicas as well. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
+- `--max-memory` counts replicas as well, but not everything that the process needs, which can be [three to four times as much](docs/OPERATIONS.md#sizing). After an eviction policy has removed something, it is gone: it isn't loaded from the object store again. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
 - A node that is written to all the time uploads up to about 20 to 50 objects per second, depending on how long an upload takes. Where requests cost money, that adds up: at $5 per million, 30 per second are about $13 a day for each node. `--flush-interval 1000` limits it to one per second, but then `replicated` writes are only in memory and in the journals for that long. `durable` writes never wait for the interval.
-- With `--allow-unauthenticated`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other.
+- With `--allow-unauthenticated`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other, unless that comes from a file (`--peer-secret-file`).
 - Clients exist only for Crystal so far.
 
 ## Benchmarks
@@ -200,4 +209,16 @@ ameba src
 crystal run benchmarks/bench.cr --release -Dexecution_context # needs bin/taskhive
 ```
 
-The [Dockerfile](Dockerfile) explains how to build an image. The [workflow](.github/workflows/ci.yml) runs all of this on Linux, and scans the image for vulnerabilities. It needs `pathological` in a public repository of the same owner, because it checks that out next to this one. `spec/cluster_store_spec.cr`, `spec/cluster_failover_spec.cr`, `spec/cluster_failure_spec.cr`, and `spec/cluster_writes_spec.cr` have the failure scenarios, and `spec/process_spec.cr` runs and kills real processes.
+Two more checks need Docker, and `helm`, `kind`, and `kubectl`. The second one installs the chart in a cluster of its own, and replaces, kills, and adds nodes there while clients write:
+
+```shell
+docker build -t taskhive:test .
+deploy/test/chart.sh
+deploy/test/kubernetes.sh
+```
+
+The [workflow](.github/workflows/ci.yml) runs all of this on Linux, and scans the image for vulnerabilities. [Another one](.github/workflows/release.yml) publishes a version when a tag such as `v0.1.0` is pushed: the image for x86-64 and ARM, the chart, and programs for Linux.
+
+`vendor/pathological` is a copy of that library, because it isn't published anywhere yet. All other dependencies are fixed in `shard.lock`.
+
+`spec/cluster_store_spec.cr`, `spec/cluster_failover_spec.cr`, `spec/cluster_failure_spec.cr`, and `spec/cluster_writes_spec.cr` have the failure scenarios, and `spec/process_spec.cr` runs and kills real processes.

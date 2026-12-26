@@ -1,5 +1,6 @@
 require "yaml"
 require "./memory_budget"
+require "./wire/frame"
 require "./cluster/settings"
 
 module TaskHive
@@ -17,8 +18,13 @@ module TaskHive
     property eviction : String = "noeviction"
     property max_connections : Int32 = 0
     property idle_timeout_s : Int32? = nil
+    # How much each client may do. 0 for no limit.
+    property max_requests_per_second : Int32 = 0
+    property max_request_bytes : Int32 = Wire::MAX_FRAME_BYTES
     property acls : Array(String) = Array(String).new
-    # Whether to start without `acls` even if other machines can connect.
+    # More of them, one in each line. The file can change while the server runs.
+    property acl_file : String? = nil
+    # Whether to start without tokens even if other machines can connect.
     property allow_unauthenticated : Bool = false
     property tls_cert : String? = nil
     property tls_key : String? = nil
@@ -35,6 +41,7 @@ module TaskHive
     property node_name : String? = nil
     property advertise_host : String? = nil
     property advertise_port : Int32? = nil
+    property advertise_tls_name : String? = nil
     property replication_factor : Int32? = nil
     property write_consistency : String = "durable"
     property flush_interval_ms : Int64 = 20_i64
@@ -52,6 +59,8 @@ module TaskHive
     # certificates if it isn't one the system knows.
     property peer_tls : Bool = false
     property peer_tls_ca : String? = nil
+    # What nodes authenticate with among each other, instead of a secret in the object store.
+    property peer_secret_file : String? = nil
 
     def initialize
     end
@@ -69,13 +78,21 @@ module TaskHive
       end
     end
 
+    # Whether clients need a token.
+    def tokens? : Bool
+      !acls.empty? || !acl_file.nil?
+    end
+
     # Raises if everybody on the network could read and write everything.
     def check_access : Nil
-      return if !acls.empty? || allow_unauthenticated || local?
-      raise ArgumentError.new("everybody who can reach #{host}:#{port} could read and write everything. Use --acl to give out tokens, or --allow-unauthenticated if the network is safe")
+      return if tokens? || allow_unauthenticated || local?
+      raise ArgumentError.new("everybody who can reach #{host}:#{port} could read and write everything. Use --acl-file to give out tokens, or --allow-unauthenticated if the network is safe")
     end
 
     def cluster_settings : Cluster::Settings
+      check(max_connections, "max-connections", 0..Int32::MAX)
+      check(max_requests_per_second, "max-requests-per-second", 0..100_000_000)
+      check(max_request_bytes, "max-request-bytes", 1024..Wire::MAX_FRAME_BYTES)
       check(slots, "slots", 1..65_536)
       check(lease_ttl_ms, "lease-ttl", 500..3_600_000)
       check(failover_timeout_ms, "failover-timeout", 20..60_000)
@@ -89,6 +106,7 @@ module TaskHive
       check(recovery_wait_s, "recovery-wait", 0..86_400)
       check(store_timeout_ms, "store-timeout", 100..3_600_000)
       check(write_timeout_ms, "write-timeout", 100..86_400_000)
+      raise ArgumentError.new("peer-secret-file needs a store") if peer_secret_file && !store
       raise ArgumentError.new("journal needs a store") if journal && !store
       raise ArgumentError.new("journal-sync needs a journal") if journal_sync && !(store && journal_enabled)
 
@@ -98,6 +116,7 @@ module TaskHive
       settings.store_timeout = store_timeout_ms.milliseconds
       settings.write_timeout = write_timeout_ms.milliseconds
       settings.journal_sync = journal_sync
+      settings.tls_name = advertise_tls_name
       settings.slots = slots
       settings.default_depth = default_depth
       settings.depth_rules = shard_depths

@@ -53,30 +53,27 @@ module TaskHive
       end
     end
 
+    # About how much memory a value takes, including its place in a collection.
     def self.estimate_bytes(value : Value) : Int64
       case value
       when String
-        32_i64 + value.bytesize.to_i64
+        56_i64 + value.bytesize.to_i64
       when Bytes
-        32_i64 + value.bytesize.to_i64
-      when Int64, Float64, Time
-        16_i64
-      when Bool, Nil
-        8_i64
+        64_i64 + value.bytesize.to_i64
       when Array(Value)
-        total = 48_i64
+        total = 80_i64
         value.each { |item| total += estimate_bytes(item) }
         total
       when Hash(String, Value)
-        total = 64_i64
-        value.each { |k, v| total += 32_i64 + k.bytesize.to_i64 + estimate_bytes(v) }
+        total = 128_i64
+        value.each { |k, v| total += 64_i64 + k.bytesize.to_i64 + estimate_bytes(v) }
         total
       when Set(Value)
-        total = 64_i64
-        value.each { |item| total += estimate_bytes(item) }
+        total = 128_i64
+        value.each { |item| total += 32_i64 + estimate_bytes(item) }
         total
       else
-        16_i64
+        32_i64
       end
     end
   end

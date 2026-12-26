@@ -1,0 +1,305 @@
+require "../cluster/control"
+require "../cluster/slot"
+require "../commands/dispatcher"
+require "../engine"
+require "../pubsub"
+require "./slot_store"
+
+module TaskHive
+  module Storage
+    # Copies of all data of a cluster, usually in another bucket.
+    #
+    # A backup is read from the object store, so it needs no running node and doesn't slow any down. It has
+    # everything that was confirmed as `durable` before it was started. Each slot is as it was at one
+    # moment, but not all at the same one.
+    #
+    # It exists once its index does, which is written last. The data is kept as it is: the last snapshot of
+    # each slot, and the writes after that.
+    class Backup
+      Log = ::Log.for(self)
+
+      PREFIX = "backup/"
+      # How many slots are in memory at the same time.
+      SLOTS = 16
+      # What never got an index may still be written to for this long.
+      ABANDONED = 1.day
+      TIME      = "%Y%m%dT%H%M%SZ"
+
+      # What there is to know about a backup.
+      record Info, name : String, created_at : Time, version : String, manifest : Cluster::Manifest, slots : Hash(Int32, Int64), skipped : Array(Int32) do
+        # How large the data is, encoded.
+        def bytes : Int64
+          @slots.each_value.sum(0_i64)
+        end
+
+        def to_value : Value
+          slots = @slots.map { |id, size| ([id.to_i64, size] of Value).as(Value) }
+          [@created_at, @version, @manifest.encode, slots, @skipped.map(&.to_i64.as(Value))] of Value
+        end
+
+        def self.from_value(name : String, value : Value) : Info
+          created_at, version, manifest, slots, skipped = value.as(Array(Value))
+          sizes = slots.as(Array(Value)).to_h do |item|
+            id, size = item.as(Array(Value))
+            {id.as(Int64).to_i32, size.as(Int64)}
+          end
+          new(name, created_at.as(Time), version.as(String), Cluster::Manifest.decode(manifest.as(Bytes)), sizes, skipped.as(Array(Value)).map(&.as(Int64).to_i32))
+        end
+      end
+
+      # `target` is where the backups are.
+      def initialize(@target : ObjectStorage)
+      end
+
+      private def index_name(name : String) : String
+        "#{PREFIX}#{name}/index"
+      end
+
+      private def slot_name(name : String, slot : Int32) : String
+        "#{PREFIX}#{name}/slots/#{slot.to_s.rjust(6, '0')}"
+      end
+
+      # Makes a backup of the cluster in `source`. Fails if anything there is damaged. With `skip_damaged`,
+      # it goes on without these slots.
+      def create(source : ObjectStorage, name : String = Time.utc.to_s(TIME), skip_damaged : Bool = false) : Info
+        unless name.matches?(/\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z/)
+          raise ArgumentError.new("A backup needs a name of letters, digits, dots, dashes, and underscores, not #{name.inspect}")
+        end
+        raise ArgumentError.new("There is a backup #{name} already") if exists?(name)
+        started = Time.utc
+        manifest = Cluster::Control.latest(source) || raise ArgumentError.new("There is no cluster in #{source.label}")
+        @target.format = source.format = manifest.format
+        store = SlotStore.new(source)
+        sizes = Hash(Int32, Int64).new
+        skipped = Array(Int32).new
+
+        (0...manifest.slot_count).each_slice(SLOTS) do |ids|
+          found = store.recover(ids.to_set)
+          ids.each do |id|
+            slot = found[id]?
+            if slot.nil?
+              raise DamagedError.new("Slot #{id} is damaged, so the backup would not be complete") unless skip_damaged
+              skipped << id
+            elsif slot.state || !slot.entries.empty?
+              data = encode_slot(slot)
+              raise ArgumentError.new("There is already something with the name #{name}") unless @target.create(slot_name(name, id), data)
+              sizes[id] = data.size.to_i64
+            end
+          end
+        end
+        # The number of slots never changes, but the rules may have.
+        manifest = Cluster::Control.latest(source) || manifest
+        info = Info.new(name, started, VERSION, portable(manifest), sizes, skipped)
+        @target.create(index_name(name), Wire::Codec.encode_value(info.to_value))
+        info
+      end
+
+      # The settings of a cluster without its nodes and its secret.
+      private def portable(manifest : Cluster::Manifest) : Cluster::Manifest
+        Cluster::Manifest.new(
+          Array.new(manifest.slot_count) { Cluster::Assignment.new }, manifest.replication_factor, manifest.default_depth, manifest.lease_ttl_ms,
+          manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format
+        )
+      end
+
+      private def encode_slot(slot : SlotStore::Recovered) : Bytes
+        entries = slot.entries.map(&.to_value.as(Value))
+        Wire::Codec.encode_value([slot.state, slot.seq, slot.term, entries] of Value)
+      end
+
+      private def read_slot(name : String, id : Int32) : SlotStore::Recovered
+        bytes = @target.get?(slot_name(name, id)) || raise DamagedError.new("Slot #{id} of backup #{name} is missing")
+        state, seq, term, entries = Wire::Codec.decode_value(bytes).as(Array(Value))
+        seq = seq.as(Int64)
+        later = entries.as(Array(Value)).map_with_index(1) { |raw, i| Cluster::Entry.from_value(seq + i, raw) }
+        SlotStore::Recovered.new(state, seq, term.as(Int64), later, seq + later.size)
+      end
+
+      def exists?(name : String) : Bool
+        @target.list(index_name(name)).includes?(index_name(name))
+      end
+
+      # All complete backups, the oldest first.
+      def list : Array(Info)
+        names = @target.list(PREFIX).compact_map(&.lchop(PREFIX).rchop?("/index"))
+        names.compact_map { |name| info?(name) }.sort_by!(&.created_at)
+      end
+
+      private def info?(name : String) : Info?
+        @target.get?(index_name(name)).try { |bytes| Info.from_value(name, Wire::Codec.decode_value(bytes)) }
+      end
+
+      # The backup with this name.
+      def info(name : String) : Info
+        info?(name) || raise ArgumentError.new("There is no backup #{name.inspect} in #{@target.label}")
+      end
+
+      # The last backup that was started at `time` or before.
+      def latest(time : Time = Time.utc) : Info
+        list.reverse_each.find { |info| info.created_at <= time } || raise ArgumentError.new("There is no backup from #{time} or before in #{@target.label}")
+      end
+
+      # Reads all of a backup, and raises if anything is missing or damaged. Returns the number of writes that
+      # come after the snapshots.
+      def verify(info : Info) : Int64
+        info.slots.keys.sum(0_i64) { |id| read_slot(info.name, id).entries.size.to_i64 }
+      end
+
+      # Deletes all but the last `keep` complete backups, and what is left of interrupted ones. Returns the
+      # names of those that were deleted.
+      def prune(keep : Int32, now : Time = Time.utc) : Array(String)
+        raise ArgumentError.new("At least one backup has to be kept") if keep < 1
+        complete = list
+        gone = complete[0...-keep]?.try(&.map(&.name)) || Array(String).new
+        # Without it, nobody takes the rest for a backup.
+        @target.delete(gone.map { |name| index_name(name) })
+        known = complete.map(&.name).to_set
+        objects = @target.list(PREFIX).group_by { |object| object.lchop(PREFIX).partition('/')[0] }
+        objects.each do |name, all|
+          next if !gone.includes?(name) && (known.includes?(name) || !abandoned?(name, now))
+          gone << name unless gone.includes?(name)
+          @target.delete(all)
+        end
+        gone
+      end
+
+      # Only what has its time as its name can be judged.
+      private def abandoned?(name : String, now : Time) : Bool
+        now - Time.parse_utc(name, TIME) > ABANDONED
+      rescue Time::Format::Error
+        false
+      end
+
+      # Makes a new cluster in `into`, which must be empty, with the data of a backup. The data can be divided
+      # into another number of slots, or in another way. Returns the manifest of the cluster.
+      def restore(info : Info, into : ObjectStorage, slots : Int32? = nil, default_depth : Int32? = nil, rules : Hash(String, Int32)? = nil) : Cluster::Manifest
+        raise ArgumentError.new("#{into.label} isn't empty. Restoring needs a new place") unless into.list("").empty?
+        source = info.manifest
+        count = slots || source.slot_count
+        raise ArgumentError.new("slots must be from 1 to 65536, not #{count}") unless 1 <= count <= 65_536
+        # Only new nodes will use it, so nothing has to stay in the format of the source.
+        into.format = into.formats.end
+        router = ShardRouter.new(count, default_depth || source.default_depth, rules || source.rules)
+        same_roots = router.default_depth == source.default_depth && router.rules == source.rules
+        store = SlotStore.new(into)
+
+        # The slot of an ownership root is its hash modulo the number of slots. So what is in slot `a` of N can
+        # only get into slot `b` of M if both are the same modulo any common divisor of N and M.
+        groups = same_roots ? source.slot_count.gcd(count) : 1
+        engine = Engine.new(shard_count: source.slot_count, default_depth: source.default_depth, depth_rules: source.rules)
+        groups.times do |group|
+          division = Division.new(router, engine.router)
+          (group...source.slot_count).step(groups) do |id|
+            division.add(replay(engine, read_slot(info.name, id), id)) if info.slots.has_key?(id)
+          end
+          division.each do |id, state|
+            store.write_snapshot(id, 1_i64, 1_i64, 0_i64, 1_i64, state)
+          end
+        end
+
+        assignments = Array.new(count) { Cluster::Assignment.new(term: 1_i64) }
+        manifest = Cluster::Manifest.new(
+          assignments, source.replication_factor, router.default_depth, source.lease_ttl_ms, router.rules, indexes: source.indexes,
+          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format
+        )
+        # Before this, there is no cluster.
+        raise ArgumentError.new("Someone else has made a cluster in #{into.label}") unless into.create(Cluster::Control.name(1_i64), manifest.encode)
+        manifest
+      end
+
+      # The dump of a shard after all writes of a slot.
+      private def replay(engine : Engine, recovered : SlotStore::Recovered, id : Int32) : Value
+        dispatcher = Commands::Dispatcher.new(engine.pinned(id), SubscriptionBroker.new, manage_memory: false)
+        slot = Cluster::Slot.new(engine.shards[id], dispatcher, Cluster::LogBudget.new, -> { false })
+        recovered.state.try { |state| slot.load(state) { |root| engine.owner_roots(root) } }
+        slot.log.reset(recovered.seq, recovered.term)
+        recovered.entries.each { |entry| slot.repeat(entry) }
+        slot.shard.dump.tap { slot.shard.reset! }
+      end
+
+      # Puts the ownership roots of some slots into others.
+      private class Division
+        # A dump of a shard is `[version, clock, tree]`, and a map in that `["map", version, expires_at, idle_ttl_ms,
+        # children]` (`NodeCodec`).
+        @trees = Hash(Int32, Array(Value)).new
+        @version : Int64 = 0_i64
+        @clock : Time = Time::UNIX_EPOCH
+
+        # `former` is how the data is divided so far.
+        def initialize(@router : ShardRouter, @former : ShardRouter)
+        end
+
+        def add(dump : Value) : Nil
+          version, clock, tree = dump.as(Array(Value))
+          @version = Math.max(@version, version.as(Int64))
+          @clock = Math.max(@clock, clock.as(Time))
+          divide(tree.as(Array(Value)), Array(String).new, [tree.as(Array(Value))])
+        end
+
+        # `above` has the maps on the way to `node`, the root first, and `node` itself.
+        private def divide(node : Array(Value), path : Array(String), above : Array(Array(Value))) : Nil
+          children = node[4].as?(Hash(String, Value)) if node[0] == "map"
+          unless children
+            raise ArgumentError.new("#{path.join('.')} can't be divided, because it isn't a map. Its shard depth has to be at most #{path.size}")
+          end
+          # Maps above the ownership roots are only there because of what is in them.
+          if children.empty? && !path.empty? && @former.owner_root?(path)
+            raise ArgumentError.new("#{path.join('.')} can't be kept, because it is empty. Its shard depth has to be at most #{path.size}")
+          end
+          children.each do |key, child|
+            child = child.as(Array(Value))
+            keys = path + [key]
+            if @router.owner_root?(keys)
+              put(@router.slot_for(keys.join('\0')), keys, above, child)
+            else
+              divide(child, keys, above + [child])
+            end
+          end
+        end
+
+        private def put(slot : Int32, keys : Array(String), above : Array(Array(Value)), node : Array(Value)) : Nil
+          target = @trees[slot] ||= empty_copy(above[0])
+          keys.each_with_index do |key, i|
+            children = target[4].as(Hash(String, Value))
+            if existing = children[key]?.try(&.as(Array(Value)))
+              # Several slots had a part of it.
+              merge(existing, node) if i == keys.size - 1
+              target = existing
+            else
+              copy = i == keys.size - 1 ? node : empty_copy(above[i + 1])
+              children[key] = copy
+              target = copy
+            end
+          end
+        end
+
+        private def merge(target : Array(Value), other : Array(Value)) : Nil
+          target[1] = Math.max(target[1].as(Int64), other[1].as(Int64))
+          into, from = target[4].as?(Hash(String, Value)), other[4].as?(Hash(String, Value))
+          return unless target[0] == "map" && other[0] == "map" && into && from
+          from.each do |key, child|
+            if existing = into[key]?.try(&.as(Array(Value)))
+              merge(existing, child.as(Array(Value)))
+            else
+              into[key] = child
+            end
+          end
+        end
+
+        private def empty_copy(map : Array(Value)) : Array(Value)
+          copy = map.dup
+          copy[4] = Hash(String, Value).new
+          copy
+        end
+
+        # Yields the slots that have something, with a state for `Slot#load`. It is like nothing was
+        # written before: no client can repeat a write of the former cluster.
+        def each(& : Int32, Value ->) : Nil
+          @trees.each do |slot, tree|
+            yield slot, [[@version, @clock, tree] of Value, Cluster::WriteHistory.new.to_value, Cluster::Lineage.new.to_value] of Value
+          end
+        end
+      end
+    end
+  end
+end

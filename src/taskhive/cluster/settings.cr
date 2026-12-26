@@ -15,6 +15,12 @@ module TaskHive
       # are closed is replaced in about half of that time.
       property failover_timeout : Time::Span = Manifest::DEFAULT_FAILOVER_MS.milliseconds
 
+      # Which formats this version can use. Only specs change that, to pretend to be another version.
+      property formats : Range(Int32, Int32) = Storage::Format::ALL
+
+      # What the certificate of this node is for, if that isn't the host that others reach it at.
+      property tls_name : String? = nil
+
       # The number of nodes that hold each slot in memory, including the primary. Nil
       # keeps what the cluster uses already, or 2 for a new one.
       property replication_factor : Int32? = nil

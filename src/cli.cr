@@ -1,6 +1,7 @@
 require "option_parser"
 require "json"
 require "./taskhive"
+require "./taskhive/backup_command"
 
 private def json_to_value(any : JSON::Any) : TaskHive::Value
   case raw = any.raw
@@ -50,94 +51,123 @@ end
 private def run_shell(args : Array(String)) : Nil
   host = "127.0.0.1"
   port = TaskHive::Server::DEFAULT_PORT
-  token : String? = nil
+  token = ENV["TASKHIVE_TOKEN"]?
   use_tls = false
+  ca : String? = nil
+  commands = Array(String).new
 
   OptionParser.parse(args) do |parser|
     parser.banner = "Usage: taskhive shell [options]"
     parser.on("-h HOST", "--host=HOST", "Server host (default: 127.0.0.1)") { |v| host = v }
     parser.on("-p PORT", "--port=PORT", "Server port (default: #{TaskHive::Server::DEFAULT_PORT})") { |v| port = v.to_i }
-    parser.on("-t TOKEN", "--token=TOKEN", "Authentication token") { |v| token = v }
+    parser.on("-t TOKEN", "--token=TOKEN", "Authentication token. Other users of the machine can see it, so better set TASKHIVE_TOKEN") { |v| token = v }
+    parser.on("-e COMMAND", "--execute=COMMAND", "Run a command and exit, with status 1 if it fails (repeatable)") { |v| commands << v }
     parser.on("--tls", "Connect using TLS") { use_tls = true }
+    parser.on("--tls-ca=FILE", "CA certificate that the certificate of the server is signed with") { |v| ca = v }
     parser.on("--help", "Show help") { puts parser; exit }
   end
 
-  client = TaskHive::Client.new(host, port, tls: use_tls)
+  tls : Bool | OpenSSL::SSL::Context::Client = use_tls
+  if file = ca
+    tls = OpenSSL::SSL::Context::Client.new
+    tls.ca_certificates = file
+  end
+  client = TaskHive::Client.new(host, port, tls: tls)
   if tok = token
     client.auth(tok)
+  end
+
+  unless commands.empty?
+    worked = commands.all? { |line| run_command(client, line) }
+    client.close
+    exit worked ? 0 : 1
   end
 
   puts "Connected to TaskHive #{host}:#{port}. Type 'help' for commands, 'exit' to quit."
   loop do
     print "taskhive> "
     STDOUT.flush
-    line = gets
-    break unless line
-    trimmed = line.strip
-    next if trimmed.empty?
-
-    parts = trimmed.split(' ', 3)
-    cmd = parts[0].downcase
-
-    begin
-      case cmd
-      when "exit", "quit"
-        break
-      when "help"
-        puts "Commands: get <path> | set <path> <json_or_str> | del <path> | incr <path> [delta] | ls [path] | info | metrics | top | cluster | follow <path> | watch <path> | exit"
-      when "get"
-        puts format_value(client.get(parts[1]))
-      when "set"
-        raw = parts[2]? || ""
-        val : TaskHive::Value = begin
-          json_to_value(JSON.parse(raw))
-        rescue
-          raw
-        end
-        puts client.set(parts[1], val)
-      when "del"
-        puts client.del(parts[1])
-      when "incr"
-        delta = parts[2]?.try(&.to_i64?) || 1_i64
-        puts client.incr(parts[1], delta)
-      when "ls", "children"
-        puts format_value(client.children(parts[1]? || ".").map(&.as(TaskHive::Value)))
-      when "info"
-        puts format_value(client.info)
-      when "metrics"
-        puts format_value(client.metrics)
-      when "top"
-        puts format_value(client.memory_top)
-      when "cluster"
-        puts format_value(client.cluster_topology)
-      when "follow"
-        sub = client.stream_follow(parts[1], after: parts[2]? || "0-0")
-        puts "Following #{parts[1]} (Ctrl+C to stop)..."
-        loop { puts format_value(sub.receive) }
-      when "watch"
-        sub = client.watch(parts[1]? || ".")
-        puts "Watching #{parts[1]? || "."} (Ctrl+C to stop)..."
-        loop { puts format_value(sub.receive) }
-      else
-        puts "Unknown command: #{cmd} (try 'help')"
-      end
-    rescue ex
-      puts "ERROR: #{ex.message}"
-    end
+    line = gets.try(&.strip) || break
+    next if line.empty?
+    break if line.downcase.in?("exit", "quit")
+    run_command(client, line)
   end
   client.close
 end
 
-if ARGV.first? == "shell"
-  run_shell(ARGV[1..])
-  exit
+# Returns whether it worked.
+private def run_command(client : TaskHive::Client, line : String) : Bool
+  parts = line.strip.split(' ', 3)
+  command = parts[0].downcase
+  path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
+  case command
+  when "help"
+    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | incr <path> [delta] | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
+  when "ping"
+    puts client.ping
+  when "get"
+    puts format_value(client.get(path.call))
+  when "set"
+    raw = parts[2]? || ""
+    val : TaskHive::Value = begin
+      json_to_value(JSON.parse(raw))
+    rescue
+      raw
+    end
+    puts client.set(path.call, val)
+  when "del"
+    puts client.del(path.call)
+  when "incr"
+    delta = parts[2]?.try(&.to_i64?) || 1_i64
+    puts client.incr(path.call, delta)
+  when "ls", "children"
+    puts format_value(client.children(parts[1]? || ".").map(&.as(TaskHive::Value)))
+  when "info"
+    puts format_value(client.info)
+  when "metrics"
+    puts format_value(client.metrics)
+  when "top"
+    puts format_value(client.memory_top)
+  when "cluster"
+    puts format_value(client.cluster_topology)
+  when "drain"
+    puts format_value(client.cluster_drain(parts[1]?))
+  when "upgrade"
+    puts format_value(client.cluster_upgrade)
+  when "save"
+    puts client.save(all: parts[1]? == "all")
+  when "follow"
+    sub = client.stream_follow(path.call, after: parts[2]? || "0-0")
+    puts "Following #{path.call} (Ctrl+C to stop)..."
+    loop { puts format_value(sub.receive) }
+  when "watch"
+    sub = client.watch(parts[1]? || ".")
+    puts "Watching #{parts[1]? || "."} (Ctrl+C to stop)..."
+    loop { puts format_value(sub.receive) }
+  else
+    raise ArgumentError.new("Unknown command: #{command} (try 'help')")
+  end
+  true
+rescue ex
+  STDERR.puts "ERROR: #{ex.message}"
+  false
 end
 
 # Reports mistakes in the configuration without a stack trace.
 private def configure(&)
   yield
-rescue ex : ArgumentError | OptionParser::Exception | YAML::ParseException | File::Error | OpenSSL::Error | ObjectStore::Error | Socket::Error | TaskHive::Error
+rescue ex : ArgumentError | IO::Error | OptionParser::Exception | YAML::ParseException | OpenSSL::Error | ObjectStore::Error | Socket::Error | TaskHive::Error
   abort "taskhive: #{ex.message}"
+end
+
+if ARGV.first? == "shell"
+  configure { run_shell(ARGV[1..]) }
+  exit
+end
+
+if (command = ARGV.first?) && command.in?("backup", "restore")
+  configure { TaskHive::BackupCommand.run(command, ARGV[1..]) }
+  exit
 end
 
 # Pre-scan for --config FILE so CLI flags override YAML defaults
@@ -152,9 +182,12 @@ ARGV.each_with_index do |arg, idx|
   end
 end
 
+# For containers, which have to listen on all interfaces.
+ENV["TASKHIVE_HOST"]?.try { |host| config.host = host }
+
 configure do
   OptionParser.parse(ARGV) do |parser|
-    parser.banner = "Usage: taskhive [shell | options]"
+    parser.banner = "Usage: taskhive [options]\n       taskhive shell | backup | restore [options]"
 
     parser.on("-c FILE", "--config=FILE", "Load YAML configuration file") { |_| }
     parser.on("-h HOST", "--host=HOST", "Bind address (default: #{config.host})") { |v| config.host = v }
@@ -162,20 +195,23 @@ configure do
     parser.on("--admin-host=HOST", "Admin HTTP bind address (default: #{config.admin_host})") { |v| config.admin_host = v }
     parser.on("--admin-port=PORT", "Enable HTTP admin server (/healthz, /readyz, /metrics)") { |v| config.admin_port = v.to_i }
     parser.on("-w N", "--workers=N", "Parallel worker threads under -Dexecution_context (default: #{config.workers})") { |v| config.workers = v.to_i }
-    parser.on("--slots=N", "Number of slots that the data is divided into. Fixed once a cluster exists (default: #{config.slots})") { |v| config.slots = v.to_i }
+    parser.on("--slots=N", "Number of slots that the data is divided into. Only taskhive restore can change it afterwards (default: #{config.slots})") { |v| config.slots = v.to_i }
     parser.on("--default-depth=N", "Default namespace shard depth (default: #{config.default_depth})") { |v| config.default_depth = v.to_i }
     parser.on("--shard-depth=RULE", "Namespace shard depth rule, e.g. sessions=2 (repeatable)") do |v|
       parts = v.split("=", 2)
       raise ArgumentError.new("Invalid --shard-depth format (expected PREFIX=DEPTH): #{v}") unless parts.size == 2
       config.shard_depths[parts[0]] = parts[1].to_i
     end
-    parser.on("--max-memory=BYTES", "Max memory budget in bytes (0 = unlimited)") { |v| config.max_memory = v.to_i64 }
+    parser.on("--max-memory=BYTES", "Memory for data, in bytes. The process can take three to four times as much under load (0 = unlimited)") { |v| config.max_memory = v.to_i64 }
     parser.on("--eviction=POLICY", "Eviction policy: noeviction | allkeys-lru | volatile-ttl") { |v| config.eviction = v }
     parser.on("--max-connections=N", "Max concurrent client connections (0 = unlimited)") { |v| config.max_connections = v.to_i }
+    parser.on("--max-requests-per-second=N", "Let each client wait that makes more requests than this. A client is a token, or an address without --acl-file (0 = unlimited)") { |v| config.max_requests_per_second = v.to_i }
+    parser.on("--max-request-bytes=N", "Reject larger requests (default: #{config.max_request_bytes})") { |v| config.max_request_bytes = v.to_i }
     parser.on("--idle-timeout=SECS", "Disconnect idle clients after N seconds") { |v| config.idle_timeout_s = v.to_i }
     parser.on("--store=URI", "Object store of the cluster: file:///dir, s3://bucket/prefix, gs://..., az://...") { |v| config.store = v }
     parser.on("--node-name=NAME", "Name of this node (default: its address)") { |v| config.node_name = v }
     parser.on("--advertise-host=HOST", "Host that other nodes and clients reach this node at") { |v| config.advertise_host = v }
+    parser.on("--advertise-tls-name=NAME", "Name in the certificate of this node, if that isn't --advertise-host") { |v| config.advertise_tls_name = v }
     parser.on("--advertise-port=PORT", "Port that other nodes and clients reach this node at") { |v| config.advertise_port = v.to_i }
     parser.on("--replication-factor=N", "Nodes that hold each slot in memory, including the primary (default: 2)") { |v| config.replication_factor = v.to_i }
     parser.on("--write-consistency=LEVEL", "What writes wait for by default: eventual | replicated | durable (default: #{config.write_consistency})") { |v| config.write_consistency = v }
@@ -201,8 +237,10 @@ configure do
       config.peer_tls = true
       config.peer_tls_ca = v
     end
-    parser.on("--acl=SPEC", "Prefix ACL token: TOKEN:NAME:PREFIX=rwsa,... (repeatable)") { |v| config.acls << v }
-    parser.on("--allow-unauthenticated", "Start without --acl even if other machines can connect") { config.allow_unauthenticated = true }
+    parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
+    parser.on("--acl-file=FILE", "File with a token in each line: TOKEN:NAME:PREFIX=rwsa,... or sha256:HASH:NAME:PREFIX=rwsa,...") { |v| config.acl_file = v }
+    parser.on("--acl=SPEC", "The same for one token (repeatable). Other users of the machine can see it, so better use a file") { |v| config.acls << v }
+    parser.on("--allow-unauthenticated", "Start without tokens even if other machines can connect") { config.allow_unauthenticated = true }
     parser.on("--tls-cert=FILE", "TLS certificate PEM file") { |v| config.tls_cert = v }
     parser.on("--tls-key=FILE", "TLS private key PEM file") { |v| config.tls_key = v }
     parser.on("-v", "--version", "Show version") do
@@ -217,31 +255,13 @@ configure do
 end
 
 server, admin_http = configure do
-  auth = TaskHive::Security::AuthManager.new
-  config.acls.each { |spec| auth.add_rule_spec(spec) }
-
-  config.check_access
-  if config.acls.empty? && !config.local?
-    Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl to change that" }
-  end
-
-  tls_context : OpenSSL::SSL::Context::Server? = nil
-  if cert = config.tls_cert
-    raise ArgumentError.new("Both --tls-cert and --tls-key are required for TLS") unless config.tls_key
-    ctx = OpenSSL::SSL::Context::Server.new
-    ctx.certificate_chain = cert
-    ctx.private_key = config.tls_key.not_nil!
-    tls_context = ctx
-  end
-
-  peer_tls : Bool | OpenSSL::SSL::Context::Client = config.peer_tls
-  if ca = config.peer_tls_ca
-    peer_context = OpenSSL::SSL::Context::Client.new
-    peer_context.ca_certificates = ca
-    peer_tls = peer_context
-  end
-
   settings = config.cluster_settings
+  config.check_access
+  secrets = TaskHive::Secrets.new(config)
+  if !config.tokens? && !config.local?
+    Log.warn { "Everybody who can reach #{config.host}:#{config.port} can read and write everything. Use --acl-file to change that" }
+  end
+
   storage = config.store.try { |uri| TaskHive::Storage::ObjectStorage.open(uri) }
   slots = config.slots
   default_depth = config.default_depth
@@ -269,13 +289,19 @@ server, admin_http = configure do
     node_name: config.node_name,
     advertise_host: config.advertise_host,
     advertise_port: config.advertise_port,
-    auth: auth,
-    tls_context: tls_context,
+    auth: secrets.auth,
+    tls_context: secrets.tls_context,
     workers: config.workers,
-    peer_tls: peer_tls,
+    peer_tls: secrets.peer_tls,
+    peer_secrets: secrets.peer_secrets,
+    max_requests_per_second: config.max_requests_per_second,
+    max_request_bytes: config.max_request_bytes,
     max_connections: config.max_connections,
     idle_timeout: config.idle_timeout_s.try(&.seconds)
   )
+
+  server.secrets = secrets
+  secrets.watch(server)
 
   admin = config.admin_port.try { |port| TaskHive::AdminHttpServer.new(server, host: config.admin_host, port: port) }
   {server, admin}
@@ -306,6 +332,9 @@ Process.on_terminate do
     stopped.close
   end
 end
+
+# After `on_terminate`, which would take this signal as a reason to stop.
+Signal::HUP.trap { spawn { server.secrets.try(&.reload(server, force: true)) } }
 
 begin
   server.start

@@ -126,7 +126,7 @@ describe TaskHive::Engine do
   it "enforces max_memory with AllKeysLRU eviction at the ownership root level" do
     engine = TaskHive::Engine.new(
       shard_count: 1,
-      max_memory_bytes: 1300_i64,
+      max_memory_bytes: 2600_i64,
       eviction_policy: TaskHive::EvictionPolicy::AllKeysLRU
     )
 

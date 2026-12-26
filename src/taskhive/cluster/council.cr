@@ -667,6 +667,7 @@ module TaskHive
             Planner.suspend(draft, ill & draft.voters.to_set, @id)
           end
           Log.warn { "Nodes #{ill.join(", ")} can't reach the object store. Others take over" }
+          @control.failovers.add(ill.size.to_i64)
           @relieving_since = nil
         end
         true
@@ -708,7 +709,10 @@ module TaskHive
             next changed = false unless draft.voters.includes?(@id)
             changed = suspend(draft, silent)
           end
-          Log.warn { "Nodes #{silent.join(", ")} don't respond. Others take over" } if changed
+          if changed
+            Log.warn { "Nodes #{silent.join(", ")} don't respond. Others take over" }
+            @control.failovers.add(silent.size.to_i64)
+          end
         end
         true
       end

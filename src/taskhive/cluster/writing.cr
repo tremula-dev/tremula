@@ -273,19 +273,113 @@ module TaskHive
           wake_replicators
           flush_soon
         end
-        @engine.trim_memory(now) if limited
+        if limited && @engine.budget.exceeded?
+          others_make_room? ? relieve : @engine.trim_memory(now)
+        end
         outcome
       end
 
       # Makes room for a write. Returns false if that isn't possible at the moment, because this
-      # node may not be allowed to remove anything.
+      # node may not be allowed to remove anything, or because others have to do it.
       private def room?(now : Time) : Bool
-        certain = @council.certain?
-        @engine.make_room(now)
-        true
-      rescue ex : OutOfMemoryError
-        raise ex if certain && @council.certain?
-        false
+        return true unless @engine.budget.exceeded?
+        if others_make_room?
+          relieve
+          return false
+        end
+        begin
+          @engine.make_room(now)
+          true
+        rescue ex : OutOfMemoryError
+          # It may just not have been certain for a moment that this node is still the primary.
+          # Otherwise, others may only need longer to evict what this one has copies of.
+          raise ex unless @slots.any? { |slot| (slot.role.primary? || slot.role.replica?) && !slot.shard.victims(1, now).empty? }
+          false
+        end
+      end
+
+      # Whether the memory is full of copies of what other nodes are the primaries of. If this node only
+      # evicted from its own slots then, hardly anything could stay in those.
+      private def crowded_out? : Bool
+        budget = @engine.budget
+        return false if budget.policy.no_eviction?
+        own = copies = 0_i64
+        @slots.each do |slot|
+          case slot.role
+          when .primary? then own += slot.shard.used_bytes
+          when .replica? then copies += slot.shard.used_bytes
+          end
+        end
+        copies > own && own < budget.limit // (2 * @manifest.replication_factor)
+      end
+
+      @relieving = Atomic(Bool).new(false)
+      # How much the primary of a slot is asked to remove at once.
+      RELIEF_KEYS = 128
+      # How long writes wait for that, in milliseconds. If it has no effect, this node evicts from its
+      # own slots for as long as `SELF_HELP`.
+      RELIEF_PATIENCE =   500
+      SELF_HELP       = 1_000
+
+      # Since when the others are being asked, or 0.
+      @relief_since = Atomic(Int64).new(0_i64)
+      @self_help_until = Atomic(Int64).new(0_i64)
+
+      # Whether to wait for the primaries of the copies on this node to evict something. They may not be
+      # able to, and writes must not depend on that.
+      private def others_make_room? : Bool
+        now = Cluster.clock
+        return false if now < @self_help_until.get
+        since = @relief_since.get
+        return false if since > 0 && now - since > RELIEF_PATIENCE
+        crowded_out?
+      end
+
+      # Has the primaries of the copies on this node evict some of what they have.
+      private def relieve : Nil
+        return if @relieving.swap(true)
+        started = Cluster.clock
+        @relief_since.set(started)
+        Background.start do
+          while @engine.budget.exceeded? && !@closed
+            unless relieve_once && Cluster.clock - started <= RELIEF_PATIENCE
+              @self_help_until.set(Cluster.clock + SELF_HELP)
+              break
+            end
+          end
+        rescue ex
+          @self_help_until.set(Cluster.clock + SELF_HELP)
+          Log.warn { "Can't free memory: #{ex.message}" }
+        ensure
+          @relief_since.set(0_i64)
+          @relieving.set(false)
+        end
+      end
+
+      # Returns false if there is nothing that others could evict.
+      private def relieve_once : Bool
+        budget = @engine.budget
+        # A little more than necessary, so that the next writes don't have to wait again.
+        excess = budget.used - budget.limit + budget.limit // 50
+        now = FastClock.now
+        asked = false
+        @slots.select(&.role.replica?).sort_by! { |slot| -slot.shard.used_bytes }.each do |slot|
+          break if excess <= 0
+          writes = Deque(PendingWrite).new
+          slot.shard.victims(RELIEF_KEYS, now).each do |path|
+            break if excess <= 0
+            excess -= slot.shard.memory_usage(path, now) || 0_i64
+            writes << pending_write(slot, Wire::Request.new("del", Paths.join(path)), Consistency::Eventual, nil)
+          end
+          next if writes.empty?
+          asked = true
+          answers = forward_group(slot, writes, Consistency::Eventual)
+          @engine.count_evicted(answers.count(1_i64))
+          writes.each(&.answered)
+        end
+        # The primary sends the removals here like all writes.
+        sleep 2.milliseconds if asked
+        asked
       end
 
       # Calls the block once the write is as safe as the client wants, or with false if this

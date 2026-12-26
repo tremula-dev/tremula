@@ -1,6 +1,8 @@
 require "../types"
 require "../errors"
 require "../wire/codec"
+require "../storage/envelope"
+require "../version"
 
 module TaskHive
   module Cluster
@@ -11,18 +13,26 @@ module TaskHive
     # in changes to the manifest until it is back. `since` is the epoch that did that.
     #
     # With a `journal`, it still has its latest writes after a crash.
-    record NodeInfo, id : String, name : String, host : String, port : Int32, leaving : Bool = false, suspended : Bool = false, since : Int64 = 0_i64, journal : Bool = false do
+    #
+    # `version` is that of its program, and `formats` are those that it can use (`Storage::Format`).
+    #
+    # `tls_name` is what its certificate is for, if that isn't its host.
+    record NodeInfo, id : String, name : String, host : String, port : Int32, leaving : Bool = false, suspended : Bool = false, since : Int64 = 0_i64, journal : Bool = false, version : String = VERSION, formats : Range(Int32, Int32) = Storage::Format::ALL, tls_name : String? = nil do
       def self.new_id(name : String) : String
         "#{name}~#{Random::Secure.hex(4)}"
       end
 
       def to_value : Value
-        Hash(String, Value){"name" => @name, "host" => @host, "port" => @port.to_i64, "leaving" => @leaving, "suspended" => @suspended, "since" => @since, "journal" => @journal}
+        Hash(String, Value){"name" => @name, "host" => @host, "port" => @port.to_i64, "leaving" => @leaving, "suspended" => @suspended, "since" => @since, "journal" => @journal, "version" => @version, "formats" => [@formats.begin.to_i64, @formats.end.to_i64] of Value, "tls_name" => @tls_name}
       end
 
       def self.from_value(id : String, value : Value) : NodeInfo
         map = value.as(Hash(String, Value))
-        new(id, map["name"].as(String), map["host"].as(String), map["port"].as(Int64).to_i32, map["leaving"].as(Bool), map["suspended"].as(Bool), map["since"].as(Int64), map["journal"].as(Bool))
+        oldest, newest = map["formats"].as(Array(Value)).map(&.as(Int64).to_i32)
+        new(
+          id, map["name"].as(String), map["host"].as(String), map["port"].as(Int64).to_i32, map["leaving"].as(Bool), map["suspended"].as(Bool),
+          map["since"].as(Int64), map["journal"].as(Bool), map["version"].as(String), oldest..newest, map["tls_name"].as(String?)
+        )
       end
     end
 
@@ -137,6 +147,8 @@ module TaskHive
       getter secret : String
       getter rules : Hash(String, Int32)
       getter indexes : Array(IndexDefinition)
+      # What nodes store and tell each other has to be possible with this format. See `Storage::Format`.
+      property format : Int32
 
       def initialize(
         @slots : Array(Assignment),
@@ -151,6 +163,7 @@ module TaskHive
         @author = "",
         @failover_ms : Int64 = DEFAULT_FAILOVER_MS,
         @proposer = "",
+        @format : Int32 = Storage::Format::CURRENT,
       )
       end
 
@@ -166,7 +179,7 @@ module TaskHive
       def copy : Manifest
         Manifest.new(
           @slots.map(&.dup), @replication_factor, @default_depth, @lease_ttl_ms, @rules.dup, @secret,
-          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer
+          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format
         )
       end
 
@@ -185,6 +198,7 @@ module TaskHive
         rules = Hash(String, Value).new
         @rules.each { |prefix, depth| rules[prefix] = depth.to_i64 }
         Wire::Codec.encode_value(Hash(String, Value){
+          "format"             => @format.to_i64,
           "epoch"              => @epoch,
           "author"             => @author,
           "proposer"           => @proposer,
@@ -236,6 +250,7 @@ module TaskHive
           author: map["author"].as(String),
           failover_ms: map["failover_ms"].as(Int64),
           proposer: map["proposer"].as(String),
+          format: map["format"].as(Int64).to_i32,
         )
       end
 

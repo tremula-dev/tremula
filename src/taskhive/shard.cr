@@ -49,6 +49,11 @@ module TaskHive
     @mutex = Mutex.new(:reentrant)
     @recording = false
     @touch_due = false
+    # What `@heap` and `@access` were last counted as.
+    @bookkeeping = 0_i64
+    # At which size they are searched for what is no longer needed.
+    @heap_check = 64
+    @access_check = 64
     # The nodes from the root to the target of the current write, as far as they exist.
     @trail = Array(Node).new(8)
 
@@ -483,6 +488,7 @@ module TaskHive
           end
           # Expired list elements stay, because removing one would renumber the others.
         end
+        count_bookkeeping
       end
       freed
     end
@@ -494,7 +500,6 @@ module TaskHive
     def flush! : Nil
       @mutex.synchronize do
         clear_data
-        @trail.clear
         @trail << @root
         commit
       end
@@ -516,6 +521,7 @@ module TaskHive
             segments = Paths.parse(key)
             return {segments, time} if live_node(segments, now)
             @access.delete(key)
+            count_bookkeeping
           end
           nil
         in .volatile_ttl?
@@ -524,6 +530,7 @@ module TaskHive
             node = live_node(entry.segments, now)
             return {entry.segments, entry.at} if node && node.expires_at == entry.at
             @heap.pop?
+            count_bookkeeping
             if node && node.queued_at == entry.at
               node.queued_at = nil
               schedule(node, entry.segments)
@@ -532,6 +539,36 @@ module TaskHive
           nil
         end
       end
+    end
+
+    # What could be removed next, at most `count` paths. The data stays as it is, so this can be used
+    # with a copy, too. Nothing else evicts from those, so notes about what is gone have to be
+    # dropped here: they are the oldest ones, and there would soon be nothing else to be found.
+    def victims(count : Int32, now : Time) : Array(Path)
+      found = Array(Path).new
+      @mutex.synchronize do
+        case @budget.policy
+        in .no_eviction?
+        in .all_keys_lru?
+          while (oldest = @access.first_key?) && stored_node(Paths.parse(oldest)).nil?
+            @access.delete(oldest)
+          end
+          @access.each_key do |key|
+            break if found.size >= count
+            segments = Paths.parse(key)
+            found << segments if live_node(segments, now)
+          end
+        in .volatile_ttl?
+          drop_stale_reminders if (first = @heap.peek?) && stored_node(first.segments).nil?
+          @heap.each do |entry|
+            break if found.size >= count
+            node = live_node(entry.segments, now)
+            found << entry.segments if node && node.queued_at == entry.at && node.expires_at
+          end
+        end
+        count_bookkeeping
+      end
+      found
     end
 
     # --- Whole-shard state ---
@@ -565,6 +602,7 @@ module TaskHive
         settle(@root.total_bytes - Node.new_map.own_bytes)
         schedule_all(@root, Path.new)
         yield(@root).each { |key| @access[key] = @clock } if @budget.track_access?
+        count_bookkeeping
       end
     end
 
@@ -957,7 +995,37 @@ module TaskHive
       queued = node.queued_at
       return if queued && queued <= at
       node.queued_at = at
+      drop_stale_reminders if @heap.size >= @heap_check
       @heap.push(at, segments)
+      count_bookkeeping
+    end
+
+    # Reminders of nodes that are gone would otherwise stay until their time has come.
+    private def drop_stale_reminders : Nil
+      @heap.select! do |entry|
+        node = @root.as(Node?)
+        entry.segments.each { |segment| node = node.try { |parent| stored_child(parent, segment) } }
+        node.try(&.queued_at) == entry.at
+      end
+      @heap_check = Math.max(64, @heap.size * 2)
+    end
+
+    # The same for ownership roots that are gone.
+    private def drop_stale_accesses : Nil
+      @access.select! { |key, _| !!Paths.parse(key).reduce(@root.as(Node?)) { |node, segment| node.try { |parent| stored_child(parent, segment) } } }
+      @access_check = Math.max(64, @access.size * 2)
+    end
+
+    # What a reminder and the note of an access take.
+    REMINDER_BYTES = 192_i64
+    ACCESS_BYTES   = 112_i64
+
+    # Counts towards the memory limit, but isn't part of the data.
+    private def count_bookkeeping : Nil
+      bytes = REMINDER_BYTES * @heap.size + ACCESS_BYTES * @access.size
+      return if bytes == @bookkeeping
+      @budget.add(bytes - @bookkeeping)
+      @bookkeeping = bytes
     end
 
     private def schedule_all(node : Node, path : Path) : Nil
@@ -980,17 +1048,22 @@ module TaskHive
 
     private def track_access(owner_key : String?, now : Time) : Nil
       return unless owner_key && @budget.track_access?
-      @access.delete(owner_key)
+      drop_stale_accesses if @access.delete(owner_key).nil? && @access.size >= @access_check
       @access[owner_key] = now
+      count_bookkeeping
     end
 
     private def clear_data : Nil
       @root = Node.new_map(version: @version)
+      # A slot that this node no longer has gets no write that would replace this, and all of the old
+      # data would stay in memory.
+      @trail.clear
       @heap.clear
       @slab.reset!
       @access.clear
       @budget.add(-@used_bytes)
       @used_bytes = 0_i64
+      count_bookkeeping
     end
   end
 end

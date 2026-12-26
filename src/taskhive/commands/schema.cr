@@ -184,7 +184,7 @@ module TaskHive
       define "metrics", path: :forbidden
       define "dbsize", path: :forbidden
       define "flush", path: :forbidden
-      define "save", path: :forbidden
+      define "save", path: :forbidden, opts: {"all" => Kind::Bool}
       define "memory.usage"
       define "memory.stats", path: :forbidden
       define "memory.top", path: :forbidden, opts: {"limit" => Kind::Int}
@@ -197,6 +197,7 @@ module TaskHive
       # Cluster administration
       define "cluster.topology", path: :forbidden
       define "cluster.drain", path: :forbidden, value: :text, value_optional: true
+      define "cluster.upgrade", path: :forbidden
 
       # Between cluster nodes
       define "cluster.scatter", path: :forbidden, value: :array, opts: {

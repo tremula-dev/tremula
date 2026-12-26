@@ -40,10 +40,14 @@ module TaskHive
 
       # Opens the cluster in `storage`, and creates it with `settings` if there is none.
       def self.open(storage : Storage::ObjectStorage, settings : Settings) : Control
+        storage.formats = settings.formats
         loop do
           if manifest = latest(storage)
+            Storage::Format.check(manifest.format, settings.formats, "The cluster")
+            storage.format = manifest.format
             return new(storage, manifest)
           end
+          storage.format = settings.formats.end
           first = Manifest.new(
             slots: Array.new(settings.slots) { Assignment.new },
             replication_factor: settings.replication_factor || 2,
@@ -53,6 +57,7 @@ module TaskHive
             epoch: 1_i64,
             author: Random::Secure.hex(8),
             failover_ms: settings.failover_timeout.total_milliseconds.to_i64,
+            format: storage.format,
           )
           return new(storage, first) if storage.create(name(1_i64), first.encode)
         end
@@ -66,6 +71,21 @@ module TaskHive
           end
         end
         raise Error.new("The cluster manifest disappears while it is being read")
+      end
+
+      # How many failed nodes this one has replaced by others.
+      getter failovers = Failovers.new
+
+      class Failovers
+        @value = Atomic(Int64).new(0_i64)
+
+        def add(count : Int64) : Nil
+          @value.add(count)
+        end
+
+        def value : Int64
+          @value.get
+        end
       end
 
       # Who takes part in decisions. Set by the node that this belongs to.

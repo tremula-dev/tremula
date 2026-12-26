@@ -57,6 +57,18 @@ private class Program
     @process.wait
   end
 
+  def reload : Nil
+    @process.signal(:hup)
+  end
+
+  # Runs commands with `taskhive shell`. Returns whether they worked, and what they printed.
+  def shell(token : String, *commands : String) : {Bool, String}
+    output = IO::Memory.new
+    arguments = ["shell", "--port=#{@port}"] + commands.map { |command| "--execute=#{command}" }.to_a
+    status = Process.run(Program.path, arguments, env: {"TASKHIVE_TOKEN" => token}, output: output, error: output)
+    {status.success?, output.to_s}
+  end
+
   # Freezes the process, as if its machine had stopped, but might come back.
   def freeze(&) : Nil
     @process.signal(:stop)
@@ -284,6 +296,72 @@ describe "The program" do
     end
   end
 
+  it "stops all nodes at once, though nobody can take their slots" do
+    directory = File.tempname("taskhive", "drain")
+    Dir.mkdir(directory)
+    programs = Array.new(3) { Program.new(["--store=file://#{directory}/store", "--drain-on-shutdown"], directory) }
+    begin
+      client = programs[0].client
+      eventually(10.seconds) { client.cluster_topology["nodes"].as(Hash(String, TaskHive::Value)).size == 3 }
+      client.set("k", 1_i64)
+      client.close
+      done = Channel(Bool).new
+      programs.each { |program| spawn { done.send(program.terminate.success?) } }
+      3.times do
+        select
+        when worked = done.receive then worked.should be_true
+        when timeout(10.seconds) then fail("A node doesn't stop")
+        end
+      end
+    ensure
+      programs.each(&.close)
+      FileUtils.rm_rf(directory)
+    end
+  end
+
+  it "reads tokens again after SIGHUP" do
+    file = File.tempname("taskhive", "tokens")
+    File.write(file, "one:app:*=rw")
+    program = Program.new(["--acl-file=#{file}"])
+    begin
+      program.client.close
+      program.shell("one", "set k 1", "get k").should eq({true, "true\n1\n"})
+      File.write(file, "two:app:*=rw")
+      program.reload
+      eventually { program.shell("two", "get k")[0] }
+      worked, output = program.shell("one", "get k")
+      worked.should be_false
+      output.should contain "NOAUTH"
+    ensure
+      program.close
+      File.delete?(file)
+    end
+  end
+
+  it "restores a backup that was made while it ran" do
+    directory = File.tempname("taskhive", "restore")
+    Dir.mkdir(directory)
+    programs = Array(Program).new
+    begin
+      programs << Program.new(["--store=file://#{directory}/one"], directory)
+      client = programs[0].client
+      client.set("k", "before")
+      status, output = Program.run(["backup", "--store=file://#{directory}/one", "--to=file://#{directory}/backups"])
+      {status.success?, output.lines.size}.should eq({true, 1})
+      client.set("k", "after")
+      client.close
+      Program.run(["restore", "--from=file://#{directory}/backups", "--store=file://#{directory}/two", "--slots=16"])[0].success?.should be_true
+      programs << Program.new(["--store=file://#{directory}/two"], directory)
+      client = programs[1].client
+      client.get("k", consistency: "primary").should eq "before"
+      client.cluster_topology["slot_count"].should eq 16
+      client.close
+    ensure
+      programs.each(&.close)
+      FileUtils.rm_rf(directory)
+    end
+  end
+
   it "explains mistakes in its options" do
     {
       ["--store=nonsense"]                                  => "Expected a store URI",
@@ -294,6 +372,14 @@ describe "The program" do
       ["--config=/nonexistent/file.yml"]                    => "nonexistent",
       ["--snapshot=x"]                                      => "Invalid option",
       ["--tls-cert=x"]                                      => "--tls-key",
+      ["--acl-file=/nonexistent/tokens"]                    => "nonexistent",
+      ["--acl=s3cret"]                                      => "Invalid ACL",
+      ["--peer-secret-file=x"]                              => "needs a store",
+      ["--max-request-bytes=1"]                             => "max-request-bytes must be from",
+      ["backup"]                                            => "--to is missing",
+      ["backup", "--to=mem://x", "--store=mem://y"]         => "no cluster in mem://y",
+      ["restore", "--from=mem://x", "--store=mem://y"]      => "There is no backup",
+      ["shell", "--port=1", "-e", "ping"]                   => "onnect",
       ["--journal=/tmp/x"]                                  => "journal needs a store",
       ["--journal-sync"]                                    => "journal-sync needs a journal",
       ["--store=mem://x", "--no-journal", "--journal-sync"] => "journal-sync needs a journal",

@@ -12,6 +12,13 @@ private class MeddlingStore < ObjectStore::MemoryObjectStore
     @on_list.try(&.call(prefix || ""))
     super
   end
+
+  property on_get : Proc(String, Nil)?
+
+  def get_if_exists(key : String) : Bytes?
+    @on_get.try(&.call(key))
+    super
+  end
 end
 
 private def storage : TaskHive::Storage::ObjectStorage
@@ -143,6 +150,39 @@ describe TaskHive::Storage::SlotStore do
     # What had been read before didn't have to be found again.
     nodes.should eq [2, 3, 4]
     recovered.values.map(&.entries.size).should eq [20] * 5
+  end
+
+  it "gives each slot away as soon as it is there, and only once" do
+    memory = MeddlingStore.new
+    store = SlotStore.new(TaskHive::Storage::ObjectStorage.new(memory))
+    20.times do |slot|
+      store.write_segment("n", slot + 1_i64, [section(slot, 1_i64, 0_i64, entries(1_i64, 1..2))])
+      store.write_snapshot(slot, 1_i64, 1_i64, 0_i64, 1_i64, "state")
+    end
+    # The snapshot of one slot is replaced while the others are being read.
+    replace = true
+    memory.on_get = ->(name : String) do
+      if replace && name.starts_with?("snap/000007")
+        replace = false
+        store.write_snapshot(7, 1_i64, 2_i64, 0_i64, 1_i64, "later")
+        memory.delete(name)
+      end
+      nil
+    end
+    given = Hash(Int32, TaskHive::Storage::SlotStore::Recovered).new
+    busy = false
+    store.recover((0...20).to_set) do |slot, recovered|
+      busy.should be_false
+      busy = true
+      Fiber.yield
+      given.has_key?(slot).should be_false
+      given[slot] = recovered
+      busy = false
+    end
+    given.keys.sort!.should eq (0...20).to_a
+    given.delete(7).try(&.state).should eq "later"
+    given.values.map(&.state).uniq!.should eq ["state"]
+    given.values.map(&.entries.size).uniq!.should eq [1]
   end
 
   it "fences off a node, whose next segment fails" do

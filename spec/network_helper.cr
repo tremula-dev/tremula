@@ -88,11 +88,12 @@ class TestLink
 end
 
 class TaskHive::Cluster::PeerPool
-  # Where connections to a node really go to.
-  property detour : Proc(NodeInfo, Int32?)?
+  # Where connections to a node really go to. This is for all of them, because a node connects to others
+  # before anyone has a chance to change something about it.
+  class_property detour : Proc(PeerPool, NodeInfo, Int32?)?
 
   def connect(node : NodeInfo, timeout : Time::Span = CONNECT_TIMEOUT) : Client
-    port = @detour.try(&.call(node))
+    port = PeerPool.detour.try(&.call(self, node))
     # Nobody waits for the reply of the network for longer than for that of a node.
     previous_def(port ? node.copy_with(port: port) : node, timeout)
   end
@@ -104,13 +105,29 @@ class SplitCluster < TestCluster
   @links_mutex = Mutex.new
   # Where each server listens, or did before it was stopped.
   @ports = Hash(TaskHive::Server, Int32).new
+  @pools = Hash(UInt64, TaskHive::Server).new
+
+  def close : Nil
+    super
+    TaskHive::Cluster::PeerPool.detour = nil
+  end
+
+  # Waits until both servers are known. A connection past the link between them couldn't be cut.
+  private def port(pool : TaskHive::Cluster::PeerPool, info : TaskHive::Cluster::NodeInfo) : Int32?
+    100.times do
+      from, to = @links_mutex.synchronize { {@pools[pool.object_id]?, @ports.key_for?(info.port)} }
+      return link(from, to).port if from && to
+      sleep 2.milliseconds
+    end
+    raise IO::Error.new("There is no way to #{info.id} yet")
+  end
 
   def add(auth : TaskHive::Security::AuthManager = TaskHive::Security::AuthManager.new, idle_timeout : Time::Span? = nil, name : String = "n#{@servers.size}") : TaskHive::Server
+    TaskHive::Cluster::PeerPool.detour = ->(pool : TaskHive::Cluster::PeerPool, info : TaskHive::Cluster::NodeInfo) { port(pool, info).as(Int32?) }
     server = super
-    @links_mutex.synchronize { @ports[server] = server.port.not_nil! }
-    node(server).peers.detour = ->(info : TaskHive::Cluster::NodeInfo) do
-      other = @links_mutex.synchronize { @ports.key_for?(info.port) }
-      other.try { |to| link(server, to).port }
+    @links_mutex.synchronize do
+      @ports[server] = server.port.not_nil!
+      @pools[node(server).peers.object_id] = server
     end
     server
   end

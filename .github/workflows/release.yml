@@ -1,0 +1,159 @@
+# Publishes a version when its tag is pushed: git tag v1.2.3 && git push origin v1.2.3
+#
+# - ghcr.io/OWNER/taskhive:1.2.3 (and :1.2, :latest), for x86-64 and ARM
+# - oci://ghcr.io/OWNER/charts/taskhive, version 1.2.3
+# - a GitHub release with programs for Linux that need no libraries
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          grep -qx "version: $version" shard.yml || { echo "::error::shard.yml has another version than $version"; exit 1; }
+          grep -q "\"$version\"" src/taskhive/version.cr || { echo "::error::src/taskhive/version.cr has another version than $version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # Names of images have no capital letters.
+          echo "image=ghcr.io/${OWNER,,}/taskhive" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: [version, ci]
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image
+        id: image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.title=TaskHive
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.licenses=MIT
+          provenance: mode=max
+          sbom: true
+          # Without a tag, until both are there.
+          outputs: type=image,name=${{ needs.version.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+      - name: Program
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p out/digests
+          docker buildx build --file deploy/release.Dockerfile --output type=local,dest=out/program .
+          ./out/program/taskhive --version | grep -F "$VERSION"
+          tar -czf "out/taskhive-$VERSION-linux-$ARCH.tar.gz" -C out/program taskhive -C "$PWD" LICENSE README.md
+          rm -r out/program
+      - name: Digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: touch "out/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      IMAGE: ${{ needs.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          pattern: build-*
+          merge-multiple: true
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Image
+        run: |
+          tags=(--tag "$IMAGE:$VERSION")
+          # Versions such as 1.2.3-rc1 are only for those who ask for them.
+          [[ $VERSION == *-* ]] || tags+=(--tag "$IMAGE:${VERSION%.*}" --tag "$IMAGE:latest")
+          sources=()
+          for digest in out/digests/*; do sources+=("$IMAGE@sha256:$(basename "$digest")"); done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+      - name: Chart
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # In the published one, the image is known.
+          sed -i "s|^  repository: \"\"$|  repository: $IMAGE|" deploy/helm/taskhive/values.yaml
+          grep -qx "  repository: $IMAGE" deploy/helm/taskhive/values.yaml
+          helm package deploy/helm/taskhive --version "$VERSION" --app-version "$VERSION" --destination out
+          helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
+          helm push "out/taskhive-$VERSION.tgz" "oci://${IMAGE%/taskhive}/charts"
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum -- *.tar.gz *.tgz > SHA256SUMS
+          options=(--verify-tag --generate-notes)
+          [[ $VERSION != *-* ]] || options+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "${options[@]}" -- *.tar.gz *.tgz SHA256SUMS

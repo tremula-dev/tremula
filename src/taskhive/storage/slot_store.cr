@@ -64,23 +64,32 @@ module TaskHive
       # means that another node has fenced this one off.
       def write_segment(node : String, number : Int64, sections : Array(Section)) : Bool
         name = segment_name(node, number)
-        bytes = encode_segment(sections, fence: false)
+        segment = encode_segment(sections, fence: false)
         # After an attempt whose reply was lost, it is there already.
-        @storage.create(name, bytes) || @storage.get?(name) == bytes
+        create_segment(name, segment) || @storage.get?(name) == segment.to_slice + Envelope::SIZE
       end
 
-      private def encode_segment(sections : Array(Section), fence : Bool, statement : Value = nil) : Bytes
+      # What comes first can be read without the rest.
+      private def create_segment(name : String, segment : IO::Memory) : Bool
+        @storage.create(name, segment, head: SlotStore.head_size(segment.to_slice + Envelope::SIZE))
+      end
+
+      protected def self.head_size(bytes : Bytes) : Int32
+        IO::ByteFormat::BigEndian.decode(UInt32, bytes[0, 4]).to_i32 + 4
+      end
+
+      private def encode_segment(sections : Array(Section), fence : Bool, statement : Value = nil) : IO::Memory
         header = sections.map do |section|
           ([section.slot.to_i64, section.term, section.base, section.first, section.last] of Value).as(Value)
         end
         head = Wire::Codec.encode_value(([header, fence, statement] of Value).as(Value))
         body = sections.map { |section| section.entries.map(&.to_value.as(Value)).as(Value) }
 
-        io = IO::Memory.new
+        io = Envelope.buffer(1024 + sections.sum { |section| 64 + section.entries.sum(&.bytes) })
         io.write_bytes(head.size.to_u32, IO::ByteFormat::BigEndian)
         io.write(head)
         Wire::Codec.encode_value(body, io)
-        io.to_slice
+        io
       end
 
       private def segment_name(node : String, number : Int64) : String
@@ -97,13 +106,14 @@ module TaskHive
       # stored. Returns false if the node was fenced off before that.
       def write_withdrawal(node : String, number : Int64, statement : Value) : Bool
         name = segment_name(node, number)
-        bytes = encode_segment(Array(Section).new, fence: false, statement: statement)
-        @storage.create(name, bytes) || @storage.get?(name) == bytes
+        segment = encode_segment(Array(Section).new, fence: false, statement: statement)
+        create_segment(name, segment) || @storage.get?(name) == segment.to_slice + Envelope::SIZE
       end
 
-      # The most that is put in one object.
-      MAX_PACK_BYTES = 16 * 1024 * 1024
-      PACK_PARALLEL  = 8
+      # The most that is put in one object. All of it is in memory several times while that is made, and
+      # large buffers make the heap of the garbage collector grow for good.
+      MAX_PACK_BYTES = 4 * 1024 * 1024
+      PACK_PARALLEL  = 4
 
       # Puts the segments of a node after the given number together, so that there aren't too many
       # objects to read for whoever loads its slots. The latest one has to stay, because its number
@@ -119,7 +129,13 @@ module TaskHive
           loaded = Hash(String, Bytes?).new
           mutex = Mutex.new
           each_parallel(some) do |name|
-            bytes = @storage.get?(name)
+            bytes = begin
+              @storage.get?(name)
+            rescue ex : DamagedError
+              # It stays as it is.
+              Log.error { ex.message }
+              nil
+            end
             mutex.synchronize { loaded[name] = bytes }
           end
           some.each do |name|
@@ -145,7 +161,7 @@ module TaskHive
       private def write_pack(node : String, names : Array(String), sections : Array(Section)) : Nil
         return if names.size < 2
         # If it exists, this was interrupted the last time, and it has at least the same.
-        @storage.create("#{PACKS}#{node}/#{names.first.rpartition('/')[2]}-#{names.last.rpartition('/')[2]}", encode_segment(merge(sections), fence: false))
+        create_segment("#{PACKS}#{node}/#{names.first.rpartition('/')[2]}-#{names.last.rpartition('/')[2]}", encode_segment(merge(sections), fence: false))
         # Whoever doesn't find these any more finds the pack.
         @storage.delete(names)
       end
@@ -189,8 +205,7 @@ module TaskHive
         # Those who have read it before this one may have fenced off the node.
         while number > 0
           bytes = @storage.get?(segment_name(node, number)) || return nil
-          size = IO::ByteFormat::BigEndian.decode(UInt32, bytes[0, 4]).to_i32
-          sections, fence, statement = Wire::Codec.decode_value(bytes[4, size]).as(Array(Value))
+          sections, fence, statement = Wire::Codec.decode_value(bytes[4...SlotStore.head_size(bytes)]).as(Array(Value))
           return statement if statement
           return nil unless fence == true && sections.as(Array(Value)).empty?
           number -= 1
@@ -201,20 +216,39 @@ module TaskHive
       # there already or fails. Nothing is confirmed by the object store after this that
       # `recover` wouldn't find.
       def fence(node : String) : Nil
-        bytes = encode_segment(Array(Section).new, fence: true)
-        until @storage.create(segment_name(node, last_segment(node) + 1), bytes)
+        segment = encode_segment(Array(Section).new, fence: true)
+        until create_segment(segment_name(node, last_segment(node) + 1), segment)
         end
       end
 
-      def write_snapshot(slot : Int32, term : Int64, seq : Int64, base : Int64, last_term : Int64, state : Value) : Nil
+      # With `repair`, one that exists already is checked, and written again if it is damaged.
+      # `size` is how large it will probably be. Returns how large it was.
+      def write_snapshot(slot : Int32, term : Int64, seq : Int64, base : Int64, last_term : Int64, state : Value, repair : Bool = false, size : Int = 1024) : Int32
+        name = Snapshot.name(slot, term, seq, base)
+        snapshot = Envelope.buffer(size)
+        Wire::Codec.encode_value([last_term, state] of Value, snapshot)
         # It may exist from an attempt that seemed to fail, and has the same content then.
-        @storage.create(Snapshot.name(slot, term, seq, base), Wire::Codec.encode_value([last_term, state] of Value))
+        unless @storage.create(name, snapshot) || !repair
+          replace_damaged(name, snapshot)
+        end
+        snapshot.size
       end
 
-      protected def self.decode_header(bytes : Bytes) : {Array(SectionHeader), Int32}?
-        return nil if bytes.size < 4
-        size = IO::ByteFormat::BigEndian.decode(UInt32, bytes[0, 4]).to_i32 + 4
-        return nil if bytes.size < size
+      private def replace_damaged(name : String, snapshot : IO::Memory) : Nil
+        @storage.get?(name)
+      rescue ex : DamagedError
+        Log.warn { "Replacing #{name}: #{ex.message}" }
+        @storage.replace(name, snapshot)
+      end
+
+      # Everything that has writes since the snapshots.
+      def write_names : Set(String)
+        @storage.list(SEGMENTS).concat(@storage.list(PACKS)).to_set
+      end
+
+      # What a segment has, and where that begins.
+      protected def self.decode_segment(bytes : Bytes) : {Array(SectionHeader), Int32}
+        size = head_size(bytes)
         raw = Wire::Codec.decode_value(bytes[4...size]).as(Array(Value))[0]
         headers = raw.as(Array(Value)).map do |item|
           slot, term, base, first, last = item.as(Array(Value)).map(&.as(Int64))
@@ -235,6 +269,8 @@ module TaskHive
       private class Found
         # The segments that have been read.
         getter names = Set(String).new
+        # The slots of which something is damaged, and what.
+        getter damaged = Hash(Int32, String).new
         getter bases = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new }
         # The first entry that the primary of each term stored.
         getter firsts = Hash(Int32, Hash(Int64, Int64)).new { |hash, slot| hash[slot] = Hash(Int64, Int64).new(Int64::MAX) }
@@ -246,6 +282,15 @@ module TaskHive
 
         def synchronize(& : -> T) : T forall T
           @mutex.synchronize { yield }
+        end
+
+        # Notes that a segment is damaged. `headers` is what it has, if at least that is known.
+        def damaged(name : String, message : String, headers : Array(SectionHeader)?) : Nil
+          synchronize do
+            @names << name
+            affected = headers ? headers.map(&.slot) : @slots
+            affected.each { |slot| @damaged[slot] ||= message if @slots.includes?(slot) }
+          end
         end
 
         def add(name : String, sections : Array(Section)) : Nil
@@ -262,11 +307,21 @@ module TaskHive
         end
       end
 
-      # Finds the latest confirmed state of the given slots.
+      # Finds the latest confirmed state of the given slots. Those of which something is damaged are
+      # missing in the result: it could lack confirmed writes, or be wrong.
       def recover(slots : Set(Int32)) : Hash(Int32, Recovered)
+        result = Hash(Int32, Recovered).new
+        recover(slots) { |slot, recovered| result[slot] = recovered }
+        result
+      end
+
+      # Yields each slot as soon as it is there, one at a time and in no particular order, so that not
+      # all of them have to be in memory at once.
+      def recover(slots : Set(Int32), &block : Int32, Recovered -> Nil) : Nil
         found = Found.new(slots)
+        remaining = slots.dup
         10.times do
-          return try_recover(slots, found)
+          return try_recover(remaining, found, block)
         rescue Outdated
           # Something was replaced while this was reading it. What has been read doesn't have to be read
           # again, so this doesn't take as long the next time.
@@ -274,7 +329,8 @@ module TaskHive
         raise Error.new("The object store changes too quickly to recover from it")
       end
 
-      private def try_recover(slots : Set(Int32), found : Found) : Hash(Int32, Recovered)
+      # Removes those that it has yielded from `slots`.
+      private def try_recover(slots : Set(Int32), found : Found, block : Int32, Recovered -> Nil) : Nil
         # In this order, whatever is missing from the segments is in a pack or a snapshot that is seen.
         segment_names = @storage.list(SEGMENTS)
         segment_names.concat(@storage.list(PACKS))
@@ -292,20 +348,32 @@ module TaskHive
           else
             missing.set(true)
           end
+        rescue ex : DamagedError
+          headers = begin
+            read_header(name)
+          rescue DamagedError
+            nil
+          end
+          found.damaged(name, ex.message.to_s, headers)
         end
         raise Outdated.new if missing.get
 
-        result = Hash(Int32, Recovered).new
+        turn = Mutex.new
         each_parallel(slots.to_a) do |slot|
+          next if found.synchronize { found.damaged.has_key?(slot) }
           known, first, saved, entries = found.synchronize { {found.bases[slot], found.firsts[slot], snapshots[slot], found.entries[slot]} }
           recovered = assemble(slot, known, first, saved, entries)
-          found.synchronize { result[slot] = recovered }
+          turn.synchronize do
+            block.call(slot, recovered)
+            slots.delete(slot)
+          end
+          found.synchronize { found.entries.delete(slot) }
+        rescue ex : DamagedError
+          found.synchronize { found.damaged[slot] = ex.message.to_s }
         end
-        result
-      end
-
-      protected def self.decode_segment(bytes : Bytes) : {Array(SectionHeader), Int32}
-        decode_header(bytes) || raise Error.new("A log segment is truncated")
+        found.damaged.group_by(&.[1]).each do |message, list|
+          Log.error { "Can't load slots #{list.map(&.[0]).sort!.join(", ")}: #{message}" }
+        end
       end
 
       private def assemble(slot : Int32, bases : Hash(Int64, Int64), firsts : Hash(Int64, Int64), snapshots : Array(Snapshot), entries : StoredEntries) : Recovered
@@ -343,12 +411,18 @@ module TaskHive
       # --- Garbage collection ---
 
       @headers = Hash(String, Array(SectionHeader)).new
+      @collecting = Mutex.new
 
       # Deletes what newer snapshots have replaced. A snapshot only counts if it is of the
       # current term of its slot, because then every later primary will know about it. The
       # block returns the terms, and has to look them up when it is called. The latest segment
-      # of the nodes in `alive` stays, because its number still matters.
-      def collect_garbage(alive : Enumerable(String), & : -> Array(Int64)) : Int32
+      # of the nodes in `alive` stays, because its number still matters. If something is so damaged that
+      # nobody knows what it was, it is only deleted if it is `covered` by the snapshots.
+      def collect_garbage(alive : Enumerable(String), covered : Set(String) = Set(String).new, & : -> Array(Int64)) : Int32
+        @collecting.synchronize { collect(alive, covered) { yield } }
+      end
+
+      private def collect(alive : Enumerable(String), covered : Set(String), & : -> Array(Int64)) : Int32
         snapshots = @storage.list(SNAPSHOTS).compact_map { |name| Snapshot.parse(name) }
         segments = @storage.list(SEGMENTS)
         names = segments + @storage.list(PACKS)
@@ -356,9 +430,17 @@ module TaskHive
         @headers.select! { |name, _| names_set.includes?(name) }
         mutex = Mutex.new
         unknown = names.reject { |name| @headers.has_key?(name) }
+        unreadable = Array(String).new
         each_parallel(unknown) do |name|
           headers = read_header(name)
           mutex.synchronize { @headers[name] = headers } if headers
+        rescue ex : DamagedError
+          if covered.includes?(name)
+            mutex.synchronize { unreadable << name }
+          else
+            # Nobody knows if it is still needed.
+            Log.error { ex.message }
+          end
         end
 
         terms = yield
@@ -381,17 +463,13 @@ module TaskHive
           end
           garbage << name if replaced && !latest.includes?(name)
         end
+        garbage.concat(unreadable.reject { |name| latest.includes?(name) })
         @storage.delete(garbage)
         garbage.size
       end
 
       private def read_header(name : String) : Array(SectionHeader)?
-        head = @storage.head?(name, HEAD_BYTES) || return nil
-        if decoded = SlotStore.decode_header(head)
-          return decoded[0]
-        end
-        bytes = @storage.get?(name) || return nil
-        SlotStore.decode_segment(bytes)[0]
+        @storage.head?(name, HEAD_BYTES).try { |head| SlotStore.decode_segment(head)[0] }
       end
 
       # Runs the block for several items at a time. Raises the first error.

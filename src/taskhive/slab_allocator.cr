@@ -10,6 +10,12 @@ module TaskHive
     def initialize(@ptr : Pointer(UInt8), @len : UInt32, @size_class : UInt8, @is_string : Bool)
     end
 
+    # The memory taken for it.
+    def reserved_bytes : Int64
+      return 0_i64 if @len == 0
+      @size_class == SlabAllocator::LARGE_CLASS ? @len.to_i64 + SlabAllocator::LARGE_OVERHEAD : SlabAllocator::SIZE_CLASSES[@size_class].to_i64
+    end
+
     @[AlwaysInline]
     def to_bytes_view : Bytes
       @len > 0 ? Bytes.new(@ptr, @len.to_i32) : Bytes.empty
@@ -25,25 +31,32 @@ module TaskHive
   end
 
   # Memcached-style per-shard off-heap slab allocator backed by `LibC.malloc` slabs and
-  # intrusive O(1) free lists (zero GC allocations for free-list nodes). The slabs of a
-  # size class double from a few slots up to 1 MiB, since a node has hundreds of shards
-  # and most of them may hold very little.
+  # intrusive O(1) free lists (zero GC allocations for free-list nodes). A new slab of
+  # a size class has a quarter of the slots that there are, up to 256 KiB, since a node has
+  # hundreds of shards, and what is unused in each of them adds up. Slots of a new slab aren't touched before they
+  # are needed, so that the system doesn't have to provide the memory earlier.
   #
   # Owned exclusively by a single Shard (synchronized under the shard's mutex),
   # eliminating cross-thread allocator lock contention and keeping cached String/Bytes
   # payloads completely invisible to Boehm GC mark-sweep pauses.
   class SlabAllocator
-    MAX_SLAB_BYTES = 1024 * 1024
-    FIRST_SLOTS    = 8
-    SIZE_CLASSES   = StaticArray[32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
-    NUM_CLASSES    =      9
+    MAX_SLAB_BYTES = 256 * 1024
+    MIN_SLOTS      = 4
+    SIZE_CLASSES   = StaticArray[32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192]
+    NUM_CLASSES    =     17
     LARGE_CLASS    = 255_u8
+    # What a large payload takes besides itself, for malloc and for finding it again.
+    LARGE_OVERHEAD = 48_i64
 
     getter live_bytes : Int64 = 0_i64
     getter slab_count : Int32 = 0
 
     @free_heads = StaticArray(Pointer(UInt8), NUM_CLASSES).new(Pointer(UInt8).null)
-    @next_slots = StaticArray(Int32, NUM_CLASSES).new(FIRST_SLOTS)
+    # How many slots the slabs of each class have together.
+    @slots = StaticArray(Int32, NUM_CLASSES).new(0)
+    # The part of the newest slab of each class that hasn't been used yet.
+    @fresh = StaticArray(Pointer(UInt8), NUM_CLASSES).new(Pointer(UInt8).null)
+    @fresh_slots = StaticArray(Int32, NUM_CLASSES).new(0)
     @slabs = Array(Pointer(UInt8)).new
     @large_allocs = Set(Pointer(UInt8)).new
 
@@ -96,7 +109,8 @@ module TaskHive
       @large_allocs.clear
       NUM_CLASSES.times do |i|
         @free_heads[i] = Pointer(UInt8).null
-        @next_slots[i] = FIRST_SLOTS
+        @slots[i] = 0
+        @fresh_slots[i] = 0
       end
       @live_bytes = 0_i64
       @slab_count = 0
@@ -115,32 +129,29 @@ module TaskHive
 
     private def pop_slot(sc : UInt8) : Pointer(UInt8)
       head = @free_heads[sc]
-      if head.null?
-        allocate_slab!(sc)
-        head = @free_heads[sc]
+      unless head.null?
+        @free_heads[sc] = head.as(Pointer(Pointer(UInt8))).value
+        @live_bytes += SIZE_CLASSES[sc].to_i64
+        return head
       end
-      @free_heads[sc] = head.as(Pointer(Pointer(UInt8))).value
+      allocate_slab!(sc) if @fresh_slots[sc] == 0
+      slot = @fresh[sc]
+      @fresh[sc] = slot + SIZE_CLASSES[sc]
+      @fresh_slots[sc] -= 1
       @live_bytes += SIZE_CLASSES[sc].to_i64
-      head
+      slot
     end
 
     private def allocate_slab!(sc : UInt8) : Nil
       slot_size = SIZE_CLASSES[sc]
-      num_slots = @next_slots[sc]
-      @next_slots[sc] = Math.min(num_slots * 2, MAX_SLAB_BYTES // slot_size)
+      num_slots = (@slots[sc] // 4).clamp(MIN_SLOTS, MAX_SLAB_BYTES // slot_size)
       raw = LibC.malloc((num_slots * slot_size).to_u64).as(Pointer(UInt8))
       raise "Out of off-heap slab memory" if raw.null?
+      @slots[sc] += num_slots
       @slabs << raw
       @slab_count += 1
-
-      # Carve slab into fixed-size slots linked via intrusive next pointers
-      head = @free_heads[sc]
-      (num_slots - 1).downto(0) do |i|
-        slot_ptr = raw + (i * slot_size)
-        slot_ptr.as(Pointer(Pointer(UInt8))).value = head
-        head = slot_ptr
-      end
-      @free_heads[sc] = head
+      @fresh[sc] = raw
+      @fresh_slots[sc] = num_slots
     end
   end
 end

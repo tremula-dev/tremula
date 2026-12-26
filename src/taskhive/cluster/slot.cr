@@ -107,6 +107,7 @@ module TaskHive
       # The object store has a snapshot of this term, up to here.
       getter snapshot : Int64? = nil
       getter snapshot_at = 0_i64
+      property snapshot_bytes = 1024
       # Whether the object store lacks entries that are no longer in the log.
       getter? snapshot_needed = false
       # Whether the object store knows about this term.
@@ -849,7 +850,8 @@ module TaskHive
         synchronize do
           return if @role.none? || @role.loading?
           safe = @settled
-          unless force
+          # A former primary doesn't have to care about its replicas of then.
+          if @role.primary? && !force
             @acked.each_value { |seq| safe = Math.min(safe, seq) }
             @held.each_value { |seq| safe = Math.min(safe, seq) }
           end

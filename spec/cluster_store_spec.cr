@@ -110,6 +110,8 @@ describe "The object store" do
       client.set("a", 1_i64)
       cluster.without_store do
         took { expect_raises(TaskHive::ClientError, /NOSTORE.*may still take effect/) { client.incr("a") } }.should be < 2.5.seconds
+        # Each node finds out by itself.
+        eventually { cluster.servers.all? { |server| cluster.node(server).control.outage >= 500 } }
         # From then on, nobody has to wait to find out.
         20.times do |i|
           took { expect_raises(TaskHive::ClientError, /NOSTORE/) { client.incr("b#{i}") } }.should be < 1.second

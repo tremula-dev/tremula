@@ -115,11 +115,13 @@ module TaskHive
     @closed = false
     @close_reason : String? = nil
 
+    # `tls_name` is what the certificate of the server has to be for, if that isn't `host`.
     def self.new(
       host : String = "127.0.0.1",
       port : Int32 = Server::DEFAULT_PORT,
       tls : Bool | OpenSSL::SSL::Context::Client = false,
       connect_timeout : Time::Span? = nil,
+      tls_name : String? = nil,
     )
       socket = TCPSocket.new(host, port, connect_timeout: connect_timeout)
       socket.sync = false
@@ -128,7 +130,7 @@ module TaskHive
       # The handshake must not take forever either.
       socket.read_timeout = connect_timeout
       context = tls.is_a?(OpenSSL::SSL::Context::Client) ? tls : OpenSSL::SSL::Context::Client.new
-      encrypted = TLSSocket.client(socket, context, host)
+      encrypted = TLSSocket.client(socket, context, tls_name || host)
       socket.read_timeout = nil
       new(encrypted)
     end
@@ -299,6 +301,11 @@ module TaskHive
     # to. `cluster_topology` shows how far it has got.
     def cluster_drain(node : String? = nil) : Hash(String, Value)
       call("cluster.drain", value: node).as(Hash(String, Value))
+    end
+
+    # Lets the cluster use the newest format that all its nodes know, after an upgrade of all of them.
+    def cluster_upgrade : Hash(String, Value)
+      call("cluster.upgrade").as(Hash(String, Value))
     end
 
     # --- Core Convenience API ---
@@ -577,8 +584,10 @@ module TaskHive
       call("flush").as(Bool)
     end
 
-    def save : Int64
-      call("save").as(Int64)
+    # Has complete copies of the slots written to the object store, except where nothing has changed.
+    # With `all`, also there, and what is damaged is replaced.
+    def save(all : Bool = false) : Int64
+      call("save", opts: all ? Hash(String, Value){"all" => true} : nil).as(Int64)
     end
 
     # Finds `count` consecutive ids that nothing is using and yields the first one to
