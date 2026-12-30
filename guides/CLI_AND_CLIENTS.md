@@ -65,6 +65,17 @@ Run `tremula [options]` to start a standalone cache or a cluster node. Options c
 | `--write-timeout=MS` | `write_timeout_ms` | `15_000` | `100..86_400_000` | Maximum time a write waits for confirmation before failing with `TIMEOUT`. |
 | `--drain-on-shutdown` | `drain_on_shutdown` | `false` | bool | On `SIGTERM`/`SIGINT`, drain slots to peers (up to 120s, interruptible by a second signal) before closing. |
 
+### Objects with behaviour (prototype)
+
+All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.md).
+
+| Flag | YAML key | Default | Type | Description |
+|---|---|---|---|---|
+| `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component for the objects that match, e.g. `sales.*=flash_sale.wasm`. Repeatable. Needs `--store`. |
+| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call may take. |
+| `--object-time=MS` | `object_time_ms` | `50` | int | Milliseconds that it may take. |
+| `--object-isolation` | `object_isolation` | `false` | bool | A fresh memory for each call, which takes about 1 ms more. |
+
 ### Security and TLS
 
 | CLI Flag | YAML Key | Default | Description |
@@ -226,12 +237,12 @@ Enabled via `--admin-port` (and `--admin-host`, default `127.0.0.1`). The admin 
 One token rule per line (blank lines and `#` comments ignored):
 
 ```text
-TOKEN:NAME:PREFIX=rwsa,PREFIX2=r
+TOKEN:NAME:PREFIX=rwcsa,PREFIX2=r
 sha256:<64-hex-sha256>:NAME:PREFIX=rws
 ```
 
 - **Prefix matching:** `*` or `.` matches every path. Otherwise `PREFIX` matches `PREFIX`, `PREFIX.<rest>`, and `PREFIX[<rest>`.
-- **Permissions:** `r` (read), `w` (write), `s` (subscribe), `a` (admin — also implies all permissions on matched paths).
+- **Permissions:** `r` (read), `w` (write), `c` (call methods of objects), `s` (subscribe), `a` (admin — also implies all permissions on matched paths).
 - **Safe defaults:** Tremula refuses to bind non-loopback addresses without `--acl-file`/`--acl` unless `--allow-unauthenticated` is explicitly passed.
 - **Unauthenticated limits:** Before authentication, frames are capped at 64 KiB, connections must authenticate within an absolute 10-second deadline (`HANDSHAKE_TIMEOUT`), at most 64 concurrent unauthenticated connections per IP are allowed, and failed `auth` attempts are rate-limited per IP.
 

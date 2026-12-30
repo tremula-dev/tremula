@@ -47,17 +47,18 @@ All data operations (every batchable operation plus `batch`, `children`, `flush`
 
 ### ACL permissions
 
-When authentication is enabled (`--acl-file` / `--acl`), every operation requires one of four prefix-scoped permissions on every path it touches (including `sources`, batch operations, and batch guards):
+When authentication is enabled (`--acl-file` / `--acl`), every operation requires one of five prefix-scoped permissions on every path it touches (including `sources`, batch operations, and batch guards):
 - **Public (no auth required):** `ping`, `hello`, `auth`
 - **Auth only (any valid token):** `unsubscribe`, `path.prepare`
 - **Read (`r`):** read-only data operations, `index.list`, `index.query`, `info`, `metrics`, `dbsize`, `memory.*`, `shard.rules`, `shard.route`, `shard.stats`
 - **Write (`w`):** all mutating data operations, `batch`, `lease.*`, `stream.group.*` writes
+- **Call (`c`):** `call`. `w` doesn't include it, nor the other way round
 - **Subscribe (`s`):** `stream.follow`, `watch`, `live_query`
 - **Admin (`a`):** `flush`, `save`, `shard.set_depth`, `shard.del_depth`, `index.create`, `index.drop`, `cluster.topology`, `cluster.drain`, `cluster.upgrade` (cluster admin commands require `a` on `*`)
 
 ### Batchability
 
-Every operation marked **Batchable: yes** can execute inside a `batch` transaction. Operations marked **Batchable: no** (`children`, `batch`, subscriptions, secondary indexes, connection/server/sharding/cluster commands) are rejected inside a batch with `BADREQUEST`.
+Every operation marked **Batchable: yes** can execute inside a `batch` transaction. Operations marked **Batchable: no** (`children`, `batch`, `call`, subscriptions, secondary indexes, connection/server/sharding/cluster commands) are rejected inside a batch with `BADREQUEST`.
 
 ---
 
@@ -159,6 +160,12 @@ Returns the effective remaining lifetime in milliseconds at `path` (minimum acro
 ---
 
 ## Atomic Batches and Guards
+
+### `call`
+Runs a method of an object, which is a component of the server. See [Objects with Behaviour](OBJECTS.md).
+- **Path:** required, `<object>.<method>` | **Value:** `map?` (arguments) | **Options:** common only | **ACL:** `c` on `<object>.<method>` | **Batchable:** no
+- **Returns:** whatever the method answers.
+- **Notes:** Everything that the method changes is applied together, or nothing at all. Unlike other writes, the default consistency is `durable` whatever `--write-consistency` says. With a `write_id`, a repeated call returns the first answer without running again.
 
 ### `batch`
 Executes an array of operations atomically under a single slot's lock. If any guard fails, nothing runs; if any operation fails, every prior mutation in the batch is rolled back (including versions, expiry schedules, and secondary indexes) and no watch events are emitted.
@@ -711,12 +718,16 @@ Advances the cluster's active storage/wire format to the highest format supporte
 | `UNKNOWNPLAN` | Prepared path handle (`"PH"`) is unknown or was evicted on this connection | Stays open |
 | `WRONGTYPE` | Existing value at path is incompatible with the operation | Stays open |
 | `NOAUTH` | Missing or invalid authentication token | Stays open (closed after 10s without auth) |
-| `NOPERM` | Token lacks required `r`/`w`/`s`/`a` permission on one or more accessed paths | Stays open |
+| `NOPERM` | Token lacks required `r`/`w`/`c`/`s`/`a` permission on one or more accessed paths | Stays open |
 | `OOM` | Memory limit reached and nothing can be evicted | Stays open |
 | `CROSSSLOT` | Paths in one `batch`, `hll.merge`, or `bit.op` belong to different slots | Stays open |
 | `BUSYGROUP` | Consumer group already exists | Stays open |
 | `NOGROUP` | Consumer group does not exist | Stays open |
 | `TRYAGAIN` | No primary currently available for the slot, or node is shutting down | Stays open |
+| `REFUSED` | The method of an object returned an error. The message starts with its code, e.g. `sold-out: only 0 left`. Nothing has changed | Stays open |
+| `FAILED` | The class of an object failed or took too much time, memory, or instructions. Nothing has changed | Stays open |
+| `NOCLASS` | The node has no class for this object | Stays open |
+| `OVERDUE` | Something in the object has expired, but its class couldn't deal with that yet. It is tried again | Stays open |
 | `NOSTORE` | Object store unreachable for a write that requires durability | Stays open |
 | `TIMEOUT` | Write could not be confirmed within `--write-timeout` | Stays open |
 | `NOREPLICAS` | `replicated` write sent to a standalone server | Stays open |
