@@ -1,113 +1,128 @@
 # Gates
 
-This is a prototype, like [objects](OBJECTS.md). A *gate* is attached to a path pattern and decides about everything that matches:
+This is a prototype, like [objects](OBJECTS.md). A *gate* is a plugin of yours that is attached to a path pattern and decides about everything
+that matches:
 
 - **`check-change`** sees what a write has made of an object, and refuses it if that isn't valid.
 - **`authorize`** decides whether a caller may read or write an object, given what is in it.
 
+A gate is a WebAssembly component, like a class with methods, and one component can be both. Tremula tells it what has
+changed and lets it look at the object before and after. What is valid, and how that is found out, is up to the plugin alone. Tremula knows no
+schema language.
+
 Gates only restrict. [ACLs](CLI_AND_CLIENTS.md) come first, and a gate can't allow anything that they don't.
 
-A gate is a WebAssembly component, like a class with methods, and one component can be both. Two kinds are built in, so
-most rules need no code: schemas, and paths that only methods may change.
+## A gate for orders
 
-## Schemas
+An order has a customer, lines, and a total. The rules:
 
-```json
-{
-  "type": "object",
-  "required": ["state", "total"],
-  "additionalProperties": false,
-  "properties": {
-    "state": {"enum": ["new", "paid", "sent"]},
-    "total": {"type": "integer", "minimum": 0},
-    "email": {"type": "string", "maxLength": 200, "pattern": "^[^@ ]+@[^@ ]+$"},
-    "lines": {"type": "object", "additionalProperties": {"$ref": "#/$defs/line"}}
-  },
-  "$defs": {
-    "line": {"type": "object", "required": ["sku"], "properties": {"sku": {"type": "string"}, "count": {"type": "integer", "minimum": 1}}}
-  }
-}
-```
+- It has these fields with the right types, and no others.
+- The total is the sum of its lines.
+- It goes from `new` to `paid` to `sent`. Once it is paid, only its note and state can change.
+- No field may expire alone, and a paid order can neither be deleted nor expire.
 
-```text
-tremula --store=... --schema='orders.*=order.json'
-```
-
-```text
-> set orders.7 {"state": "new", "total": 100}
-true
-> incr orders.7.total -200
-REFUSED range: total must be at least 0 (gate order of orders.7)
-> del orders.7.state
-REFUSED required: state can't be missing (gate order of orders.7)
-```
-
-It is a part of JSON Schema. A keyword that isn't supported keeps the server from starting, so that nobody relies on it:
-
-| For | Keywords |
-|---|---|
-| anything | `type`, `enum` and `const` with texts, numbers, and truth values, `$ref` within the file |
-| objects | `properties`, `required`, `additionalProperties`, `patternProperties`, `minProperties`, `maxProperties` |
-| arrays | `items`, `minItems`, `maxItems`, `uniqueItems` |
-| numbers | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
-| text | `minLength`, `maxLength`, `pattern` |
-| only notes | `$schema`, `$id`, `$comment`, `$defs`, `definitions`, `title`, `description`, `examples`, `default` |
-
-Differences:
-
-- `x-type` instead of `type` names a type of Tremula: `set`, `stream`, `zset`, `ts`, `bloom`, `hll`, `bytes`, `timestamp`, or
-  `map`, `list`, `string`, `integer`, `float`, `boolean`. `minItems` and `maxItems` also work for `set`, `stream`,
-  `zset`, and `ts`, and `items` and `uniqueItems` for `set`. `type: array` is a list and nothing else.
-- `integer` means that it is stored as an integer. `5.0` isn't one.
-- A key that is in `properties` must not match one of `patternProperties`, and no key may match two of those.
-- `pattern` has no look-around and no back references, so it takes no longer for texts that are made to slow it down.
-- `null` in `type` is ignored. There is no null in Tremula, but a field can be missing.
-- If a key isn't plain, such as `"my log"`, some types can't be told apart: a stream or a Bloom filter from an object, a sorted
-  set or a time series from an array, and a HyperLogLog from an integer.
-
-Only what has been written to is checked, along with whether a required field is gone. So a write to a large object
-costs as much as one to a small one. Lists are always checked as a whole, which takes about 0.1 µs for each item, so long
-lists are better kept as maps or streams, or without `items`. With the default limits, about 20,000 items are possible.
-
-## Only methods
-
-```text
-tremula --store=... --methods-only='sales.*' --object-class='sales.*=flash_sale.wasm'
-```
-
-Then everything except `call` is refused for these objects, including writes above them that would change them.
-
-## Writing a gate
+Only the first of these is about the form of the data. The others depend on several fields, or on what was there before.
+[order](../examples/objects/order/src/lib.rs) has all of it in one file. In Rust, types take care of the form:
 
 ```rust
-wit_bindgen::generate!({ path: "wit", world: "both-gates" });
+wit_bindgen::generate!({ path: "wit", world: "gate" });
 
-use exports::tremula::object::{access_gate, change_gate, setup};
-use tremula::object::{before, context, tree, types::{Error, Value}};
-
-struct Gate;
-export!(Gate);
-
-impl setup::Guest for Gate {
-    fn configure(_settings: Vec<u8>) -> Result<(), String> { Ok(()) }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Order<'a> {
+    customer: &'a str,
+    state: &'a str,
+    total: u64,
+    #[serde(borrow)]
+    lines: BTreeMap<&'a str, Line<'a>>,
+    note: Option<&'a str>,
 }
+```
 
-impl change_gate::Guest for Gate {
-    /// An order goes from new to paid to sent, and is never deleted.
-    fn check_change(_change: change_gate::Change) -> Result<(), Error> {
-        let (old, new) = (text(before::get("state")?), text(tree::get("state")?));
-        match (old.as_deref(), new.as_deref()) {
-            (None, Some("new")) | (Some("new"), Some("paid")) | (Some("paid"), Some("sent")) => Ok(()),
-            (old, new) if old == new => Ok(()),
-            _ => Err(Error { code: "transition".into(), message: "that can't be the next state".into() }),
+And the rest is code. This is the part for the total, slightly shortened:
+
+```rust
+impl Guest for Gate {
+    fn check_change(change: Change) -> Result<(), Error> {
+        let value = tree::get("")?;             // the order with the change
+        let order = read(&value)?;              // CBOR, by any library
+        let sum: u64 = order.lines.values().map(|line| line.price * line.count).sum();
+        if sum != order.total {
+            return refuse("total", format!("total is {}, but the lines add up to {sum}", order.total));
         }
+        check_step(state_of(before::get("state")?), state_of(tree::get("state")?))
     }
 }
+```
 
-fn text(value: Value) -> Option<String> {
-    if let Value::Text(text) = value { Some(text) } else { None }
-}
+```text
+cargo build --release --target wasm32-wasip2
+tremula --store=... --shard-depth=orders=2 --object-class='orders.*=order.wasm'
+```
 
+```text
+> set orders.7 {"customer": "ann", "state": "new", "total": 20, "lines": {"a": {"sku": "tea", "count": 2, "price": 10}}}
+true
+> incr orders.7.lines.a.count
+REFUSED total: total is 20, but the lines add up to 30 (gate order of orders.7)
+> set orders.7.state sent
+REFUSED step: an order goes from new to paid to sent (gate order of orders.7)
+```
+
+What belongs together has to change together, so another item takes a batch. Gates only see what it leaves:
+
+```crystal
+client.batch([
+  Tremula::Wire::Request.new("incr", "orders.7.lines.a.count"),
+  Tremula::Wire::Request.new("incr", "orders.7.total", 10_i64),
+])
+```
+
+## What a gate can see
+
+The interface is [object.wit](../src/tremula/objects/wit/object.wit). A component exports what it needs of `change-gate`, `access-gate`, and `setup`, along with
+`object` and `expiry` for a class. [gatekeeper](../spec/objects/gatekeeper/src/lib.rs), which the specs use, has all kinds of gates.
+
+| | |
+|---|---|
+| The object with the change | `tree.get`, `exists`, `children`. If the object is gone, `exists("")` is false |
+| The object without it | the same functions of `before`. Only in `check-change` |
+| What was written to | `change.paths`, relative to the object. `""` is all of it |
+| The operation | `change.operation`, such as `incr`, `call`, or `batch`. `inspect` is a question of `gate.check`, for which nothing changes |
+| The type of something | `kind`: `map`, `list`, `set`, `string`, `bytes`, `integer`, `float`, `boolean`, `timestamp`, `stream`, `zset`, `ts`, `bloom`, or `hll` |
+| How much is in it | `size`, without reading it |
+| When it expires | `ttl`, by itself or with what it is in |
+| Types and expiries of all that is in it | `details` |
+| Who has asked | `context.caller`: the name of their token on whatever node they are connected to, never the token. Methods get it, too. It is empty without tokens |
+| The time | `context.now` |
+
+Some things are easy to get wrong:
+
+- **An object can begin with any field.** `set orders.8.note "hi"` makes an order that has nothing but a note, and `change.paths` is `["note"]`. So only look
+  at single fields if `before.exists("")`.
+- **An order can become invalid by what is removed**, such as a line, and by an empty map that a batch leaves behind.
+- **Look at `details` when you read an object as a whole.** In CBOR, a stream looks like a list, a HyperLogLog like an integer, and a timestamp like text with a tag
+  that most libraries skip. `details` lists everything of such a type, and everything with an expiry of its own.
+- **Required fields must not expire.** Nobody asks gates when that happens. `details` or `ttl` let a gate refuse the expiry when somebody sets it.
+- **Read each value in one way only.** Libraries can be more generous than you think. One for CBOR takes `{"new": []}` for the enum value `new`. A gate that
+  compares texts elsewhere then finds no known state, and a rule about the next state can be avoided. The example reads the state as text everywhere.
+- **What can't be deleted must not expire either.** Otherwise, `expire` with 1 ms does the same.
+- **Don't read more than you need.** A gate that reads all of an object makes a change to one field cost as much as the object is large. The
+  example has a shortcut for `note` and `state`.
+
+What a gate can't see:
+
+- the operations within a batch, and the arguments of any operation. It gets to know what they have done
+- the name of what was written to if it isn't a plain key, such as `my log`, or is in a list. Then `paths` has what that is in. `get` and `details` of that show all keys
+- other objects
+
+Gates can't change anything, and have no files, no network, and no state of their own. The limits are those of
+[methods](OBJECTS.md#what-is-guaranteed). All gates for one request together get one second and 10,000 objects. Otherwise, it
+fails with `GATELIMIT`, and has to be split up.
+
+## Access
+
+```rust
 impl access_gate::Guest for Gate {
     /// Only its owner may change it.
     fn authorize(access: access_gate::Access) -> Result<(), Error> {
@@ -118,25 +133,29 @@ impl access_gate::Guest for Gate {
 }
 ```
 
-The interface is [object.wit](../src/tremula/objects/wit/object.wit). [gatekeeper](../spec/objects/gatekeeper/src/lib.rs), which the specs use, is a
-complete example. A component exports what it needs of `object`, `expiry`, `change-gate`, `access-gate`, and `setup`.
+`access` also has the operation of the client and the path within the object. `tree` is the object as it is before the operation.
+
+## Options
 
 ```text
-tremula --store=... --object-class='orders.*=gate.wasm,settings=rules.json,mode=report,name=order-rules'
+tremula --store=... --object-class='orders.*=gate.wasm,settings=rules.txt,mode=report,name=order-rules'
 ```
 
-- `settings` is a file that `setup.configure` gets.
+- `settings` is any file. The component gets its content in `setup.configure`, once for each instance, and Tremula doesn't look at it. So one component can serve several
+  patterns with different rules, in whatever format it likes. If it returns an error, the server doesn't start.
 - `name` appears in errors and metrics. By default, it is the name of the file.
-- In `check-change`, `tree` is the object with the change, and `before` without it. `paths` tells what was written to. If the object
-  is gone, `exists("")` is false.
-- `context.caller` is the name of the caller's token on whatever node they are connected to, never the token. Methods get
-  it, too. It is empty without tokens.
-- Gates can't change anything, and have no files, no network, and no state of their own. The limits are those of
-  [methods](OBJECTS.md#what-is-guaranteed). All gates for one request together get one second and 10,000 objects. Otherwise, it
-  fails with `GATELIMIT`, and has to be split up.
+- `mode=report` refuses nothing. See [below](#starting-to-use-one).
 
 Several gates can match the same object. All have to accept: first those that authorize, then those that check, each in this
-order: `--methods-only`, `--schema`, `--object-class`, and within these as they are listed. The first one that refuses ends it.
+order: `--methods-only`, `--object-class`, and within these as they are listed. The first one that refuses ends it.
+
+## Only methods
+
+```text
+tremula --store=... --methods-only='sales.*' --object-class='sales.*=flash_sale.wasm'
+```
+
+Then everything except `call` is refused for these objects, including writes above them that would change them. This needs no plugin.
 
 ## Which writes are checked
 
@@ -160,12 +179,12 @@ the write is undone, including versions, expiries, and indexes, and nobody gets 
 | `touch`, and reads that restart an idle expiry | not checked |
 | `tremula restore` | not checked. Use `gate.check` afterwards |
 
-- **Required fields can expire.** Nobody can refuse that, so don't give them an expiry. A gate of your own can refuse to let anybody do
-  so with `ttl`.
+- **Required fields can expire** if a gate has let somebody give them an expiry, or if that was before the gate.
 - `del` of a path above many ownership roots, and `flush`, aren't one write but one for each slot. If gates refuse some of
   them, the others have happened.
 - Objects have to be ownership roots or below them. If they are above, writes to them fail with `GATEFAILED`.
-- If an object was invalid before the gate was there, single fields can be repaired one after another.
+- If an object was invalid before the gate was there, it is up to the gate what can be done with it. One that always judges all of it only accepts
+  a write that repairs everything.
 
 ## How reads are decided
 
@@ -215,7 +234,7 @@ Gates fail closed:
 - **After a network split**, writes that only the old primary had are checked again before they are added. What is no
   longer valid counts as `conflicting_writes`. Whether their callers were allowed to do that isn't asked again, because it was
   decided when they were made.
-- Changing a schema doesn't change its name, so there is no way to tell that nodes have different versions other than the `digest` in the metrics.
+- A new version of a component can have the same name, so there is no way to tell that nodes have different versions other than the `digest` in the metrics.
   During a restart of one node after the other, each write is checked by the version of the primary.
 
 ## Starting to use one
@@ -227,7 +246,7 @@ Gates fail closed:
 
    ```text
    > gates orders
-   {"checked": 12034, "refused": 2, "failed": 0, "problems": [{"path": "orders.17", "gate": "order", "code": "REFUSED", "problem": "required: total is missing"}, ...]}
+   {"checked": 12034, "refused": 2, "failed": 0, "problems": [{"path": "orders.17", "gate": "order", "code": "REFUSED", "problem": "invalid: missing field `total`"}, ...]}
    ```
 
 3. Remove `mode=report`.
@@ -236,32 +255,36 @@ The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, and `t
 
 ## What it costs
 
-Inside one slot, without network, log files, or replicas (release build, Apple silicon, median, in µs):
+Inside one slot, without network, log files, or replicas (release build, Apple silicon, medians in µs):
 
-| Operation | No gates | Gates for other paths | A gate that accepts everything | Schema gate |
+| Operation | No gates | Gates for other paths | A gate that accepts everything | The gate for orders |
 | --- | --- | --- | --- | --- |
-| `set` of a field | 0.14 | 0.15 | 1.5 | 2.3 |
-| `incr` of a field | 0.15 | 0.15 | 1.6 | 1.7 |
-| `set` of an object with 3 fields | 0.70 | 0.68 | 2.0 | 5.7 |
-| `incr` in an object with 100 lines | 0.14 | 0.16 | 1.6 | 1.7 |
-| `set` of an object with 100 lines | 12.6 | 13.7 | 14.3 | 113 |
-| `get` of a field | 0.056 | 0.066 | 0.59 (`authorize`) | 0.059 |
+| `get` of a field | 0.08 | 0.10 | 0.97 (`authorize`) | 0.09 |
+| `set` of the note | 0.22 | 0.25 | 2.6 | 3.2 |
+| One more of a line and its total, as a batch, in an order with 2 lines | 1.4 | 1.9 | 5.2 | 6.4 |
+| `set` of an order with 2 lines | 1.6 | 1.4 | 3.5 | 6.2 |
+| `set` of the note of an order with 100 lines | 0.23 | 0.25 | 2.8 | 3.1 |
+| One more of a line and its total, in an order with 100 lines | 1.2 | 1.5 | 4.7 | 52 |
+| `set` of an order with 100 lines | 40 | 34 | 39 | 94 |
 
-Three nodes with 2 workers each and 64 clients on the same machine, seven interleaved rounds. The changes are relative to the same server without gates:
+Three nodes with 2 workers each and 64 clients on the same machine, seven interleaved rounds. The gates are compared with none in the same round:
 
-| Operation | No gates | p50 / p99 | A gate that accepts everything | Schema gate |
-| --- | --- | --- | --- | --- |
-| `get` of a field | 345k/s | 0.18 / 0.25 ms | −19% (`authorize`), p99 0.44 ms | −2% |
-| `set` of a field | 229k/s | 0.22 / 2.27 ms | −17%, p99 3.12 ms | −7%, p99 2.98 ms |
-| `incr` of a field | 224k/s | p99 3.25 ms | −24%, p99 4.25 ms | −12%, p99 4.20 ms |
-| `set` of a small object | 154k/s | | −25% | −30% |
-| `set` of an object with 100 lines | 20k/s | 1.58 / 16.5 ms | −7% | −44%, p99 27.5 ms |
+| Operation | No gates | A gate that accepts everything | The gate for orders |
+| --- | --- | --- | --- |
+| `get` of a field | 124k/s | −3%, +3 µs CPU | +10%, −1 µs CPU |
+| `set` of the note | 92k/s | +1%, −2 µs | +4%, +3 µs |
+| A line and its total, 2 lines | 72k/s | −8%, +9 µs | −9%, +18 µs |
+| `set` of an order with 2 lines | 67k/s | +3%, +10 µs | −25%, +25 µs |
+| `set` of the note, 100 lines | 86k/s | −3%, +3 µs | −7%, +7 µs |
+| A line and its total, 100 lines | 69k/s | −14%, +14 µs | −76%, +309 µs |
+| `set` of an order with 100 lines | 7.7k/s | +1%, +52 µs | −33%, +396 µs |
 
-The machine was shared, and differences below about 15% are within the noise. A server request costs 6 to 14 µs more CPU with a trivial gate, which is more than inside a slot. A gated write allocates about 2.8 KB instead of 0.3 KB, so much of the rest is probably garbage collection.
+Other programs were using the machine, so differences of about 10% mean nothing, and an idle machine is two to three times as fast.
 
-- A change of a field costs the same in small and large objects, because the schema gate only checks what was touched.
-- Writing a whole object costs about 1 µs for each line of 100.
-- A list is checked as a whole on every push, at about 0.1 µs per item. With the default limits, a list in a gated object can have about 20,000 items.
+- A gate costs a few µs for each write, whatever the size of the object, if it only reads what it needs.
+- Reading an object as a whole costs about 0.5 µs for each line in the slot, and more in CPU for the garbage collector. That is what makes the change of a single line in
+  a long order expensive. A gate could avoid it by comparing just the lines in `change.paths` with `before`, and the difference with that of the total.
+- With the default limits, the gate for orders can handle about 2,000 lines. More fail with `GATEFAILED`.
 
 ## Missing
 
