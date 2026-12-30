@@ -6,8 +6,8 @@ module Tremula
   module Objects
     # A call of a class that is running, as its host functions see it. The slot is locked.
     class Invocation
-      alias V = Awsm::Component::V
-      alias Guest = Awsm::Component::Value
+      # Where the result of a host function goes, a `result` whose first case is what they say it is.
+      alias Result = Awsm::Component::DirectValue
 
       # What a method can't be told by an error, because the class would have to be ignoring its limits.
       class LimitError < Exception
@@ -24,50 +24,57 @@ module Tremula
         @bytes = 0
       end
 
-      # Runs a host function. What the guest did wrong becomes its result.
-      def answer(& : -> Guest) : Guest
+      def check_time : Nil
         raise LimitError.new("the call takes too long") if Time.instant > @deadline
-        yield
-      rescue ex : ClientError
-        V.error(V.record({"code" => ex.code.downcase, "message" => ex.detail} of String => Guest))
       end
 
-      def get(path : String) : Guest
+      def get(path : String, result : Result) : Nil
         @shard.inspect_within(resolve(path), @now) do |node|
-          V.ok(node ? Values.of(node, @now) : V.variant("null"))
+          result.write_case(0)
+          node ? Values.write(result.payload, node, @now) : Values.write(result.payload, nil)
         end
       end
 
-      def exists(path : String) : Guest
-        @shard.inspect_within(resolve(path), @now) { |node| V.ok(!node.nil?) }
+      def exists(path : String, result : Result) : Nil
+        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, !node.nil?) }
       end
 
-      def children(path : String) : Guest
+      def children(path : String, result : Result) : Nil
         @shard.inspect_within(resolve(path), @now) do |node|
-          names = Array(Guest).new
-          node.try(&.map?).try &.each { |key, child| names << key unless child.expired?(@now) }
-          V.ok(V.list(names))
+          result.write_case(0)
+          next unless children = node.try(&.map?)
+          names = result.payload
+          count = 0
+          children.each { |_, child| count += 1 unless child.expired?(@now) }
+          names.allocate(count)
+          i = 0
+          children.each do |key, child|
+            next if child.expired?(@now)
+            names[i].write(key)
+            i += 1
+          end
         end
       end
 
-      def ttl(path : String) : Guest
-        @shard.inspect_within(resolve(path), @now) do |node|
-          next V.ok(-2_i64) unless node
+      def ttl(path : String, result : Result) : Nil
+        ms = @shard.inspect_within(resolve(path), @now) do |node|
+          next -2_i64 unless node
           expires_at = node.expires_at
-          V.ok(expires_at ? (expires_at - @now).total_milliseconds.ceil.to_i64 : -1_i64)
+          expires_at ? (expires_at - @now).total_milliseconds.ceil.to_i64 : -1_i64
         end
+        result.write_case(0, ms)
       end
 
-      def set(path : String, value : Value, ttl_ms : Int64?) : Guest
+      def set(path : String, value : Value, ttl_ms : Int64?, result : Result) : Nil
         raise ClientError.new("BADREQUEST", "null can't be stored") if value.nil?
         expires_at = expiry(ttl_ms)
         segments = resolve(path)
         @shard.put_within(segments, value, expires_at, @now)
         note(Change.new(:put, path, value, expires_at))
-        V.ok
+        result.write_case(0)
       end
 
-      def add(path : String, delta : Int64) : Guest
+      def add(path : String, delta : Int64, result : Result) : Nil
         segments = resolve(path)
         old = @shard.inspect_within(segments, @now) do |node|
           next 0_i64 unless node
@@ -77,20 +84,20 @@ module Tremula
         raise ClientError.new("ERR", "The result does not fit in a 64-bit integer") if (delta >= 0) != (sum >= old)
         @shard.assign_within(segments, sum, @now)
         note(Change.new(:assign, path, sum))
-        V.ok(sum)
+        result.write_case(0, sum)
       end
 
-      def delete(path : String) : Guest
+      def delete(path : String, result : Result) : Nil
         there = @shard.remove_within(resolve(path), @now)
         note(Change.new(:remove, path)) if there
-        V.ok(there)
+        result.write_case(0, there)
       end
 
-      def expire(path : String, ttl_ms : Int64?) : Guest
+      def expire(path : String, ttl_ms : Int64?, result : Result) : Nil
         expires_at = expiry(ttl_ms)
         there = @shard.expire_within(resolve(path), expires_at, @now)
         note(Change.new(:expire, path, nil, expires_at)) if there
-        V.ok(there)
+        result.write_case(0, there)
       end
 
       def random_id : String

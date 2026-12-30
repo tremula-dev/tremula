@@ -15,8 +15,6 @@ module Tremula
     # A running copy of a component, for one call at a time. It costs a lot more to make one than to call
     # it, so they are used again.
     class Instance
-      alias V = Awsm::Component::V
-
       INTERFACE = "tremula:object/%s@0.1.0"
 
       # What host functions act on.
@@ -50,10 +48,9 @@ module Tremula
       def call(invocation : Invocation, method : String, arguments : Hash(String, Value)) : Value | Refusal
         run(invocation, @call) do |call|
           call.push(method)
-          Values.push(call, arguments)
-          result = call.run
-          next refusal(call, result + 8) unless call.load(UInt8, result) == 0
-          Values.read_answer(call, result + 8)
+          call.push { |fields| Values.write_fields(fields, arguments) }
+          call.run
+          refusal(call.result) || Values.read_answer(call.result.payload)
         end
       end
 
@@ -61,13 +58,15 @@ module Tremula
       def expired(invocation : Invocation, path : String) : Refusal?
         run(invocation, @expired.not_nil!) do |call|
           call.push(path)
-          result = call.run
-          refusal(call, result + 4) unless call.load(UInt8, result) == 0
+          call.run
+          refusal(call.result)
         end
       end
 
-      private def refusal(call : Awsm::Component::DirectCall, address : UInt64) : Refusal
-        Refusal.new(call.load_string(address), call.load_string(address + 8))
+      private def refusal(result : Awsm::Component::DirectValue) : Refusal?
+        return if result.case_index == 0
+        error = result.payload
+        Refusal.new(error[0].read(String), error[1].read(String))
       end
 
       private def run(invocation : Invocation, function : Awsm::Component::DirectFunction, & : Awsm::Component::DirectCall -> T) : T forall T
@@ -89,8 +88,8 @@ module Tremula
         forbid_waiting(linker)
         linker.interface(INTERFACE % "types") { }
         linker.interface(INTERFACE % "context") do |context|
-          context.func("now") { current.now.to_unix_ms }
-          context.func("random-id") { current.random_id }
+          context.direct_func("now") { |call| call.result.write(current.now.to_unix_ms) }
+          context.direct_func("random-id") { |call| call.result.write(current.random_id) }
         end
         linker.interface(INTERFACE % "tree") { |tree| define_tree(tree) }
         linker
@@ -106,31 +105,44 @@ module Tremula
       end
 
       private def define_tree(tree : Awsm::Component::Linker::Interface) : Nil
-        tree.func("get") { |_, args| answer(&.get(path(args))) }
-        tree.func("exists") { |_, args| answer(&.exists(path(args))) }
-        tree.func("children") { |_, args| answer(&.children(path(args))) }
-        tree.func("ttl") { |_, args| answer(&.ttl(path(args))) }
-        tree.func("set") { |_, args| answer(&.set(path(args), Values.from(args[1]), duration(args[2]))) }
-        tree.func("add") { |_, args| answer(&.add(path(args), args[1].as(Int64))) }
-        tree.func("delete") { |_, args| answer(&.delete(path(args))) }
-        tree.func("expire") { |_, args| answer(&.expire(path(args), duration(args[1]))) }
+        define(tree, "get") { |call, path| current.get(path, call.result) }
+        define(tree, "exists") { |call, path| current.exists(path, call.result) }
+        define(tree, "children") { |call, path| current.children(path, call.result) }
+        define(tree, "ttl") { |call, path| current.ttl(path, call.result) }
+        define(tree, "set") do |call, path|
+          value, ttl_ms = Values.read(call[1]), duration(call[2])
+          current.set(path, value, ttl_ms, call.result)
+        end
+        define(tree, "add") do |call, path|
+          delta = call[1].read(Int64)
+          current.add(path, delta, call.result)
+        end
+        define(tree, "delete") { |call, path| current.delete(path, call.result) }
+        define(tree, "expire") do |call, path|
+          ttl_ms = duration(call[1])
+          current.expire(path, ttl_ms, call.result)
+        end
       end
 
-      private def path(args : Array(Awsm::Component::Value)) : String
-        args[0].as(String)
+      # Defines a function whose first parameter is a path. What the guest did wrong becomes the result.
+      private def define(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, String ->) : Nil
+        tree.direct_func(name) do |call|
+          current.check_time
+          block.call(call, call[0].read(String))
+        rescue ex : ClientError
+          call.result.write_case(1)
+          error = call.result.payload
+          error[0].write(ex.code.downcase)
+          error[1].write(ex.detail)
+        end
       end
 
-      private def duration(value : Awsm::Component::Value) : Int64?
-        value.as(Awsm::Component::Values::Option).value.as(Int64?)
+      private def duration(value : Awsm::Component::DirectValue) : Int64?
+        value.payload?.try(&.read(Int64))
       end
 
       private def current : Invocation
         @invocation || raise Failure.new("the tree is only there during a call")
-      end
-
-      private def answer(& : Invocation -> Awsm::Component::Value) : Awsm::Component::Value
-        invocation = current
-        invocation.answer { yield invocation }
       end
     end
   end
