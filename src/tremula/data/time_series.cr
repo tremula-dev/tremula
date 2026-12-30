@@ -44,6 +44,7 @@ module Tremula
         max_age_ms : Int64? = nil,
         max_len : Int64? = nil,
         now : Time = Time.utc,
+        change : Change? = nil,
       ) : Sample
         effective_max_age = max_age_ms || @max_age_ms
         effective_max_len = max_len || @max_len
@@ -52,22 +53,48 @@ module Tremula
         ts = timestamp_ms || now.to_unix_ms
         sample = Sample.new(ts, value)
 
-        if @samples.empty? || ts > @samples.last.timestamp_ms
-          @samples << sample
-        elsif ts == @samples.last.timestamp_ms
-          @samples[-1] = sample
-        else
-          # Out-of-order insert: maintain sorted order by timestamp_ms
-          idx = lower_bound(ts)
-          if idx < @samples.size && @samples[idx].timestamp_ms == ts
-            @samples[idx] = sample
-          else
-            @samples.insert(idx, sample)
-          end
-        end
-
-        apply_trim!(cutoff, effective_max_len)
+        # Out-of-order samples are inserted, so that they stay sorted by time.
+        index = @samples.empty? || ts > @samples.last.timestamp_ms ? @samples.size : lower_bound(ts)
+        old = @samples[index]? if index < @samples.size && @samples[index].timestamp_ms == ts
+        change.try(&.note(index, sample, old))
+        place(index, sample, old)
+        apply_trim!(cutoff, effective_max_len, change)
         sample
+      end
+
+      private def place(index : Int32, sample : Sample, old : Sample?) : Nil
+        if old
+          @samples[index] = sample
+        elsif index == @samples.size
+          @samples << sample
+        else
+          @samples.insert(index, sample)
+        end
+      end
+
+      # What an `add` has done, so that it can be taken back and repeated.
+      class Change
+        getter index = 0
+        getter! sample : Sample?
+        getter old : Sample?
+        getter removed = Array(Sample).new
+
+        def note(@index : Int32, @sample : Sample?, @old : Sample?) : Nil
+        end
+      end
+
+      def take_back(change : Change) : Nil
+        change.removed.reverse_each { |sample| @samples.unshift(sample) }
+        if old = change.old
+          @samples[change.index] = old
+        else
+          @samples.delete_at(change.index)
+        end
+      end
+
+      def repeat(change : Change) : Nil
+        place(change.index, change.sample, change.old)
+        change.removed.size.times { @samples.shift }
       end
 
       def latest : Sample?
@@ -171,18 +198,20 @@ module Tremula
         nil
       end
 
-      private def apply_trim!(cutoff : Int64?, max_len : Int64?) : Int64
+      private def apply_trim!(cutoff : Int64?, max_len : Int64?, change : Change? = nil) : Int64
         removed = 0_i64
         if c = cutoff
           while !@samples.empty? && @samples.first.timestamp_ms < c
-            @samples.shift
+            sample = @samples.shift
+            change.try(&.removed.<<(sample))
             removed += 1
           end
         end
 
         if cap = max_len
           while @samples.size > cap
-            @samples.shift
+            sample = @samples.shift
+            change.try(&.removed.<<(sample))
             removed += 1
           end
         end

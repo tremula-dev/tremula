@@ -15,7 +15,7 @@ module Tremula
         grown = nil.as(Int64?)
         if trace(segments, now)
           %node = @trail.last
-          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
+          {{block.args.first}} = writable(%node, %node.value.as?({{type}}) || raise wrong_type(%node, {{label}}))
           %result = begin
             {{ block.body }}
           end
@@ -44,7 +44,7 @@ module Tremula
         validate_concrete_path!(segments)
         if trace(segments, now)
           %node = @trail.last
-          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
+          {{block.args.first}} = writable(%node, %node.value.as?({{type}}) || raise wrong_type(%node, {{label}}))
           changed = true
           grown = nil.as(Int64?)
           %result = begin
@@ -82,8 +82,10 @@ module Tremula
         values.each do |value|
           item = Node.from_value(value, @slab, @version + 1)
           left ? list.unshift(item) : list.push(item)
-          # The items of a new list are accounted for when it is linked into the tree.
-          settle(item.total_bytes) if @trail.size > segments.size
+          # The items of a new list are accounted for, and freed, together with it.
+          next unless @trail.size > segments.size
+          settle(item.total_bytes)
+          @undo.try(&.fresh.<<(item))
         end
         list.size.to_i64
       end
@@ -93,7 +95,7 @@ module Tremula
       change_existing(ListData, "a list", nil) do |list|
         if item = left ? list.shift? : list.pop?
           value = item.to_value(now)
-          settle(-item.release!(@slab))
+          settle(-release_item(item))
           value
         else
           changed = false
@@ -122,6 +124,7 @@ module Tremula
     def set_add(segments : Path, members : Array(Value), owner_key : String? = nil, now : Time = Time.utc) : Int64
       change(SetData, "a set", SetData.new) do |set|
         added = members.select { |member| set.add?(member) }
+        @undo.try { |undo| undo.steps << Undo::MembersStep.new(set, added, true) }
         changed = !added.empty?
         grown = added.sum(0_i64) { |member| Node.member_bytes(member) }
         added.size.to_i64
@@ -131,6 +134,7 @@ module Tremula
     def set_rem(segments : Path, members : Array(Value), now : Time = Time.utc) : Int64
       change_existing(SetData, "a set", 0_i64) do |set|
         removed = members.select { |member| set.delete(member) }
+        @undo.try { |undo| undo.steps << Undo::MembersStep.new(set, removed, false) }
         changed = !removed.empty?
         grown = -removed.sum(0_i64) { |member| Node.member_bytes(member) }
         removed.size.to_i64
@@ -161,8 +165,25 @@ module Tremula
       now : Time = Time.utc,
     ) : Data::StreamEntry
       change(Data::StreamData, "a stream", Data::StreamData.new(max_len: max_len, max_age_ms: max_age_ms)) do |stream|
-        stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now)
+        append(stream, payload, id, max_len, max_age_ms, now)
       end
+    end
+
+    private def append(stream : Data::StreamData, payload : Value, id : Data::StreamId?, max_len : Int64?, max_age_ms : Int64?, now : Time) : Data::StreamEntry
+      undo = @undo || return stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now)
+      change = Data::StreamData::Change.new(stream)
+      entry = stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now, change: change)
+      undo.steps << Undo::StreamStep.new(stream, change)
+      entry
+    end
+
+    # Lets a consumer group be changed.
+    private def preserve_group(stream : Data::StreamData, name : String) : Nil
+      undo = @undo || return
+      undo.steps << Undo::GroupsStep.new(stream, stream.groups)
+      groups = stream.groups.dup
+      groups[name]?.try { |group| groups[name] = group.dup }
+      stream.groups = groups
     end
 
     # Zero-parse dotted fast path for `stream.add` when the stream node already exists.
@@ -179,7 +200,7 @@ module Tremula
         if trace_dotted(dp, now)
           node = @trail.last
           stream = node.value.as?(Data::StreamData) || raise wrong_type(node, "a stream")
-          entry = stream.append(payload, id: nil, max_len: max_len, max_age_ms: max_age_ms, now: now)
+          entry = append(stream, payload, nil, max_len, max_age_ms, now)
           recount(node)
           commit
           track_access(dp.prefix_string(depth), now) if @budget.track_access?
@@ -209,7 +230,9 @@ module Tremula
 
     def stream_trim(segments : Path, max_len : Int64? = nil, max_age_ms : Int64? = nil, now : Time = Time.utc) : Int64
       change_existing(Data::StreamData, "a stream", 0_i64) do |stream|
-        removed = stream.trim!(max_len: max_len, max_age_ms: max_age_ms, now: now)
+        change = Data::StreamData::Change.new(stream) if @undo
+        removed = stream.trim!(max_len: max_len, max_age_ms: max_age_ms, now: now, change: change)
+        @undo.try { |undo| undo.steps << Undo::StreamStep.new(stream, change) if change }
         changed = removed > 0
         removed
       end
@@ -225,6 +248,7 @@ module Tremula
     ) : Bool
       fresh = -> { mkstream ? Data::StreamData.new : raise ClientError.new("ERR", "Stream does not exist") }
       change(Data::StreamData, "a stream", fresh.call) do |stream|
+        preserve_group(stream, group)
         stream.create_group(group, start_from)
         true
       end
@@ -232,6 +256,7 @@ module Tremula
 
     def stream_group_read(segments : Path, group : String, consumer : String, count : Int32 = 10, now : Time = Time.utc) : Array(Data::StreamEntry)
       change_existing(Data::StreamData, "a stream", raise ClientError.new("NOGROUP", "Stream does not exist")) do |stream|
+        preserve_group(stream, group)
         entries = stream.read_group(group, consumer, count, now)
         changed = !entries.empty?
         entries
@@ -240,6 +265,7 @@ module Tremula
 
     def stream_group_ack(segments : Path, group : String, ids : Array(Data::StreamId), now : Time = Time.utc) : Int64
       change_existing(Data::StreamData, "a stream", 0_i64) do |stream|
+        preserve_group(stream, group)
         acked = stream.ack(group, ids)
         changed = acked > 0
         acked
@@ -254,13 +280,27 @@ module Tremula
 
     def zset_add(segments : Path, entries : Array({Value, Float64}), owner_key : String? = nil, now : Time = Time.utc) : Int64
       change(Data::SortedSetData, "a sorted set", Data::SortedSetData.new) do |zset|
-        entries.count { |member, score| zset.add(member, score) }.to_i64
+        preserve_scores(zset, entries.map(&.[0])) do
+          entries.count { |member, score| zset.add(member, score) }.to_i64
+        end
       end
+    end
+
+    # Has to be given all members whose score the block changes.
+    private def preserve_scores(zset : Data::SortedSetData, members : Array(Value), & : -> T) : T forall T
+      undo = @undo || return yield
+      # The same member can be there twice.
+      seen = Set(Value).new
+      members = members.select { |member| seen.add?(member) }
+      before = members.map { |member| zset.score(member) }
+      result = yield
+      undo.steps << Undo::ScoresStep.new(zset, members.map_with_index { |member, i| Undo::Score.new(member, before[i], zset.score(member)) })
+      result
     end
 
     def zset_rem(segments : Path, members : Array(Value), now : Time = Time.utc) : Int64
       change_existing(Data::SortedSetData, "a sorted set", 0_i64) do |zset|
-        removed = members.count { |member| zset.remove(member) }.to_i64
+        removed = preserve_scores(zset, members) { members.count { |member| zset.remove(member) }.to_i64 }
         changed = removed > 0
         removed
       end
@@ -269,13 +309,14 @@ module Tremula
     def zset_incr(segments : Path, member : Value, delta : Float64, owner_key : String? = nil, now : Time = Time.utc) : Float64
       change(Data::SortedSetData, "a sorted set", Data::SortedSetData.new) do |zset|
         raise ClientError.new("ERR", "The score would not be a number") if ((zset.score(member) || 0.0) + delta).nan?
-        zset.incr_by(member, delta)
+        preserve_scores(zset, [member] of Value) { zset.incr_by(member, delta) }
       end
     end
 
     def zset_pop(segments : Path, max : Bool = false, count : Int32 = 1, now : Time = Time.utc) : Array(Data::SortedSetData::Item)
       change_existing(Data::SortedSetData, "a sorted set", Array(Data::SortedSetData::Item).new) do |zset|
         items = max ? zset.pop_max(count) : zset.pop_min(count)
+        @undo.try { |undo| undo.steps << Undo::ScoresStep.new(zset, items.map { |item| Undo::Score.new(item.member, item.score, nil) }) }
         changed = !items.empty?
         items
       end
@@ -375,7 +416,10 @@ module Tremula
       now : Time = Time.utc,
     ) : Data::TimeSeriesData::Sample
       change(Data::TimeSeriesData, "a time series", Data::TimeSeriesData.new(max_age_ms: max_age_ms, max_len: max_len)) do |series|
-        series.add(value, timestamp_ms: timestamp_ms, max_age_ms: max_age_ms, max_len: max_len, now: now)
+        change = Data::TimeSeriesData::Change.new if @undo
+        sample = series.add(value, timestamp_ms: timestamp_ms, max_age_ms: max_age_ms, max_len: max_len, now: now, change: change)
+        @undo.try { |undo| undo.steps << Undo::SeriesStep.new(series, change) if change }
+        sample
       end
     end
 

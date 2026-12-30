@@ -313,14 +313,7 @@ module Tremula
             version = @version + 1
             node = Storage::NodeCodec.decode_value_node(cbor_bytes, @slab, version)
             key = KeyIntern.intern_bytes(dp.segment_bytes(dp.size - 1))
-            if old = map[key]?
-              settle(-old.release!(@slab))
-            else
-              parent.own_bytes += Node.entry_bytes(key)
-              settle(Node.entry_bytes(key))
-            end
-            map[key] = node
-            settle(node.total_bytes)
+            put_child(parent, map, key, node)
             commit
             track_access(dp.prefix_string(depth), now) if @budget.track_access?
             return true
@@ -331,14 +324,7 @@ module Tremula
             version = @version + 1
             node = Storage::NodeCodec.decode_value_node(cbor_bytes, @slab, version)
             key = KeyIntern.intern_bytes(dp.segment_bytes(dp.size - 1))
-            if old = map[key]?
-              settle(-old.release!(@slab))
-            else
-              parent.own_bytes += Node.entry_bytes(key)
-              settle(Node.entry_bytes(key))
-            end
-            map[key] = node
-            settle(node.total_bytes)
+            put_child(parent, map, key, node)
             commit
             track_access(dp.prefix_string(depth), now) if @budget.track_access?
             return true
@@ -374,7 +360,11 @@ module Tremula
         parent = @trail.last
         if map = parent.map?
           key_bytes = dp.segment_bytes(dp.size - 1)
-          if removed = map.delete_bytes(key_bytes)
+          if @undo
+            unlink(parent, String.new(key_bytes))
+            commit
+            return 1_i64
+          elsif removed = map.delete_bytes(key_bytes)
             entry_bytes = Node.entry_bytes(key_bytes.size)
             parent.own_bytes -= entry_bytes
             settle(-(entry_bytes + removed.release!(@slab)))
@@ -529,6 +519,10 @@ module Tremula
         commit
         lease.expires_at = expires_at
         new_fence = lease.map?.not_nil!["fence"]
+        @undo.try do |undo|
+          undo.preserve(new_fence)
+          undo.steps << Undo::ContentStep.new(new_fence, owned: true)
+        end
         new_fence.value = @version.to_i64
         new_fence.version = @version
         schedule(lease, segments)
@@ -594,6 +588,7 @@ module Tremula
         node = @trail.last
         current = node.value
         raise wrong_type(node, "a boolean") unless current.is_a?(Bool)
+        @undo.try { |undo| undo.steps << Undo::ContentStep.new(node, owned: true) }
         node.value = !current
         commit
         !current
@@ -654,7 +649,15 @@ module Tremula
 
     def flush! : Nil
       synchronize do
-        clear_data
+        if undo = @undo
+          settle(Node.new_map.own_bytes - @root.total_bytes)
+          undo.steps << Undo::RootStep.new(self, @root)
+          undo.flushed = true
+          @root = Node.new_map(version: @version)
+          @trail.clear
+        else
+          clear_data
+        end
         @trail << @root
         commit
       end
@@ -810,65 +813,6 @@ module Tremula
       end
     end
 
-    # Runs the block and restores the subtrees at `paths` if it raises. Nothing else may
-    # be changed by it.
-    def rollback_on_error(paths : Array(Path), now : Time, &)
-      synchronize do
-        version = @version
-        undo = outermost(paths).map { |segments| capture(segments, now) }
-        begin
-          yield
-        rescue ex
-          undo.each(&.call)
-          @version = version
-          raise ex
-        end
-      end
-    end
-
-    # The subtrees to restore so that `paths` are, none of which is inside another.
-    private def outermost(paths : Array(Path)) : Array(Path)
-      roots = paths.map do |segments|
-        # Changing a list can renumber it, so the whole list is what gets restored.
-        index = segments.index(&.is_a?(Pathological::IndexSegment))
-        index ? segments[0...index] : segments
-      end
-      roots.sort_by!(&.size)
-      roots.each_with_object(Array(Path).new) do |segments, kept|
-        kept << segments unless kept.any? { |root| segments[0, root.size] == root }
-      end
-    end
-
-    private def capture(segments : Path, now : Time) : Proc(Nil)
-      complete = trace(segments, now)
-      nodes = @trail.map { |node| {node, node.version, node.expires_at, node.idle_ttl_ms} }
-      copy = complete && !segments.empty? ? Storage::NodeCodec.encode(@trail.last) : nil
-      missing = segments[0, @trail.size]
-
-      -> do
-        if copy
-          @trail.clear
-          node = @root
-          @trail << node
-          segments.each(within: 0...-1) { |segment| @trail << (node = stored_child(node, segment).not_nil!) }
-          restored = Storage::NodeCodec.decode(copy, @slab)
-          link(segments, restored)
-          schedule_all(restored, segments.dup)
-        elsif !segments.empty? && (parent = stored_node(missing[0...-1]))
-          unlink(parent, missing.last.as(Pathological::KeySegment).key)
-        end
-        ancestors = copy ? nodes.size - 1 : nodes.size
-        nodes.each_with_index do |(changed, version, expires_at, idle_ttl_ms), index|
-          changed.version = version
-          changed.expires_at = expires_at
-          changed.idle_ttl_ms = idle_ttl_ms
-          if index > 0 && index < ancestors && expires_at
-            schedule(changed, segments[0, index])
-          end
-        end
-      end
-    end
-
     # --- Finding nodes ---
 
     @[AlwaysInline]
@@ -925,6 +869,7 @@ module Tremula
         return if (target - current).total_milliseconds.abs < Math.max(1, idle // IDLE_GRANULARITY)
       end
       if @recording || @journal.nil?
+        @undo.try(&.preserve(node))
         node.expires_at = target
         @dirty = true
       else
@@ -959,8 +904,11 @@ module Tremula
       current = @root
       @trail.clear
       @trail << current
+      undo = @undo
+      undo.try(&.preserve(current))
       segments.each do |segment|
         current = visit(stored_child(current, segment), now) || return false
+        undo.try(&.preserve(current))
         @trail << current
       end
       true
@@ -970,8 +918,11 @@ module Tremula
       current = @root
       @trail.clear
       @trail << current
+      undo = @undo
+      undo.try(&.preserve(current))
       dp.size.times do |i|
         current = visit(current.map?.try(&.get_bytes?(dp.segment_bytes(i))), now) || return false
+        undo.try(&.preserve(current))
         @trail << current
       end
       true
@@ -1103,27 +1054,43 @@ module Tremula
       container = @trail.last
       case segment = segments.last
       when Pathological::KeySegment
-        map = container.map?.not_nil!
-        if old = map[segment.key]?
-          settle(-old.release!(@slab))
-        else
-          container.own_bytes += Node.entry_bytes(segment.key)
-          settle(Node.entry_bytes(segment.key))
-        end
-        map[segment.key] = node
+        put_child(container, container.map?.not_nil!, segment.key, node)
       when Pathological::IndexSegment
-        list = container.list?.not_nil!
+        list = writable_list(container)
         index = resolve_index(list, segment).not_nil!
-        settle(-list[index].release!(@slab))
+        settle(node.total_bytes - release_item(list[index]))
+        @undo.try(&.fresh.<<(node))
         list[index] = node
       end
+    end
+
+    # Puts `node` into a map, in the place of what may be there.
+    private def put_child(parent : Node, map : MapData, key : String, node : Node) : Nil
+      old = map[key]?
+      if undo = @undo
+        undo.steps << Undo::ChildStep.new(map, key, old)
+        settle(-old.total_bytes) if old
+      elsif old
+        settle(-old.release!(@slab))
+      end
+      unless old
+        parent.own_bytes += Node.entry_bytes(key)
+        settle(Node.entry_bytes(key))
+      end
+      map[key] = node
       settle(node.total_bytes)
     end
 
     private def unlink(parent : Node, key : String) : Nil
-      removed = parent.map?.try(&.delete(key)) || return
+      map = parent.map? || return
+      removed = map.delete(key) || return
       parent.own_bytes -= Node.entry_bytes(key)
-      settle(-(removed.release!(@slab) + Node.entry_bytes(key)))
+      if undo = @undo
+        undo.steps << Undo::ChildStep.new(map, key, removed)
+        settle(-(removed.total_bytes + Node.entry_bytes(key)))
+      else
+        settle(-(removed.release!(@slab) + Node.entry_bytes(key)))
+      end
     end
 
     # Removes the last node of `@trail`, found at `segments`.
@@ -1132,8 +1099,8 @@ module Tremula
       case segment = segments.last
       when Pathological::KeySegment then unlink(@trail.last, segment.key)
       when Pathological::IndexSegment
-        list = @trail.last.list?.not_nil!
-        settle(-list.delete_at(resolve_index(list, segment).not_nil!).release!(@slab))
+        list = writable_list(@trail.last)
+        settle(-release_item(list.delete_at(resolve_index(list, segment).not_nil!)))
       end
       commit
     end
@@ -1146,7 +1113,9 @@ module Tremula
       in Bytes
         replace_value_raw(node, value, false)
       in Int64, Float64, Bool, Time
-        if old = node.value.as?(SlabHandle)
+        if undo = @undo
+          undo.steps << Undo::ContentStep.new(node, owned: true)
+        elsif old = node.value.as?(SlabHandle)
           @slab.free(old)
         end
         node.value = value
@@ -1157,6 +1126,11 @@ module Tremula
     # Replaces a leaf with raw String/Bytes, reusing the existing off-heap slab slot
     # in-place when the new payload fits in the same size class (zero alloc/free!).
     private def replace_value_raw(node : Node, data : Bytes, is_string : Bool) : Nil
+      if undo = @undo
+        undo.steps << Undo::ContentStep.new(node, owned: true)
+        node.value = @slab.alloc(data, is_string: is_string)
+        return recount(node)
+      end
       len = data.bytesize
       if (old = node.value.as?(SlabHandle)) && len > 0 && old.len > 0 && old.size_class != SlabAllocator::LARGE_CLASS
         new_sc = @slab.class_for_bytes(len)
@@ -1184,6 +1158,7 @@ module Tremula
     end
 
     private def merge_into(node : Node, value : Value, now : Time, version : UInt64) : Nil
+      @undo.try(&.preserve(node))
       map = node.map?
       if map && value.is_a?(Hash(String, Value))
         value.each do |key, item|
@@ -1192,15 +1167,16 @@ module Tremula
           if existing && !existing.expired?(now)
             merge_into(existing, item, now, version)
           else
-            unlink(node, key)
-            child = Node.from_value(item, @slab, version)
-            map[key] = child
-            node.own_bytes += Node.entry_bytes(key)
-            settle(Node.entry_bytes(key) + child.total_bytes)
+            put_child(node, map, key, Node.from_value(item, @slab, version))
           end
         end
       else
-        settle(-node.release!(@slab))
+        if undo = @undo
+          undo.steps << Undo::ContentStep.new(node, owned: true)
+          settle(-node.total_bytes)
+        else
+          settle(-node.release!(@slab))
+        end
         node.value = Node.from_value(value, @slab, version).value
         node.own_bytes = node.compute_own_bytes
         settle(node.total_bytes)
@@ -1221,7 +1197,9 @@ module Tremula
       return if queued && queued <= at
       node.queued_at = at
       heap = heap_for(segments)
-      if heap.same?(@guarded)
+      if @undo
+        # What is gone may come back.
+      elsif heap.same?(@guarded)
         @guarded_check = drop_stale_reminders(heap) if heap.size >= @guarded_check
       elsif heap.size >= @heap_check
         @heap_check = drop_stale_reminders(heap)
@@ -1289,13 +1267,18 @@ module Tremula
       # A slot that this node no longer has gets no write that would replace this, and all of the old
       # data would stay in memory.
       @trail.clear
+      @budget.add(-@used_bytes)
+      @used_bytes = 0_i64
+      forget_all
+    end
+
+    # Frees all there is outside of the tree, which has to be empty.
+    private def forget_all : Nil
       @heap.clear
       @guarded.clear
       @slab.reset!
       @access.clear
       @has_idle_ttl.set(false, :release)
-      @budget.add(-@used_bytes)
-      @used_bytes = 0_i64
       count_bookkeeping
     end
   end

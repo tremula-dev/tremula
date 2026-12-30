@@ -27,12 +27,14 @@ module Tremula
 
           changed = ops.select { |op| Schema.writes?(op) }.map(&.path.not_nil!).uniq!
           begin
-            results = shard.rollback_on_error(changed.map { |path| engine.parse_path(path) }, now) do
-              ops.map do |op|
+            results = Array(Value).new(ops.size)
+            shard.attempt do
+              ops.each do |op|
                 result = dispatcher.execute(op, now: now, events: events)
                 raise result if result.is_a?(ClientError)
-                result.as(Value)
+                results << result.as(Value)
               end
+              true
             end
             Hash(String, Value){"committed" => true, "results" => results}
           rescue ex
