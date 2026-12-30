@@ -45,7 +45,7 @@ module Tremula
           route_to_slot(request, Commands::BatchExecutor.slot(@engine, request), forwarded, session)
         else
           op = Commands::Schema::OPS[request.op]?
-          return @dispatcher.execute(request) unless op && (op.batchable || request.op.in?("children", "memory.usage"))
+          return @dispatcher.execute(request) unless op && (op.batchable || request.op.in?("call", "children", "memory.usage"))
           execute_at_path(request, forwarded, session)
         end
       end
@@ -71,7 +71,8 @@ module Tremula
 
       private def consistency(request : Wire::Request, writes : Bool) : Consistency
         name = request.opts.try(&.["consistency"]?).as?(String)
-        writes ? Consistency.for_write(name || @settings.write_consistency) : Consistency.for_read(name || "eventual")
+        # What a call answers is often passed on, as in an order, so it had better not get lost.
+        writes ? Consistency.for_write(name || (request.op == "call" ? "durable" : @settings.write_consistency)) : Consistency.for_read(name || "eventual")
       end
 
       # How up to date a replica has to be to answer reads.

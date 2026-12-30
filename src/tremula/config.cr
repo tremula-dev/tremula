@@ -62,6 +62,14 @@ module Tremula
     # What nodes authenticate with among each other, instead of a secret in the object store.
     property peer_secret_file : String? = nil
 
+    # What objects can do, each as `PATTERN=FILE` with a component. Has to be the same for all nodes.
+    property object_classes : Array(String) = Array(String).new
+    # How much each call may do.
+    property object_instructions : Int64 = 10_000_000_i64
+    property object_time_ms : Int64 = 50_i64
+    # Whether each call gets a memory of its own, which makes sure that classes don't keep anything there.
+    property object_isolation : Bool = false
+
     def initialize
     end
 
@@ -110,7 +118,12 @@ module Tremula
       raise ArgumentError.new("journal needs a store") if journal && !store
       raise ArgumentError.new("journal-sync needs a journal") if journal_sync && !(store && journal_enabled)
 
+      raise ArgumentError.new("object-class needs a store") if !object_classes.empty? && !store
+      check(object_instructions, "object-instructions", 1_000..100_000_000_000)
+      check(object_time_ms, "object-time", 1..10_000)
+
       settings = Cluster::Settings.new
+      settings.classes = load_classes unless object_classes.empty?
       settings.journal = journal || default_journal if journal_enabled
       settings.recovery_wait = recovery_wait_s.seconds
       settings.store_timeout = store_timeout_ms.milliseconds
@@ -127,6 +140,13 @@ module Tremula
       settings.flush_interval = flush_interval_ms.milliseconds
       settings.checkpoint_interval = checkpoint_interval_s.seconds
       settings
+    end
+
+    private def load_classes : Objects::Classes
+      limits = Objects::Limits.new(instructions: object_instructions.to_u64, time: object_time_ms.milliseconds, isolated: object_isolation)
+      classes = Objects::Classes.new
+      object_classes.each { |spec| classes.add(spec, limits) }
+      classes
     end
 
     # Whether only programs on this machine can connect.

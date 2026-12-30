@@ -661,7 +661,7 @@ module Tremula
     end
 
     def expiry_heap_size : Int32
-      read_sync { @heap.size }
+      read_sync { @heap.size + @guarded.size }
     end
 
     # What eviction should remove from this shard next, and how it compares with the
@@ -714,7 +714,7 @@ module Tremula
             found << segments if live_node(segments, now)
           end
         in .volatile_ttl?
-          drop_stale_reminders if (first = @heap.peek?) && stored_node(first.segments).nil?
+          @heap_check = drop_stale_reminders(@heap) if (first = @heap.peek?) && stored_node(first.segments).nil?
           @heap.each do |entry|
             break if found.size >= count
             node = live_node(entry.segments, now)
@@ -1220,19 +1220,25 @@ module Tremula
       queued = node.queued_at
       return if queued && queued <= at
       node.queued_at = at
-      drop_stale_reminders if @heap.size >= @heap_check
-      @heap.push(at, segments)
+      heap = heap_for(segments)
+      if heap.same?(@guarded)
+        @guarded_check = drop_stale_reminders(heap) if heap.size >= @guarded_check
+      elsif heap.size >= @heap_check
+        @heap_check = drop_stale_reminders(heap)
+      end
+      heap.push(at, segments)
       count_bookkeeping
     end
 
-    # Reminders of nodes that are gone would otherwise stay until their time has come.
-    private def drop_stale_reminders : Nil
-      @heap.select! do |entry|
+    # Reminders of nodes that are gone would otherwise stay until their time has come. Returns at which
+    # size to do this again.
+    private def drop_stale_reminders(heap : ExpiryHeap) : Int32
+      heap.select! do |entry|
         node = @root.as(Node?)
         entry.segments.each { |segment| node = node.try { |parent| stored_child(parent, segment) } }
         node.try(&.queued_at) == entry.at
       end
-      @heap_check = Math.max(64, @heap.size * 2)
+      Math.max(64, heap.size * 2)
     end
 
     # The same for ownership roots that are gone.
@@ -1247,7 +1253,7 @@ module Tremula
 
     # Counts towards the memory limit, but isn't part of the data.
     private def count_bookkeeping : Nil
-      bytes = REMINDER_BYTES * @heap.size + ACCESS_BYTES * @access.size
+      bytes = REMINDER_BYTES * (@heap.size + @guarded.size) + ACCESS_BYTES * @access.size
       return if bytes == @bookkeeping
       @budget.add(bytes - @bookkeeping)
       @bookkeeping = bytes
@@ -1284,6 +1290,7 @@ module Tremula
       # data would stay in memory.
       @trail.clear
       @heap.clear
+      @guarded.clear
       @slab.reset!
       @access.clear
       @has_idle_ttl.set(false, :release)

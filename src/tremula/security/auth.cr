@@ -11,6 +11,7 @@ module Tremula
       Write
       Subscribe
       Admin
+      Call
     end
 
     struct AclRule
@@ -37,7 +38,8 @@ module Tremula
           when 'w' then Permission::Write
           when 's' then Permission::Subscribe
           when 'a' then Permission::Admin
-          else          raise ArgumentError.new("Invalid ACL of #{name}: unknown permission #{letter.inspect} (expected r, w, s, or a)")
+          when 'c' then Permission::Call
+          else          raise ArgumentError.new("Invalid ACL of #{name}: unknown permission #{letter.inspect} (expected r, w, c, s, or a)")
           end
         end
         new(prefix, permissions.to_set)
@@ -107,7 +109,7 @@ module Tremula
         Digest::SHA256.hexdigest(secret)
       end
 
-      # Reads `TOKEN:NAME:PREFIX=rwsa,PREFIX2=r`. Instead of the token, there can be `sha256:` and its hash.
+      # Reads `TOKEN:NAME:PREFIX=rwcsa,PREFIX2=r`. Instead of the token, there can be `sha256:` and its hash.
       def self.parse(spec : String) : AuthToken
         hashed = spec.starts_with?("sha256:")
         secret, _, rest = spec.lchop("sha256:").partition(':')
@@ -239,6 +241,7 @@ module Tremula
       def required_permission(op : String) : Permission
         return Permission::Admin if op.starts_with?("cluster.") || op.starts_with?("replica.") || ADMIN_OPS.includes?(op)
         return Permission::Subscribe if SUBSCRIBE_OPS.includes?(op)
+        return Permission::Call if op == "call"
         return Permission::Write if Commands::Schema::WRITES.includes?(op)
         Permission::Read
       end

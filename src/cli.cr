@@ -167,7 +167,7 @@ private def run_command(client : Tremula::Client, line : String) : Bool
   path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
   case command
   when "help"
-    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
+    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | call <object>.<method> [json] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
   when "ping"
     puts client.ping
   when "get"
@@ -189,6 +189,9 @@ private def run_command(client : Tremula::Client, line : String) : Bool
   when "incr"
     delta = parts[2]?.try(&.to_i64?) || 1_i64
     puts client.incr(path.call, delta)
+  when "call"
+    arguments = parts.size > 2 ? json_to_value(JSON.parse(parts[2..].join(" "))) : nil
+    puts format_value(client.call_method(path.call, arguments))
   when "expire"
     ms = parts[2]?.try(&.to_i64?) || raise ArgumentError.new("expire needs <path> <ttl_ms> [idle]")
     if parts[3]?.try(&.downcase) == "idle"
@@ -316,7 +319,11 @@ configure do
       config.peer_tls_ca = v
     end
     parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
-    parser.on("--acl-file=FILE", "File with a token in each line: TOKEN:NAME:PREFIX=rwsa,... or sha256:HASH:NAME:PREFIX=rwsa,...") { |v| config.acl_file = v }
+    parser.on("--object-class=SPEC", "What objects can do: PATTERN=FILE, e.g. sales.*=flash_sale.wasm (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
+    parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
+    parser.on("--object-time=MS", "Milliseconds that it may take (default: #{config.object_time_ms})") { |v| config.object_time_ms = v.to_i64 }
+    parser.on("--object-isolation", "Give each call a memory of its own, which is a lot slower") { config.object_isolation = true }
+    parser.on("--acl-file=FILE", "File with a token in each line: TOKEN:NAME:PREFIX=rwcsa,... or sha256:HASH:NAME:PREFIX=rwcsa,...") { |v| config.acl_file = v }
     parser.on("--acl=SPEC", "The same for one token (repeatable). Other users of the machine can see it, so better use a file") { |v| config.acls << v }
     parser.on("--allow-unauthenticated", "Start without tokens even if other machines can connect") { config.allow_unauthenticated = true }
     parser.on("--tls-cert=FILE", "TLS certificate PEM file") { |v| config.tls_cert = v }

@@ -1,0 +1,97 @@
+/// What Tremula and the classes of its objects offer each other.
+///
+/// A class is a component that exports `object`, and `expiry` if something has to be done when
+/// parts of its objects expire. It is called with the slot of the object locked, so it has to be
+/// quick. It must not keep anything in its memory between calls: another instance, on another
+/// node, may get the next one. All of the state is in the tree.
+package tremula:object@0.1.0;
+
+interface types {
+  variant value {
+    null,
+    boolean(bool),
+    integer(s64),
+    float(f64),
+    text(string),
+    bytes(list<u8>),
+    /// Milliseconds since 1970.
+    timestamp(s64),
+    /// Maps, lists, and sets, in the CBOR of the wire protocol.
+    cbor(list<u8>),
+  }
+
+  record field {
+    name: string,
+    value: value,
+  }
+
+  /// The code is for programs, such as `sold-out`, and the message for people.
+  record error {
+    code: string,
+    message: string,
+  }
+}
+
+/// The object. Paths are relative to it, and consist of keys only, such as `holds.42.quantity`.
+/// The empty path is the object itself.
+///
+/// What a call has changed is undone if it returns an error or fails.
+interface tree {
+  use types.{value, error};
+
+  get: func(path: string) -> result<value, error>;
+  exists: func(path: string) -> result<bool, error>;
+  children: func(path: string) -> result<list<string>, error>;
+  /// Milliseconds until it expires: -1 if never, -2 if there is nothing.
+  ttl: func(path: string) -> result<s64, error>;
+
+  /// Creates or replaces, along with the expiry. Creates the maps that lead there.
+  set: func(path: string, value: value, ttl-ms: option<s64>) -> result<_, error>;
+  /// Adds to a number, which counts as 0 if it doesn't exist. Keeps the expiry.
+  add: func(path: string, delta: s64) -> result<s64, error>;
+  /// Returns whether there was something.
+  delete: func(path: string) -> result<bool, error>;
+  /// Without a time, it no longer expires. Returns whether there is something.
+  expire: func(path: string, ttl-ms: option<s64>) -> result<bool, error>;
+}
+
+interface context {
+  /// The time of this call in milliseconds since 1970. It stays the same during the call.
+  now: func() -> s64;
+  /// 32 random hexadecimal digits.
+  random-id: func() -> string;
+}
+
+interface object {
+  use types.{value, field, error};
+
+  variant answer {
+    one(value),
+    fields(list<field>),
+  }
+
+  call: func(method: string, arguments: list<field>) -> result<answer, error>;
+}
+
+interface expiry {
+  use types.{error};
+
+  /// Something in the object expires. It is still there, and is removed together with the changes
+  /// that this makes. If this fails, it stays, and is tried again later.
+  expired: func(path: string) -> result<_, error>;
+}
+
+world imports {
+  import tree;
+  import context;
+}
+
+world class {
+  include imports;
+  export object;
+}
+
+world class-with-expiry {
+  include class;
+  export expiry;
+}
