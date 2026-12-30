@@ -28,15 +28,12 @@ private class Program
     end
   end
 
-  ORDER = %({"type": "object", "required": ["state", "total", "lines"], "additionalProperties": false, "properties": {
-    "state": {"enum": ["new", "paid", "sent"]}, "total": {"type": "integer", "minimum": 0, "maximum": 50}, "note": {"type": "string", "maxLength": 10},
-    "lines": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "integer", "minimum": 1}}}})
-  SALE = %({"type": "object", "required": ["stock"], "properties": {"stock": {"type": "integer", "minimum": 0}, "holds": {"type": "object"}, "sold": {"type": "integer", "minimum": 0}}})
+  EXAMPLES = File.expand_path("../examples/objects", __DIR__)
+  KEEPER   = "#{__DIR__}/objects/gatekeeper.wasm"
 
   def initialize(@directory : String)
     @port = Program.free_port
-    File.write("#{@directory}/order.json", ORDER)
-    File.write("#{@directory}/sale.json", SALE)
+    File.write("#{@directory}/mode.txt", "sale")
     start
   end
 
@@ -45,8 +42,8 @@ private class Program
     log = File.open("#{@directory}/#{@port}.log", "a")
     @process = Process.new(Program.path, [
       "--port=#{@port}", "--workers=2", "--store=file://#{@directory}/store", "--slots=32", "--lease-ttl=1000", "--flush-interval=20",
-      "--shard-depth=orders=2", "--schema=orders.*=#{@directory}/order.json", "--schema=sales.*=#{@directory}/sale.json",
-      "--shard-depth=sales=2", "--object-class=sales.*=#{File.expand_path("../examples/objects/flash-sale/flash_sale.wasm", __DIR__)}",
+      "--shard-depth=orders=2", "--object-class=orders.*=#{EXAMPLES}/order/order.wasm", "--object-class=sales.*=#{KEEPER},settings=#{@directory}/mode.txt",
+      "--shard-depth=sales=2", "--object-class=sales.*=#{EXAMPLES}/flash-sale/flash_sale.wasm",
     ], chdir: @directory, output: log, error: log)
     log.close
   end
@@ -153,10 +150,18 @@ private def buy(client : Tremula::ClusterClient, name : String, rng : Random, to
   end
 end
 
-private ORDERS = 20
+# Paid ones stay, so there have to be enough.
+private ORDERS = 200
 
 private def fresh_order(rng : Random) : Tremula::Value
-  Tremula::ValueHelpers.coerce({"state" => "new", "total" => rng.rand(0..50), "lines" => {"a" => 1}})
+  lines = %w[a b c].sample(rng.rand(0..3), rng).to_h { |name| {name, fresh_line(rng.rand(1..3))} }
+  Tremula::ValueHelpers.coerce({"customer" => "ann", "state" => "new", "total" => lines.sum { |_, line| line["count"].as(Int32) * PRICE }, "lines" => lines})
+end
+
+private PRICE = 7
+
+private def fresh_line(count : Int32)
+  {"sku" => "s", "count" => count, "price" => PRICE}
 end
 
 # What is wrong with an order, by rules of its own.
@@ -164,11 +169,12 @@ private def flaw(order : Tremula::Value) : String?
   return nil if order.nil?
   fields = order.as?(Fields) || return "no map"
   lines = fields["lines"]?.as?(Fields)
-  return "fields #{fields.keys}" unless (fields.keys - ["note"]).sort! == ["lines", "state", "total"]
+  return "fields #{fields.keys}" unless (fields.keys - ["note"]).sort! == ["customer", "lines", "state", "total"]
   return "state" unless fields["state"].in?("new", "paid", "sent")
-  return "total" unless fields["total"].as?(Int64).try { |total| 0 <= total <= 50 }
-  return "note" unless fields["note"]?.nil? || fields["note"].as?(String).try { |note| note.size <= 10 }
-  "lines" unless lines && !lines.empty? && lines.each_value.all? { |count| count.as?(Int64).try(&.>=(1)) }
+  return "note" unless fields["note"]?.nil? || fields["note"].as?(String).try { |note| note.size <= 200 }
+  counts = lines.try { |all| all.each_value.map { |line| line.as?(Fields).try { |parts| parts["count"]?.as?(Int64) if parts.keys.sort! == ["count", "price", "sku"] } }.to_a }
+  return "lines" unless counts && counts.all?(&.try(&.>=(1)))
+  "total" unless fields["total"] == counts.sum(0_i64, &.not_nil!) * PRICE
 end
 
 # Changes orders in all kinds of ways, half of which would break them.
@@ -180,25 +186,29 @@ private def meddle(client : Tremula::ClusterClient, observers : Array(Tremula::C
     possible = true
     level = {"durable", "replicated", "eventual"}.sample(rng)
     begin
+      line = "#{order}.lines.#{%w[a b c].sample(rng)}"
       case rng.rand(16)
       when 0..1 then client.set(order, fresh_order(rng), consistency: level)
-      when 2..3 then client.incr("#{order}.total", rng.rand(-20..20).to_i64, consistency: level)
-      when 4    then client.set("#{order}.state", {"new", "paid", "sent"}.sample(rng), consistency: level)
-      when 5    then client.incr("#{order}.lines.#{%w[a b c].sample(rng)}", rng.rand(-2..2).to_i64, consistency: level)
-      when 6    then client.del("#{order}.lines.#{%w[a b c].sample(rng)}")
-      when 7    then client.batch([request.call("incr", "#{order}.total", 5_i64), request.call("set", "#{order}.lines.b", 1_i64)], consistency: level)
-      when 8    then client.del(order)
-      when 9    then client.batch([request.call("del", order, nil), request.call("set", order, fresh_order(rng))], consistency: level)
+      when 2..4
+        more = {-1_i64, 1_i64, 2_i64}.sample(rng)
+        client.batch([request.call("incr", "#{line}.count", more), request.call("incr", "#{order}.total", more * PRICE)], consistency: level)
+      when 5    then client.batch([request.call("set", line, Tremula::ValueHelpers.coerce(fresh_line(1))), request.call("incr", "#{order}.total", PRICE.to_i64)], consistency: level)
+      when 6..7 then client.set("#{order}.state", {"new", "paid", "sent"}.sample(rng), consistency: level)
+      when 8    then client.set("#{order}.note", "x" * rng.rand(200), consistency: level)
+      when 9    then client.del(order)
+      when 10   then client.batch([request.call("del", order, nil), request.call("set", order, fresh_order(rng))], consistency: level)
+      when 11   then client.expire(order, rng.rand(100..2_000).to_i64)
       else
         possible = false
-        case rng.rand(7)
-        when 0 then client.set("#{order}.total", 51_i64, consistency: level)
+        case rng.rand(8)
+        when 0 then client.incr("#{order}.total", 1_i64, consistency: level)
         when 1 then client.set("#{order}.wrong", 1_i64, consistency: level)
         when 2 then client.set(order, {"state" => "new"}, consistency: level)
         when 3 then client.set("#{order}.state", "lost", consistency: level)
-        when 4 then client.incr("#{order}.total", 1_000_i64, consistency: level)
+        when 4 then client.set(line, Tremula::ValueHelpers.coerce(fresh_line(0)), consistency: level)
         when 5 then client.batch([request.call("set", order, fresh_order(rng)), request.call("del", "#{order}.state", nil)], consistency: level)
-        else        client.set("#{order}.lines", {} of String => Int64, consistency: level)
+        when 6 then client.set("#{order}.customer", "bob", ttl_ms: 500_i64, consistency: level)
+        else        client.set("#{order}.lines", 1_i64, consistency: level)
         end
         raise "A write that breaks #{order} was accepted"
       end

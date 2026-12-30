@@ -15,7 +15,7 @@ export!(Gatekeeper);
 
 static MODE: OnceLock<String> = OnceLock::new();
 
-const MODES: [&str; 12] = ["accept", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public"];
+const MODES: [&str; 15] = ["accept", "describe", "sale", "name", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public"];
 
 fn mode() -> &'static str {
     MODE.get().map_or("", |mode| mode.as_str())
@@ -96,6 +96,41 @@ fn check_rules() -> Result<(), Error> {
     }
 }
 
+/// All that can be found out about an object without reading a value.
+macro_rules! describe {
+    ($side:ident) => {{
+        let mut names = $side::children("")?;
+        names.sort();
+        let mut fields = Vec::new();
+        for name in names.iter().filter(|name| name.bytes().all(|byte| byte.is_ascii_alphanumeric())) {
+            fields.push(format!("{name}:{}:{}:{}", $side::kind(name)?, $side::size(name)?, $side::ttl(name)?));
+        }
+        let mut details: Vec<_> = $side::details("")?.iter().map(|detail| format!("{}:{}:{}", detail.keys.join("/"), detail.kind, detail.ttl)).collect();
+        details.sort();
+        format!("{} | {}", fields.join(" "), details.join(" "))
+    }};
+}
+
+/// What is left of a flash sale has to add up, whatever its methods do.
+fn check_sale() -> Result<(), Error> {
+    let number = |path: &str| match tree::get(path) {
+        Ok(Value::Integer(number)) if number >= 0 => Ok(number),
+        _ => Err(Error { code: "number".into(), message: format!("{path} must be a number of at least 0") }),
+    };
+    if !tree::exists("")? {
+        return Ok(());
+    }
+    number("stock")?;
+    let mut sold = 0;
+    for hold in tree::children("confirmed")? {
+        sold += number(&format!("confirmed.{hold}"))?;
+    }
+    if sold != number("sold")? {
+        return refuse("sold", format!("{sold} are confirmed, but {} sold", number("sold")?));
+    }
+    Ok(())
+}
+
 impl setup::Guest for Gatekeeper {
     fn configure(settings: Vec<u8>) -> Result<(), String> {
         let mode = String::from_utf8_lossy(&settings).trim().to_string();
@@ -118,6 +153,12 @@ impl change_gate::Guest for Gatekeeper {
                 change.name, change.operation, change.paths.join(","), context::caller().unwrap_or("nobody".into()),
                 show(before::get("x")?), show(tree::get("x")?), context::now() > 0, context::random_id().len(),
             )),
+            "describe" => refuse("describe", format!("{} -> {}", describe!(before), describe!(tree))),
+            "sale" => check_sale(),
+            "name" => match tree::get("name")? {
+                Value::Text(_) => Ok(()),
+                _ => refuse("name", "name must be text".into()),
+            },
             "lasting" if tree::exists("")? && tree::ttl("")? != -1 => refuse("expires", format!("this must not expire, not even in {} ms", tree::ttl("")?)),
             _ => misbehave(),
         }

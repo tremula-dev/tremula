@@ -10,7 +10,7 @@ require "fiber/execution_context"
 # `sale` compares a flash sale by method, by a batch whose guard is the version that was read before, and
 # by a batch whose guard is the stock itself. `trivial` compares small calls with `incr`. `ordinary` measures
 # commands that have nothing to do with objects, also for another build: `BIN=a:b`. `gates` measures what gates cost,
-# with the first build for comparison. `ONLY=set,incr` leaves out the rest.
+# with another build for comparison if `BIN` has two. `ONLY=set,incr` leaves out the rest.
 alias Client = Tremula::ClusterClient
 alias Fields = Hash(String, Tremula::Value)
 alias Request = Tremula::Wire::Request
@@ -290,32 +290,32 @@ def ordinary(binaries : Array(String)) : Nil
   works.each { |work| variants.each { |name, _, _| report("#{work}: #{name}", results[{work, name}]) } }
 end
 
-ORDER_SCHEMA = %({"type": "object", "required": ["state", "total"], "additionalProperties": false, "properties": {
-  "state": {"enum": ["new", "paid", "sent"]}, "total": {"type": "integer", "minimum": 0}, "email": {"type": "string", "maxLength": 100, "pattern": "^[^@ ]+@[^@ ]+$"},
-  "lines": {"type": "object", "additionalProperties": {"type": "object", "required": ["sku"], "additionalProperties": false,
-    "properties": {"sku": {"type": "string", "maxLength": 20}, "count": {"type": "integer", "minimum": 1}}}}}})
-
 def order(lines : Int32) : Fields
-  fields = Fields{"state" => "new", "total" => 0_i64, "email" => "somebody@example.com"}
-  fields["lines"] = Fields.new.tap { |all| lines.times { |i| all["l#{i}"] = Fields{"sku" => "sku-#{i}", "count" => 3_i64} } }
+  fields = Fields{"customer" => "somebody", "state" => "new", "total" => lines.to_i64 * 30, "note" => "please ring twice"}
+  fields["lines"] = Fields.new.tap { |all| lines.times { |i| all["l#{i}"] = Fields{"sku" => "sku-#{i}", "count" => 3_i64, "price" => 10_i64} } }
   fields
 end
 
+# One more of something, and what that costs.
+def change_line(client : Client, order : String) : Nil
+  client.batch([Request.new("incr", "#{order}.lines.l1.count"), Request.new("incr", "#{order}.total", 10_i64)], consistency: "eventual")
+end
+
 def gates(binaries : Array(String)) : Nil
-  schema, mode = File.tempname("order", ".json"), File.tempname("mode", ".txt")
-  File.write(schema, ORDER_SCHEMA)
+  mode = File.tempname("mode", ".txt")
   File.write(mode, "accept")
   keeper = "#{ROOT}/spec/objects/gatekeeper.wasm,settings=#{mode}"
+  rules = "#{ROOT}/examples/objects/order/order.wasm"
   last = binaries.last
   variants = [
-    {"#{File.basename(binaries[0])}, without gates", binaries[0], Array(String).new},
     {"without gates", last, Array(String).new},
-    {"gates for other paths", last, ["--object-class=others.*=#{keeper}", "--schema=more.*=#{schema}"]},
+    {"gates for other paths", last, ["--object-class=others.*=#{keeper}", "--object-class=more.*=#{rules}"]},
     {"a gate that accepts everything", last, ["--object-class=small.*=#{keeper}", "--object-class=large.*=#{keeper},name=large"]},
-    {"a schema", last, ["--schema=small.*=#{schema}", "--schema=large.*=#{schema}"]},
+    {"the gate for orders", last, ["--object-class=small.*=#{rules}", "--object-class=large.*=#{rules}"]},
   ]
+  variants << {"#{File.basename(binaries[0])}, without gates", binaries[0], Array(String).new} if binaries.size > 1
   results = Hash({String, String}, Array(Result)).new { |hash, key| hash[key] = Array(Result).new }
-  works = wanted({"get a field", "set a field", "incr", "set a small object", "incr in a large object", "set a large object"})
+  works = wanted({"get a field", "set a field", "change a line", "set a small object", "set a field in a large object", "change a line in a large object", "set a large object"})
   small, large = order(2), order(100)
   ROUNDS.times do |round|
     variants.rotate(round).each do |name, binary, options|
@@ -328,12 +328,13 @@ def gates(binaries : Array(String)) : Nil
           results[{work, name}] << measure(cluster, CLIENTS[0]) do |_, connection, rng|
             path = "small.k#{rng.rand(1000)}"
             case work
-            when "get a field"            then connection.get("#{path}.email")
-            when "set a field"            then connection.set("#{path}.email", "another@example.com", consistency: "eventual")
-            when "incr"                   then connection.incr("#{path}.total", consistency: "eventual")
-            when "set a small object"     then connection.set(path, small, consistency: "eventual")
-            when "incr in a large object" then connection.incr("large.k#{rng.rand(100)}.total", consistency: "eventual")
-            else                               connection.set("large.k#{rng.rand(100)}", large, consistency: "eventual")
+            when "get a field"                     then connection.get("#{path}.note")
+            when "set a field"                     then connection.set("#{path}.note", "please be quiet", consistency: "eventual")
+            when "change a line"                   then change_line(connection, path)
+            when "set a small object"              then connection.set(path, small, consistency: "eventual")
+            when "set a field in a large object"   then connection.set("large.k#{rng.rand(100)}.note", "please be quiet", consistency: "eventual")
+            when "change a line in a large object" then change_line(connection, "large.k#{rng.rand(100)}")
+            else                                        connection.set("large.k#{rng.rand(100)}", large, consistency: "eventual")
             end
             true
           end
@@ -345,7 +346,7 @@ def gates(binaries : Array(String)) : Nil
   end
   works.each do |work|
     # Compared within each round, because the machine isn't always equally busy.
-    base = results[{work, variants[1][0]}]
+    base = results[{work, variants[0][0]}]
     variants.each do |name, _, _|
       list = results[{work, name}]
       report("#{work}: #{name}", list)
@@ -353,7 +354,7 @@ def gates(binaries : Array(String)) : Nil
     end
   end
 ensure
-  {schema, mode}.each { |path| File.delete?(path) if path }
+  mode.try { |path| File.delete?(path) }
 end
 
 binaries = (ENV["BIN"]? || "#{ROOT}/bin/tremula").split(':').map { |path| File.expand_path(path) }

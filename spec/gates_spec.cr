@@ -469,6 +469,30 @@ describe "Gates" do
       copy.try("del", "orders").as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED echo: 1 del [] by nobody: x was 1, is nothing"
     end
 
+    it "can find out what a value doesn't tell" do
+      copy = SlotCopy.new(Objects::Classes::NONE).lead
+      fill(copy, "orders.1")
+      copy.write("persist", "orders.1.any")
+      copy.write("del", "orders.1.lease")
+      copy.write("set", "orders.1.at", Time.utc(2030, 1, 1))
+      copy.write("merge", "orders.1", value_of({"my log.x" => 1}))
+      copy.write("set", "orders.1.items", value_of([1, {"a" => 1}]))
+      copy.write("stream.add", "orders.1.items[1].log", "x")
+      copy.write("expire", "orders.1.any.b", nil, {ttl_ms: 5_000_i64})
+      copy.write("expire", "orders.1", nil, {idle_ttl_ms: 9_000_i64})
+      gate = SlotCopy.new(keeper("describe")).lead(from: copy)
+      problem = gate.try("set", "orders.1.n", 6_i64).as(Tremula::ClientError).message.not_nil!
+      before, after = problem.lchop("REFUSED describe: ").rchop(" (gate describe of orders.1)").split(" -> ")
+      fields, details = before.split(" | ")
+      fields.should eq "any:map:2:9000 at:timestamp:0:9000 bits:bytes:1:9000 bloom:bloom:#{copy.read("bloom.info", "orders.1.bloom").as(Hash(String, Tremula::Value)) && fields[/bloom:bloom:(\d+)/, 1]}:9000 " \
+                       "flag:boolean:0:9000 hll:hll:#{fields[/hll:hll:(\d+)/, 1]}:9000 items:list:2:9000 list:list:3:9000 n:integer:0:9000 set:set:4:9000 stream:stream:2:9000 ts:ts:1:9000 zset:zset:2:9000"
+      details.should eq ":map:9000 any/b:string:5000 at:timestamp:-1 bloom:bloom:-1 hll:hll:-1 items/1/log:stream:-1 set:set:-1 stream:stream:-1 ts:ts:-1 zset:zset:-1"
+      after.should eq before
+      # Something with an expiry whose key can't be part of a path.
+      gate.try("merge", "orders.2", value_of({"my field" => 1}), {ttl_ms: 5_000_i64}).as(Tremula::ClientError).message.not_nil!.should contain "->  | :map:5000 (gate"
+      gate.try("del", "orders.1").as(Tremula::ClientError).message.not_nil!.should end_with "->  |  (gate describe of orders.1)"
+    end
+
     it "can forbid that something expires, by itself or with what it is in" do
       copy = SlotCopy.new(keeper("lasting", "shops.*.orders.*")).lead
       copy.write("set", "shops.a.orders.1.x", 1_i64)
@@ -530,8 +554,7 @@ describe "Gates" do
       copy = SlotCopy.new(keeper("meddle")).lead
       copy.try("set", "orders.1.trigger", 1_i64).as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED read-only"
       copy = SlotCopy.new(keeper("network")).lead
-      server = TCPServer.new("127.0.0.1", 0)
-      copy.try("set", "orders.1.trigger", 1_i64).as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED no-network"
+      copy.try("set", "orders.1.trigger", 1_i64).as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED no-network: Permission denied"
     end
 
     it "don't start with settings that they can't use" do
@@ -684,7 +707,8 @@ describe "Gates" do
   it "look at what is there already" do
     lax = SlotCopy.new(Objects::Classes::NONE).lead
     25.times { |i| lax.write("set", "orders.o#{i}", value_of(i % 5 == 0 ? {"trigger" => 1} : {"x" => 1})) }
-    copy = SlotCopy.new(keeper("trap")).lead(from: lax)
+    # A new instance after each trap can take a while on a busy machine.
+    copy = SlotCopy.new(keeper("trap", limits: Objects::Limits.new(time: 2.seconds))).lead(from: lax)
     before = copy.state
     first = copy.slot.inspect_objects(".", nil, 10, 1, copy.now)
     {first.checked, first.refused, first.last}.should eq({10, 0, "orders.o17"})
@@ -724,19 +748,24 @@ describe "Gates" do
 
   describe "in the configuration" do
     it "are read from texts" do
-      schema = File.tempfile("orders", ".json", &.print(%({"type": "object"})))
+      order = File.expand_path("../examples/objects/order/order.wasm", __DIR__)
       config = Tremula::Config.new
       config.store = "mem:"
       config.methods_only << "locked.*"
-      config.schemas << "orders.*=#{schema.path},mode=report,name=order" << "users.*=#{schema.path}"
+      config.object_classes << "orders.*=#{order},mode=report,name=rules" << "users.*=#{order}"
       config.object_classes << "probe.*=#{__DIR__}/objects/probe.wasm" << "orders.*=#{__DIR__}/objects/gatekeeper.wasm,settings=#{__DIR__}/objects/mode.txt"
       config.dropped_gates << "old.*=gate"
       gates = config.cluster_settings.classes.gates
       gates.map { |gate| {gate.pattern.text, gate.name, gate.report?} }.should eq [
-        {"locked.*", "methods-only", false}, {"orders.*", "order", true}, {"users.*", File.basename(schema.path, ".json"), false}, {"orders.*", "gatekeeper", false},
+        {"locked.*", "methods-only", false}, {"orders.*", "rules", true}, {"users.*", "order", false}, {"orders.*", "gatekeeper", false},
       ]
-    ensure
-      schema.try(&.delete)
+    end
+
+    it "hand settings to the component as they are" do
+      problem = ->(settings : Bytes?) { expect_raises(Objects::Failure) { Objects::ObjectClass.new(Objects::Pattern.new("a.*"), GATEKEEPER, LIMITS, "gate", settings) }.message }
+      problem.call("{not: [a format".to_slice).should eq %(its settings are wrong: there is no mode "{not: [a format")
+      problem.call(Bytes[0, 1, 13, 10]).should eq %(its settings are wrong: there is no mode "\\0\\u{1}")
+      problem.call(nil).should eq %(its settings are wrong: there is no mode "")
     end
 
     it "have to make sense" do
