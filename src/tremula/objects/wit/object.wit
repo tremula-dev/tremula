@@ -6,7 +6,7 @@
 /// - `change-gate`: refuses changes that would make an object invalid, whoever makes them and how
 /// - `access-gate`: refuses operations, depending on who asks and on the object
 /// - `expiry`: does something when parts of an object expire
-/// - `setup`: gets the settings of the class
+/// - `setup`: gets the settings of the class, in whatever format it wants
 ///
 /// It is called with the slot of the object locked, so it has to be quick. It must not keep anything in
 /// its memory between calls, except for what it has read from its settings: another instance, on another
@@ -32,6 +32,15 @@ interface types {
     value: value,
   }
 
+  /// Something that its value alone doesn't tell everything about.
+  record detail {
+    /// The keys that lead there, whatever they consist of. For something in a list, its index as text.
+    keys: list<string>,
+    kind: string,
+    /// Milliseconds until it expires by itself, not with what it is in. -1 if never.
+    ttl: s64,
+  }
+
   /// The code is for programs, such as `sold-out`, and the message for people.
   record error {
     code: string,
@@ -46,7 +55,7 @@ interface types {
 /// functions that would return the error `read-only`. In `check-change`, this is the object with the
 /// change, and in `authorize`, without it.
 interface tree {
-  use types.{value, error};
+  use types.{value, detail, error};
 
   get: func(path: string) -> result<value, error>;
   exists: func(path: string) -> result<bool, error>;
@@ -58,6 +67,10 @@ interface tree {
   size: func(path: string) -> result<u64, error>;
   /// Milliseconds until it expires, or something that it is part of: -1 if never, -2 if there is nothing.
   ttl: func(path: string) -> result<s64, error>;
+  /// All that is at the path or below it and expires by itself, or is a `set`, `timestamp`, `stream`, `zset`,
+  /// `ts`, `bloom`, or `hll`. Within the CBOR of `get`, some of these look like something else: a stream like a
+  /// list, or a HyperLogLog like an integer. So whoever reads an object as a whole should ask this, too.
+  details: func(path: string) -> result<list<detail>, error>;
 
   /// Creates or replaces, along with the expiry. Creates the maps that lead there.
   set: func(path: string, value: value, ttl-ms: option<s64>) -> result<_, error>;
@@ -71,7 +84,7 @@ interface tree {
 
 /// The object before the change. Only for `check-change`.
 interface before {
-  use types.{value, error};
+  use types.{value, detail, error};
 
   get: func(path: string) -> result<value, error>;
   exists: func(path: string) -> result<bool, error>;
@@ -82,6 +95,7 @@ interface before {
   /// How many things are in it, or the bytes of text and bytes. Costs less than getting them.
   size: func(path: string) -> result<u64, error>;
   ttl: func(path: string) -> result<s64, error>;
+  details: func(path: string) -> result<list<detail>, error>;
 }
 
 interface context {
@@ -153,7 +167,8 @@ interface access-gate {
 }
 
 interface setup {
-  /// Called once for each instance, before anything else. An error keeps the server from starting.
+  /// Called once for each instance, before anything else, with the content of the file that `settings` names, or
+  /// nothing. Tremula doesn't look at it. An error keeps the server from starting.
   configure: func(settings: list<u8>) -> result<_, string>;
 }
 

@@ -321,8 +321,7 @@ configure do
       config.peer_tls_ca = v
     end
     parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
-    parser.on("--object-class=SPEC", "What objects can do, or who may do what with them: PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
-    parser.on("--schema=SPEC", "JSON Schema that objects have to match: PATTERN=FILE, optionally followed by ,mode=report ,name=NAME (repeatable)") { |v| config.schemas << v }
+    parser.on("--object-class=SPEC", "Component with methods, or that validates changes or decides about access: PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
     parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
     parser.on("--drop-gate=PATTERN=NAME", "Stop asking for a gate that is no longer configured (repeatable)") { |v| config.dropped_gates << v }
     parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
