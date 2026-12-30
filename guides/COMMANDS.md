@@ -54,7 +54,7 @@ When authentication is enabled (`--acl-file` / `--acl`), every operation require
 - **Write (`w`):** all mutating data operations, `batch`, `lease.*`, `stream.group.*` writes
 - **Call (`c`):** `call`. `w` doesn't include it, nor the other way round
 - **Subscribe (`s`):** `stream.follow`, `watch`, `live_query`
-- **Admin (`a`):** `flush`, `save`, `shard.set_depth`, `shard.del_depth`, `index.create`, `index.drop`, `cluster.topology`, `cluster.drain`, `cluster.upgrade` (cluster admin commands require `a` on `*`)
+- **Admin (`a`):** `flush`, `save`, `shard.set_depth`, `shard.del_depth`, `index.create`, `index.drop`, `gate.check`, `cluster.topology`, `cluster.drain`, `cluster.upgrade` (cluster admin commands require `a` on `*`)
 
 ### Batchability
 
@@ -696,6 +696,11 @@ Returns the cluster's current manifest topology, used by `ClusterClient` and ope
   }
   ```
 
+### `gate.check`
+Asks the gates whether they would accept the objects at or below the path as they are, for example before a gate is enforced. Changes nothing. See [Gates](GATES.md).
+- **Path:** optional (default: everything) | **Value:** none | **Options:** `examples` int (default 20) | **ACL:** `a` on the path | **Batchable:** no
+- **Returns:** `{"checked" => Int64, "refused" => Int64, "failed" => Int64, "problems" => [{"path" => String, "gate" => String, "code" => String, "problem" => String}]}`.
+
 ### `cluster.drain`
 Marks a node as leaving so the cluster hands off all of its primary and replica slots to other nodes before shutdown.
 - **Path:** forbidden | **Value:** `text?` (target node name; defaults to the receiving node) | **Options:** none | **ACL:** `a` on `*` | **Batchable:** no
@@ -719,6 +724,11 @@ Advances the cluster's active storage/wire format to the highest format supporte
 | `WRONGTYPE` | Existing value at path is incompatible with the operation | Stays open |
 | `NOAUTH` | Missing or invalid authentication token | Stays open (closed after 10s without auth) |
 | `NOPERM` | Token lacks required `r`/`w`/`c`/`s`/`a` permission on one or more accessed paths | Stays open |
+| `REFUSED` | A method or a [gate](GATES.md) doesn't accept this | Stays open |
+| `DENIED` | A gate doesn't let this caller do this with this object | Stays open |
+| `GATEFAILED` | A gate couldn't decide, so nothing has happened | Stays open |
+| `GATELIMIT` | Too many objects in one request for gates to look at | Stays open |
+| `NOGATE` | The node lacks a gate that the data needs | Stays open |
 | `OOM` | Memory limit reached and nothing can be evicted | Stays open |
 | `CROSSSLOT` | Paths in one `batch`, `hll.merge`, or `bit.op` belong to different slots | Stays open |
 | `BUSYGROUP` | Consumer group already exists | Stays open |

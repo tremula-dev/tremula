@@ -9,3 +9,4 @@
 /shard.override.yml
 /examples/objects/*/target/
 /spec/objects/*/target/
+/src/tremula/objects/*/target/

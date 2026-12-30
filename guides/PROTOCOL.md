@@ -223,6 +223,11 @@ usable.
 | `WRONGTYPE` | The value at the path has the wrong type for this operation |
 | `NOAUTH` | Authentication is required, or the token is not valid |
 | `NOPERM` | The token doesn't permit this operation on this path |
+| `REFUSED` | A method has refused, or a gate, because the result would not be valid. The message starts with a code of its own. See [Gates](GATES.md) |
+| `DENIED` | A gate doesn't let this caller do this with this object |
+| `GATEFAILED` | A gate couldn't decide, so nothing has happened |
+| `GATELIMIT` | The request is about more objects than gates can look at. It has to be split up |
+| `NOGATE` | The node doesn't have a gate that the data needs |
 | `OOM` | The memory limit was reached |
 | `CROSSSLOT` | The paths of one request belong to different slots |
 | `BUSYGROUP` | The consumer group already exists |
@@ -452,6 +457,7 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 | `metrics` | - | - | - | map of request metrics. In a cluster, it has `salvaged_writes`, `conflicting_writes`, and `abandoned_writes`, too: see [Writes that were left behind](#writes-that-were-left-behind) |
 | `dbsize` | - | - | - | int: number of root keys |
 | `flush` | - | - | - | true. Removes everything |
+| `gate.check` | optional | - | `examples` int, `slot` int, `after` text | `{checked, refused, failed, problems}`. Asks the gates whether they would accept the objects at or below the path as they are, and changes nothing. `problems` describes up to `examples` of them, by default 20, as `{path, gate, code, problem}`. `slot` and `after` are for nodes among each other. See [Gates](GATES.md) |
 | `save` | - | - | `all` bool | int: slots saved. Writes complete copies of the slots that have changed to the object store. This happens by itself from time to time. With `all`, it writes or checks all of them, and replaces what is damaged there |
 | `memory.usage` | yes | - | - | int: approximate bytes, or null |
 | `memory.stats` | - | - | - | `{used_bytes, expiry_entries}` |

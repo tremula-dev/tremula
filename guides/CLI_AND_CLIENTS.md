@@ -67,12 +67,15 @@ Run `tremula [options]` to start a standalone cache or a cluster node. Options c
 
 ### Objects with behaviour (prototype)
 
-All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.md).
+All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.md) and [Gates](GATES.md).
 
 | Flag | YAML key | Default | Type | Description |
 |---|---|---|---|---|
-| `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component for the objects that match, e.g. `sales.*=flash_sale.wasm`. Repeatable. Needs `--store`. |
-| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call may take. |
+| `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component for the objects that match, e.g. `sales.*=flash_sale.wasm`. Can be followed by `,settings=FILE`, `,mode=report`, and `,name=NAME`. Repeatable. Needs `--store`. |
+| `--schema=PATTERN=FILE` | `schemas` | `[]` | list of text | JSON Schema that the objects have to match, e.g. `orders.*=order.json`. Can be followed by `,mode=report` and `,name=NAME`. Repeatable. Needs `--store`. |
+| `--methods-only=PATTERN` | `methods_only` | `[]` | list of text | Objects that only `call` can change. Repeatable. Needs `--store`. |
+| `--drop-gate=PATTERN=NAME` | `dropped_gates` | `[]` | list of text | A gate that is no longer configured and that slots shouldn't ask for any more. Repeatable. |
+| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call, or one decision of a gate, may take. |
 | `--object-time=MS` | `object_time_ms` | `50` | int | Milliseconds that it may take. |
 | `--object-isolation` | `object_isolation` | `false` | bool | A fresh memory for each call, which takes about 1 ms more. |
 
