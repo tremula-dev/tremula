@@ -46,12 +46,12 @@ def measure(name : String, prepare : Tremula::Cluster::Slot ->, &work : Tremula:
     10_000.times { |i| work.call(slot, 2_000 + i) }
     {(Time.instant - began).total_microseconds / 10_000, (GC.stats.total_bytes - bytes) / 10_000}
   end
-  times = rounds.map(&.[0]).sort
-  printf("%-22s %6.2f us (%5.2f-%5.2f)  %7.0f bytes\n", name, times[5], times[0], times[10], rounds.map(&.[1]).sort[5])
+  times = rounds.map(&.[0]).sort!
+  printf("%-22s %6.2f us (%5.2f-%5.2f)  %7.0f bytes\n", name, times[5], times[0], times[10], rounds.map(&.[1]).sort![5])
 end
 
 open = ->(slot : Tremula::Cluster::Slot) { run(slot, "call", "sales.x.open", Fields{"stock" => 1_000_000_i64}) }
 measure("reserve", open) { |slot, i| run(slot, "call", "sales.x.reserve", Fields{"hold" => "h#{i}", "ttl_ms" => 60_000_i64}) }
-measure("call that adds 1", ->(slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "call", "probe.x.incr", Fields.new) }
-measure("call that does nothing", ->(slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "call", "probe.x.noop", Fields.new) }
-measure("incr without a class", ->(slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "incr", "plain.x.number", 1_i64) }
+measure("call that adds 1", ->(_slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "call", "probe.x.incr", Fields.new) }
+measure("call that does nothing", ->(_slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "call", "probe.x.noop", Fields.new) }
+measure("incr without a class", ->(_slot : Tremula::Cluster::Slot) { }) { |slot, _| run(slot, "incr", "plain.x.number", 1_i64) }
