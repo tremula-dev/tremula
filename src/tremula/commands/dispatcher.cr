@@ -233,9 +233,9 @@ module Tremula
           # Only recorded by primaries as well. The class isn't needed any more.
           object = require_path(request)
           route = @engine.route(@engine.parse_path(object))
-          shard = @engine.shards[route.slot || raise InvalidPathError.new("#{object} is above the ownership roots")]
-          answer, changes, expired = Objects.apply(@engine, shard, request, now)
-          shard.accessed(route.owner_key, now)
+          owner = @engine.shards[route.slot || raise InvalidPathError.new("#{object} is above the ownership roots")]
+          answer, changes, expired = Objects.apply(@engine, owner, request, now)
+          owner.accessed(route.owner_key, now)
           Objects.announce(@engine, replaying ? nil : @broker, object, changes, expired, now)
           answer
         when "call"

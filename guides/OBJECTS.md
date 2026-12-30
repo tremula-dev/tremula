@@ -1,0 +1,79 @@
+# Objects with Behaviour
+
+This is a prototype. A *class* is a WebAssembly component that is attached to a path pattern. Everything that
+matches is an *object* with the methods of that class:
+
+```text
+tremula --store=... --object-class='sales.*=examples/objects/flash-sale/flash_sale.wasm'
+```
+
+```crystal
+client.call_method("sales.shoes.open", {"stock" => 100_i64})
+client.call_method("sales.shoes.reserve", {"hold" => "h1", "ttl_ms" => 60_000_i64})
+client.call_method("sales.shoes.confirm", {"hold" => "h1"})
+```
+
+A method reads and writes its object next to the data, while nobody else can change it. That replaces reading,
+deciding on the client, and trying again if someone else was faster.
+
+A batch with a guard on a *value*, such as `stock >= 1`, needs no second try either and costs about the same.
+Methods are for what guards can't express: decisions that depend on several values, things that have to happen
+when something expires, and rules that no client may get around.
+
+## Writing a class
+
+The interface is [object.wit](../src/tremula/objects/wit/object.wit). [flash-sale](../examples/objects/flash-sale/src/lib.rs)
+is an example in Rust, built with `cargo build --release --target wasm32-wasip2`.
+
+- The pattern consists of keys and `*`. Its matches have to be ownership roots or below them. Two patterns
+  must not match the same object.
+- Paths are relative to the object. There is no way to reach anything outside of it.
+- State belongs in the tree. An instance is reused for other objects and calls, so what a class keeps in its own
+  memory can turn up anywhere. `--object-isolation` prevents that, but is slow.
+- `context.now` is the time of the call, and `context.random-id` a random id. There are no files, no network, and
+  no environment.
+
+## What is guaranteed
+
+- **All or nothing.** The changes and the answer are one entry of the log. If the method returns an error, crashes,
+  or exceeds a limit, everything is as before, including versions, expiries, and indexes, and no event is sent.
+- **Runs once.** Replicas and recovery apply the recorded changes and never run the class. A repeated `write_id`
+  gets the recorded answer. Calls that were refused aren't recorded, and run again if they are repeated.
+- **Limits.** 10 million instructions and 50 ms, which can be changed, 16 MiB of memory, 10,000 changes, and
+  4 MiB for these. The time is only checked when the class uses the tree. In between, only the number of
+  instructions counts. Nothing else happens in the slot while a method runs.
+- **Consistency.** `durable` unless the call says otherwise.
+
+A call is one change for `version`, whatever it does to how many nodes.
+
+## Expiry
+
+If a class exports `expiry`, it is called for every node in its objects that expires, such as a hold. What it
+changes and the removal are one entry. The node is still there during the call.
+
+- Reads don't see the node from the moment it expires. Until the sweep, which runs every 100 ms, a
+  reader can find a hold gone but its stock not back yet.
+- Writes and calls don't: before a write to an object, everything in it that has expired is dealt with.
+- If the class fails or a node doesn't have it, the node stays in memory and is tried again after 100 ms, then 200 ms, and
+  so on up to 30 s. Until then, writes and calls for that object fail with `OVERDUE`. Deleting the whole object
+  is always possible.
+- If the object itself expires, or something above it, everything goes without a call.
+- Which patterns need this is part of the data of a slot. A primary without the class doesn't remove such nodes. There is
+  no way yet to take that back when a class is no longer used.
+
+## Memory limits and network splits
+
+- `allkeys-lru` removes whole ownership roots, and objects in them, without asking the class. An object that
+  must not get lost needs `noeviction`. `volatile-ttl` never removes parts of an object whose class handles expiry.
+- If a primary was cut off and another took over, calls that only the old one had are added later if nothing else
+  has changed the object since. Otherwise, they are left out as a whole, together with all later ones of that
+  object, and count as `conflicting_writes`. Somebody may have got an answer for such a call. This can only
+  happen to calls with less than `durable`.
+
+## Missing
+
+- A new storage format. Older versions don't know the entries `object.apply` and `object.guard`, nor the fourth part of a
+  slot's state. Don't mix them in a cluster.
+- Distributing classes, and changing them without a restart.
+- Handlers for conflicts, and moving objects to a new version of their class.
+- `call` in a batch.

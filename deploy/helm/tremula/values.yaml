@@ -29,7 +29,7 @@ store:
 
 # Who may connect. Changes take effect without a restart, usually within a minute or two.
 acl:
-  # A Secret with a key `tokens`, which has a line TOKEN:NAME:PREFIX=rwsa,... for each token. Instead of a token,
+  # A Secret with a key `tokens`, which has a line TOKEN:NAME:PREFIX=rwcsa,... for each token. Instead of a token,
   # there can be sha256: and its hash.
   existingSecret: ""
   # The same lines, for a Secret that this chart creates. Better only use hashes here.

@@ -256,7 +256,7 @@ given a `token`:
 
 If the server requires authentication, everything except `hello`, `auth`, and `ping` fails with
 `NOAUTH` until `hello` or `auth` succeeds. Connections that send nothing for 10 seconds before that are
-closed, and so are those whose token is taken away or gets other permissions. A token grants read, write, subscribe, and admin
+closed, and so are those whose token is taken away or gets other permissions. A token grants read, write, call, subscribe, and admin
 permission by path prefix. Every path a request touches is checked, including `sources`
 and the operations and guards of a batch.
 
@@ -286,6 +286,7 @@ In the tables, `?` after a type marks an optional value. `any` is any non-null v
 | `touch` | yes | - | - | bool: false if missing. Restarts the idle TTLs that apply to the path |
 | `pttl` | yes | - | - | int: milliseconds left, -1 without expiry, -2 if missing |
 | `batch` | optional | array | `guards` array | `{committed: true, results}` or `{committed: false, failed_guard}`; see [Batches](#batches) |
+| `call` | yes | map? | - | whatever the method answers. The path is that of the object and the name of the method, the value its arguments; see [Objects](OBJECTS.md) |
 
 `ttl_ms` is a time to live from now. `expires_at` is absolute, and wins if both are given.
 `idle_ttl_ms` restarts whenever the node or something below it is accessed. When a node expires
@@ -596,6 +597,8 @@ safe. The primary adds those that it doesn't have, each once:
 - All others, such as `set` and `del`, are only made if nothing else has changed that path since the
   slot went on. Otherwise they count as if they came before that change. `set` and `merge` with a map
   are looked at key by key.
+- What a call has changed in an [object](OBJECTS.md) is only made as a whole, and only if nothing else has changed
+  the object since the slot went on. After one call that is left out, so are the later ones of that object.
 - Leases aren't restored.
 
 `salvaged_writes` counts the writes that were added, `conflicting_writes` those of them that lost to a
