@@ -189,13 +189,13 @@ module Tremula
       end
 
       private def define_before(before : Awsm::Component::Linker::Interface) : Nil
-        {% for name in %w[get exists children kind size ttl] %}
+        {% for name in %w[get exists children kind size ttl details] %}
           define(before, {{ name }}) { |call, path| current.before { current.{{ name.id }}(path, call.result) } }
         {% end %}
       end
 
       private def define_tree(tree : Awsm::Component::Linker::Interface) : Nil
-        {% for name in %w[get exists children kind size ttl] %}
+        {% for name in %w[get exists children kind size ttl details] %}
           define(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
         {% end %}
         define(tree, "set") do |call, path|

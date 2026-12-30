@@ -84,8 +84,50 @@ module Tremula
 
       def ttl(path : String, result : Result) : Nil
         there, expires_at = @shard.expiry_within(resolve(path), @now)
-        ms = !there ? -2_i64 : expires_at ? (expires_at - @now).total_milliseconds.ceil.to_i64 : -1_i64
+        ms = !there ? -2_i64 : expires_at ? milliseconds_until(expires_at) : -1_i64
         result.write_case(0, ms)
+      end
+
+      private def milliseconds_until(time : Time) : Int64
+        (time - @now).total_milliseconds.ceil.to_i64
+      end
+
+      def details(path : String, result : Result) : Nil
+        found = Array({Array(String), Node}).new
+        @shard.inspect_within(resolve(path), @now) { |node| find_details(node, Array(String).new, found) if node }
+        result.write_case(0)
+        list = result.payload
+        list.allocate(found.size)
+        found.each_with_index do |(keys, node), i|
+          detail = list[i]
+          names = detail[0]
+          names.allocate(keys.size)
+          keys.each_with_index { |key, j| names[j].write(key) }
+          detail[1].write(node.type_name)
+          detail[2].write(node.expires_at.try { |time| milliseconds_until(time) } || -1_i64)
+        end
+      end
+
+      private def find_details(node : Node, keys : Array(String), found : Array({Array(String), Node})) : Nil
+        case content = node.value
+        when MapData
+          found << {keys.dup, node} if node.expires_at
+          content.each { |key, child| find_details_in(child, key, keys, found) }
+        when ListData
+          found << {keys.dup, node} if node.expires_at
+          content.each_with_index { |child, i| find_details_in(child, i.to_s, keys, found) }
+        when SlabHandle, String, Bytes, Int64, Float64, Bool
+          found << {keys.dup, node} if node.expires_at
+        else
+          found << {keys.dup, node}
+        end
+      end
+
+      private def find_details_in(child : Node, key : String, keys : Array(String), found : Array({Array(String), Node})) : Nil
+        return if child.expired?(@now)
+        keys << key
+        find_details(child, keys, found)
+        keys.pop
       end
 
       def set(path : String, value : Value, ttl_ms : Int64?, result : Result) : Nil

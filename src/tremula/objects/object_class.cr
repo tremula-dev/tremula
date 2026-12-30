@@ -1,7 +1,6 @@
 require "sync"
 require "digest/sha256"
 require "./gate"
-require "./schema"
 
 module Tremula
   module Objects
@@ -134,24 +133,15 @@ module Tremula
       # Adds a class from `PATTERN=FILE`, which can be followed by `,settings=FILE`, `,mode=report`, and
       # `,name=NAME`.
       def add(spec : String, limits : Limits) : Nil
-        pattern, file, options = Classes.parse(spec, "class", {"settings", "mode", "name"})
+        pattern, file, options = Classes.parse(spec)
         settings = options["settings"]?.try { |path| Classes.read(path) }
-        add(pattern, Classes.read(file), limits, options, settings, options["name"]? || File.basename(file, File.extname(file)))
-      end
-
-      # Adds a schema from `PATTERN=FILE`, which can be followed by `,mode=report` and `,name=NAME`.
-      def add_schema(spec : String, limits : Limits) : Nil
-        pattern, file, options = Classes.parse(spec, "schema", {"mode", "name"})
-        add(pattern, Schema.component, limits, options, Classes.read(file), options["name"]? || File.basename(file, File.extname(file)))
-      end
-
-      private def add(pattern : String, component : Bytes, limits : Limits, options : Hash(String, String), settings : Bytes?, name : String) : Nil
+        name = options["name"]? || File.basename(file, File.extname(file))
         report = case mode = options["mode"]? || "enforce"
                  when "enforce" then false
                  when "report"  then true
                  else                raise ArgumentError.new("The mode of #{name} must be enforce or report, not #{mode}")
                  end
-        add(ObjectClass.new(Pattern.new(pattern), component, limits, name, settings), report)
+        add(ObjectClass.new(Pattern.new(pattern), Classes.read(file), limits, name, settings), report)
       rescue ex : Awsm::Error::Base | Failure
         raise ArgumentError.new("Can't use #{name} for #{pattern}: #{ex.message}")
       end
@@ -165,13 +155,13 @@ module Tremula
       end
 
       # :nodoc:
-      def self.parse(spec : String, what : String, known : Enumerable(String)) : {String, String, Hash(String, String)}
+      def self.parse(spec : String) : {String, String, Hash(String, String)}
         pattern, _, rest = spec.partition('=')
         file, *options = rest.split(',')
-        raise ArgumentError.new("Invalid #{what} #{spec.inspect} (expected PATTERN=FILE)") if pattern.empty? || file.empty?
+        raise ArgumentError.new("Invalid class #{spec.inspect} (expected PATTERN=FILE)") if pattern.empty? || file.empty?
         pairs = options.to_h do |option|
           name, _, value = option.partition('=')
-          raise ArgumentError.new("Invalid #{what} #{spec.inspect}: unknown option #{option.inspect}") if value.empty? || !known.includes?(name)
+          raise ArgumentError.new("Invalid class #{spec.inspect}: unknown option #{option.inspect}") if value.empty? || !name.in?("settings", "mode", "name")
           {name, value}
         end
         {pattern, file, pairs}
