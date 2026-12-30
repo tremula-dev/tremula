@@ -2,6 +2,7 @@ require "../commands/dispatcher"
 require "tremula/paths"
 require "../shard"
 require "./slot_log"
+require "../objects/change"
 
 module Tremula
   module Cluster
@@ -99,17 +100,18 @@ module Tremula
         "stream.group.ack", "zset.add", "zset.incr", "bloom.add", "hll.add", "hll.merge", "ts.add", "bit.set",
       }
       # Making these twice isn't the same as making them once.
-      COUNTING = Set{"incr", "decr", "incr_float", "toggle", "list.push", "stream.add", "zset.incr"}
+      COUNTING = Set{"incr", "decr", "incr_float", "toggle", "list.push", "stream.add", "zset.incr", Objects::APPLY}
       # These are about a moment that is over.
-      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release"}
+      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release", Objects::GUARD}
 
       # Whether all of a write could be made up for.
       getter? complete = true
 
       # `since` is the version of the shard that the lost writes were based on. `replaced` tells
       # whether something that isn't there was removed since then. `own` tells whether a version
-      # comes from other lost writes.
-      def initialize(@shard : Shard, @dispatcher : Commands::Dispatcher, @since : UInt64, @own : UInt64 -> Bool, @replaced : Shard::Path -> Bool)
+      # comes from other lost writes. `broken` gets the objects of which a call was left out, because all
+      # later ones have to be left out, too.
+      def initialize(@shard : Shard, @dispatcher : Commands::Dispatcher, @since : UInt64, @own : UInt64 -> Bool, @replaced : Shard::Path -> Bool, @broken : Set(String) = Set(String).new)
       end
 
       # Whether some of a write was left out, because it may have been repeated already.
@@ -125,6 +127,8 @@ module Tremula
         if may_be_repeated
           certain = operations.reject { |operation| COUNTING.includes?(operation.op) }
           @doubtful = certain.size < operations.size
+          # Later calls have seen what this one did.
+          operations.each { |operation| operation.path.try { |path| @broken << path } if operation.op == Objects::APPLY }
           operations = certain
         end
         operations.each { |operation| add(operation, time, result) }
@@ -133,6 +137,7 @@ module Tremula
 
       private def add(request : Wire::Request, time : Time, result : Array(Wire::Request)) : Nil
         return if PASSING.includes?(request.op)
+        return add_call(request, result) if request.op == Objects::APPLY
         path = request.path || "."
         # Conditions were met at the time.
         opts = settle_times(request, time).reject("nx", "xx", "if_version")
@@ -159,6 +164,22 @@ module Tremula
           opts = opts.reject("id")
         end
         result << Wire::Request.new(request.op, request.path, value, opts.empty? ? nil : opts)
+      end
+
+      # What a call has changed fits together, and to what it found, so it is all or nothing. In contrast to
+      # other writes, it doesn't matter who has changed the object since.
+      private def add_call(request : Wire::Request, result : Array(Wire::Request)) : Nil
+        # What was over then has to be over here, too, and the class takes care of it.
+        return if Objects.expiry?(request)
+        object = request.path.not_nil!
+        path = Paths.parse(object)
+        version, exact = @shard.nearest_version(path)
+        if @broken.includes?(object) || (version > @since && (exact || @replaced.call(path)))
+          @broken << object
+          @complete = false
+          return
+        end
+        result << request
       end
 
       # Times count from when the write was made.
@@ -221,6 +242,8 @@ module Tremula
 
       @lineage = Lineage.new
       @salvaged = Array(Salvaged).new
+      # See `Salvage#initialize`.
+      @broken = Set(String).new
       # Called with writes that other copies may lack, when this copy is dropped. It is called
       # with the slot locked, so it must not wait.
       property on_lost : Proc(LostWrites, Nil)?
@@ -302,7 +325,7 @@ module Tremula
           paths.includes?(".") || (1..path.size).any? { |size| paths.includes?(Paths.join(path[0, size])) }
         end
         own = ->(version : UInt64) { @salvaged.any?(&.versions.includes?(version)) }
-        salvage = Salvage.new(@shard, @dispatcher, since, own, replaced)
+        salvage = Salvage.new(@shard, @dispatcher, since, own, replaced, @broken)
         lost.map do |entry|
           # A client that got no answer may have sent it again, which isn't remembered forever.
           doubt = entry.seq > confirmed && entry.id.try { |id| @history.forgotten?(id, entry.time, now) } == true
@@ -318,7 +341,14 @@ module Tremula
           next if @salvaged.any?(&.seqs.includes?(entry.seq))
           request = BinaryPath.decode(entry.payload)
           operations = request.op == "batch" ? Commands::Schema.batch_ops(request) : [request]
-          operations.each { |operation| result << (operation.path || ".") unless Salvage::ADDING.includes?(operation.op) || operation.op == "sweep" }
+          operations.each do |operation|
+            case operation.op
+            when Objects::APPLY then Objects.replaced_by(operation) { |path| result << path }
+            when Objects::GUARD, "sweep"
+            else
+              result << (operation.path || ".") unless Salvage::ADDING.includes?(operation.op)
+            end
+          end
         end
         result
       end

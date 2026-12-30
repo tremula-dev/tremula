@@ -122,6 +122,7 @@ module Tremula
           pinned = Commands::Dispatcher.new(@engine.pinned(shard.id), @broker, manage_memory: false)
           slot = Slot.new(shard, pinned, @log_budget, -> { @council.certain? })
           shard.journal = Journal.new(self, slot)
+          slot.classes = @settings.classes
           slot.on_lost = ->(lost : LostWrites) { keep_lost(lost) }
           @disk.try { |disk| slot.record_in(disk) }
           @slots << slot
@@ -965,7 +966,7 @@ module Tremula
         now = FastClock.now
         changed = false
         @slots.each do |slot|
-          next unless slot.role.primary? && slot.shard.expiry_heap_size > 0
+          next unless slot.role.primary? && (slot.shard.expiry_heap_size > 0 || slot.overdue?)
           freed = Array(String).new
           changed = true if slot.sweep(now, SWEEP_BATCH) { |path| freed << path }
           freed.each do |path|

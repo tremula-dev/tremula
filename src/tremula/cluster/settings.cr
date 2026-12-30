@@ -1,5 +1,6 @@
 require "tremula/cluster/clock"
 require "./manifest"
+require "../objects/object_class"
 
 module Tremula
   module Cluster
@@ -61,6 +62,8 @@ module Tremula
       property? journal_sync : Bool = false
       # What writes wait for unless they say something else.
       property write_consistency : String = "durable"
+      # What objects can do. All nodes should have the same classes.
+      property classes : Objects::Classes = Objects::Classes::NONE
 
       def initialize
       end

@@ -10,6 +10,7 @@ require "tremula/wire/codec"
 require "tremula/wire/frame"
 require "../fast_clock"
 require "./batch"
+require "../objects/change"
 
 module Tremula
   module Commands
@@ -228,6 +229,17 @@ module Tremula
         when "sweep"
           # Only recorded by primaries, so that replicas free the same nodes.
           @engine.sweep_expired(now, Int32::MAX).to_i64
+        when Objects::APPLY
+          # Only recorded by primaries as well. The class isn't needed any more.
+          object = require_path(request)
+          route = @engine.route(@engine.parse_path(object))
+          shard = @engine.shards[route.slot || raise InvalidPathError.new("#{object} is above the ownership roots")]
+          answer, changes, expired = Objects.apply(@engine, shard, request, now)
+          shard.accessed(route.owner_key, now)
+          Objects.announce(@engine, replaying ? nil : @broker, object, changes, expired, now)
+          answer
+        when "call"
+          raise ClientError.new("NOCLASS", "Objects need a server with --store and --object-class")
           # --- Leases with Fencing Tokens ---
         when "lease.acquire"
           path = require_path(request)
