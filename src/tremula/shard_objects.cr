@@ -1,4 +1,5 @@
 require "./shard"
+require "./shard_undo"
 
 module Tremula
   # What objects with behaviour need of a shard (see `Objects`): several changes that can be undone
@@ -10,28 +11,6 @@ module Tremula
       abstract def object_size(segments : Path) : Int32?
     end
 
-    # What a transaction has changed so far. Only touched nodes are part of it, so it doesn't matter
-    # how large the object is.
-    private class Undo
-      record State, node : Node, version : UInt64, expires_at : Time?, idle_ttl_ms : Int64?, own_bytes : Int64
-      record Swap, parent : Node, key : String, old : Node?
-      record Number, node : Node, old : Int64
-
-      # All that a transaction changes gets the same version.
-      getter version : UInt64
-      getter used_bytes : Int64
-      getter? dirty : Bool
-      getter states = Array(State).new
-      # In the order in which they were made, because one can be about what another one put there.
-      getter changes = Array(Swap | Number).new
-      getter reminders = Array({Node, Path}).new
-      property? changed = false
-
-      def initialize(@version, @used_bytes, @dirty)
-      end
-    end
-
-    @undo : Undo?
     @guard : Guard?
     # Reminders of the nodes that `@guard` is about. They aren't in `@heap`, so that neither the sweep
     # nor eviction finds them.
@@ -43,55 +22,15 @@ module Tremula
     #
     # The block may only use the methods below to change anything.
     def transaction(& : -> Bool) : Bool
-      synchronize do
-        raise ArgumentError.new("Transactions can't be nested") if @undo
-        @undo = undo = Undo.new(@version + 1, @used_bytes, @dirty)
-        done = false
-        begin
-          done = yield
-        ensure
-          @undo = nil
-          if done && undo.changed?
-            keep(undo)
-          else
-            take_back(undo)
-          end
-        end
-        undo.changed? && done
+      attempt do
+        undo = @undo.not_nil!
+        undo.version = @version + 1
+        undo.changed = false
+        next false unless yield && undo.changed?
+        @version = undo.version
+        @dirty = true
+        true
       end
-    end
-
-    private def keep(undo : Undo) : Nil
-      @version = undo.version
-      @dirty = true
-      undo.changes.each { |change| change.old.try(&.release!(@slab)) if change.is_a?(Undo::Swap) }
-      undo.reminders.each { |node, segments| schedule(node, segments) }
-    end
-
-    private def take_back(undo : Undo) : Nil
-      undo.changes.reverse_each do |change|
-        case change
-        in Undo::Number then change.node.value = change.old
-        in Undo::Swap
-          map = change.parent.map?.not_nil!
-          map[change.key]?.try(&.release!(@slab))
-          if old = change.old
-            map[change.key] = old
-          else
-            map.delete(change.key)
-          end
-        end
-      end
-      undo.states.reverse_each do |state|
-        node = state.node
-        node.version = state.version
-        node.expires_at = state.expires_at
-        node.idle_ttl_ms = state.idle_ttl_ms
-        node.own_bytes = state.own_bytes
-      end
-      settle(undo.used_bytes - @used_bytes)
-      @dirty = undo.dirty?
-      @trail.clear
     end
 
     # --- Within a transaction ---
@@ -108,7 +47,7 @@ module Tremula
         map[key_of(segments[i])] = node
         node = Node.new(map, version: undo.version)
       end
-      swap(undo, @trail.last, key_of(segments[level]), node)
+      put_child(@trail.last, @trail.last.map?.not_nil!, key_of(segments[level]), node)
       mark(undo)
       undo.reminders << {target, segments} if expires_at
     end
@@ -118,8 +57,8 @@ module Tremula
       undo = @undo.not_nil!
       return put_within(segments, number, nil, now) unless approach(undo, segments, now)
       node = @trail.last
-      old = node.value.as?(Int64) || raise wrong_type(node, "an integer")
-      undo.changes << Undo::Number.new(node, old)
+      raise wrong_type(node, "an integer") unless node.value.is_a?(Int64)
+      undo.steps << Undo::ContentStep.new(node, owned: true)
       node.value = number
       mark(undo)
     end
@@ -129,7 +68,7 @@ module Tremula
       undo = @undo.not_nil!
       return false unless approach(undo, segments, now)
       @trail.pop
-      swap(undo, @trail.last, key_of(segments.last), nil)
+      unlink(@trail.last, key_of(segments.last))
       mark(undo)
       true
     end
@@ -179,24 +118,12 @@ module Tremula
 
     private def preserve(undo : Undo, node : Node) : Nil
       # Those that have the new version already are new, or have been preserved.
-      return if node.version == undo.version
-      undo.states << Undo::State.new(node, node.version, node.expires_at, node.idle_ttl_ms, node.own_bytes)
+      undo.preserve(node) unless node.version == undo.version
     end
 
     private def mark(undo : Undo) : Nil
       @trail.each(&.version = undo.version)
       undo.changed = true
-    end
-
-    # Puts `node` where another one may be. That is only released at the end.
-    private def swap(undo : Undo, parent : Node, key : String, node : Node?) : Nil
-      map = parent.map?.not_nil!
-      old = node ? map[key]? : map.delete(key)
-      undo.changes << Undo::Swap.new(parent, key, old)
-      map[key] = node if node
-      delta = (node ? 1 : 0) - (old ? 1 : 0)
-      parent.own_bytes += delta * Node.entry_bytes(key)
-      settle(delta * Node.entry_bytes(key) + (node.try(&.total_bytes) || 0_i64) - (old.try(&.total_bytes) || 0_i64))
     end
 
     private def key_of(segment : Pathological::PathSegment) : String

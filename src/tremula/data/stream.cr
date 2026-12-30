@@ -70,8 +70,11 @@ module Tremula
       property last_delivered_id : StreamId
       getter pending : Hash(StreamId, PendingEntry)
 
-      def initialize(@name : String, @last_delivered_id : StreamId = StreamId::MIN)
-        @pending = Hash(StreamId, PendingEntry).new
+      def initialize(@name : String, @last_delivered_id : StreamId = StreamId::MIN, @pending = Hash(StreamId, PendingEntry).new)
+      end
+
+      def dup : ConsumerGroup
+        ConsumerGroup.new(@name, @last_delivered_id, @pending.dup)
       end
     end
 
@@ -82,7 +85,7 @@ module Tremula
       getter last_id : StreamId
       property max_len : Int64?
       property max_age_ms : Int64?
-      getter groups : Hash(String, ConsumerGroup)
+      property groups : Hash(String, ConsumerGroup)
       # What the entries take.
       @approx_bytes : Int64
       # What an entry that a consumer hasn't acknowledged takes.
@@ -113,6 +116,7 @@ module Tremula
         max_len : Int64? = nil,
         max_age_ms : Int64? = nil,
         now : Time = Time.utc,
+        change : Change? = nil,
       ) : StreamEntry
         now_ms = now.to_unix_ms
         entry_id = if explicit = id
@@ -140,14 +144,52 @@ module Tremula
         @last_id = entry_id
         @approx_bytes += entry.approx_bytes
 
-        apply_trim!(effective_max_len, cutoff_ms)
+        change.try(&.added = entry)
+        apply_trim!(effective_max_len, cutoff_ms, change)
 
         entry
       end
 
-      def trim!(max_len : Int64? = nil, max_age_ms : Int64? = nil, now : Time = Time.utc) : Int64
+      def trim!(max_len : Int64? = nil, max_age_ms : Int64? = nil, now : Time = Time.utc, change : Change? = nil) : Int64
         cutoff_ms = validate_trim!(max_len, max_age_ms, now)
-        apply_trim!(max_len, cutoff_ms)
+        apply_trim!(max_len, cutoff_ms, change)
+      end
+
+      # What an `append` or `trim!` has done, so that it can be taken back and repeated.
+      class Change
+        property added : StreamEntry?
+        getter removed = Array(StreamEntry).new
+        getter last_id : StreamId
+        getter bytes : Int64
+
+        def initialize(stream : StreamData)
+          @last_id = stream.last_id
+          @bytes = stream.entry_bytes
+        end
+      end
+
+      # :nodoc:
+      def entry_bytes : Int64
+        @approx_bytes
+      end
+
+      def take_back(change : Change) : Nil
+        change.removed.reverse_each { |entry| @entries.unshift(entry) }
+        @entries.pop if change.added
+        @last_id = change.last_id
+        @approx_bytes = change.bytes
+      end
+
+      def repeat(change : Change) : Nil
+        if entry = change.added
+          @entries << entry
+          @last_id = entry.id
+          @approx_bytes += entry.approx_bytes
+        end
+        change.removed.each do |entry|
+          @entries.shift
+          @approx_bytes = Math.max(96_i64, @approx_bytes - entry.approx_bytes)
+        end
       end
 
       private def validate_trim!(max_len : Int64?, max_age_ms : Int64?, now : Time) : Int64?
@@ -161,12 +203,13 @@ module Tremula
         nil
       end
 
-      private def apply_trim!(max_len : Int64?, cutoff_ms : Int64?) : Int64
+      private def apply_trim!(max_len : Int64?, cutoff_ms : Int64?, change : Change? = nil) : Int64
         removed = 0_i64
 
         if cutoff = cutoff_ms
           while !@entries.empty? && @entries.first.id.timestamp_ms < cutoff
             e = @entries.shift
+            change.try(&.removed.<<(e))
             @approx_bytes = Math.max(96_i64, @approx_bytes - e.approx_bytes)
             removed += 1
           end
@@ -175,6 +218,7 @@ module Tremula
         if cap = max_len
           while @entries.size > cap
             e = @entries.shift
+            change.try(&.removed.<<(e))
             @approx_bytes = Math.max(96_i64, @approx_bytes - e.approx_bytes)
             removed += 1
           end
