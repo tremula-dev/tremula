@@ -1,5 +1,5 @@
-require "../types"
-require "./write_id"
+require "tremula/types"
+require "tremula/cluster/write_id"
 
 module Tremula
   module Cluster

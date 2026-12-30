@@ -3,11 +3,11 @@ require "../engine_ext"
 require "../engine_index"
 require "../pubsub"
 require "../metrics"
-require "../types"
-require "../errors"
-require "../version"
-require "../wire/codec"
-require "../wire/frame"
+require "tremula/types"
+require "tremula/errors"
+require "tremula/version"
+require "tremula/wire/codec"
+require "tremula/wire/frame"
 require "../fast_clock"
 require "./batch"
 
@@ -59,8 +59,12 @@ module Tremula
           raise ClientError.new("ERR", "There is no object store to save to")
           # --- Tree / Document ---
         when "get"
-          path = require_path(request)
-          @engine.get(path, now)
+          if segs = request.resolved_segments
+            @engine.get_segments(segs, now)
+          else
+            path = require_path(request)
+            @engine.get(path, now)
+          end
         when "get_meta"
           path = require_path(request)
           @engine.get_meta(path, now)
@@ -76,7 +80,11 @@ module Tremula
           keep_ttl = opt_bool(opts, "keep_ttl")
           if_version = opt_int64(opts, "if_version").try(&.to_u64)
 
-          ok = @engine.set(path, val, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, nx: nx, xx: xx, keep_ttl: keep_ttl, if_version: if_version, now: now)
+          ok = if segs = request.resolved_segments
+                 @engine.set_segments(segs, val, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, nx: nx, xx: xx, keep_ttl: keep_ttl, if_version: if_version, now: now, fallback_path: path)
+               else
+                 @engine.set(path, val, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, nx: nx, xx: xx, keep_ttl: keep_ttl, if_version: if_version, now: now)
+               end
           if ok
             mutated = true
             notify_path = path
@@ -95,7 +103,11 @@ module Tremula
           raise ClientError.new("ERR", "merge requires a non-nil value") if val.nil?
 
           expires_at = extract_expiry(opts, now)
-          ok = @engine.merge(path, val, expires_at: expires_at, now: now)
+          ok = if segs = request.resolved_segments
+                 @engine.merge_segments(segs, val, expires_at: expires_at, now: now, fallback_path: path)
+               else
+                 @engine.merge(path, val, expires_at: expires_at, now: now)
+               end
           if ok
             mutated = true
             notify_path = path
@@ -105,7 +117,11 @@ module Tremula
           ok
         when "del"
           path = require_path(request)
-          deleted = @engine.delete(path, now)
+          deleted = if segs = request.resolved_segments
+                      @engine.delete_segments(segs, now)
+                    else
+                      @engine.delete(path, now)
+                    end
           if deleted > 0
             mutated = true
             notify_path = path
@@ -113,11 +129,19 @@ module Tremula
           end
           deleted
         when "exists"
-          path = require_path(request)
-          @engine.exists?(path, now)
+          if segs = request.resolved_segments
+            @engine.exists_segments?(segs, now)
+          else
+            path = require_path(request)
+            @engine.exists?(path, now)
+          end
         when "type"
-          path = require_path(request)
-          @engine.type_of(path, now) || "none"
+          if segs = request.resolved_segments
+            @engine.type_of_segments(segs, now) || "none"
+          else
+            path = require_path(request)
+            @engine.type_of(path, now) || "none"
+          end
         when "children"
           path = request.path || "."
           @engine.children(path, now).map(&.as(Value))
@@ -137,7 +161,11 @@ module Tremula
         when "incr"
           path = require_path(request)
           delta = optional_int(request) || 1_i64
-          val = @engine.incr_by(path, delta, now)
+          val = if segs = request.resolved_segments
+                  @engine.incr_by_segments(segs, delta, now)
+                else
+                  @engine.incr_by(path, delta, now)
+                end
           mutated = true
           notify_path = path
           notify_op = "incr"
@@ -146,7 +174,11 @@ module Tremula
         when "decr"
           path = require_path(request)
           delta = optional_int(request) || 1_i64
-          val = @engine.incr_by(path, -delta, now)
+          val = if segs = request.resolved_segments
+                  @engine.incr_by_segments(segs, -delta, now)
+                else
+                  @engine.incr_by(path, -delta, now)
+                end
           mutated = true
           notify_path = path
           notify_op = "decr"

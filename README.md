@@ -13,8 +13,19 @@ Instead of a flat keyspace, the whole store is one tree, and every command works
 - **Data types at any path**: maps, lists, sets, sorted sets, streams with consumer groups, Bloom filters, HyperLogLogs, time series, and bitmaps.
 - **Subscriptions**: follow a stream, watch a subtree, or get a query's new result when it changes, on the same connection as everything else. A client that misses something is told so.
 - **Cluster**: all data is in memory on a primary and at least one replica. Any node takes any request. Every write is in an object store before the client gets its answer, unless it asks for less. That store also decides who is in charge, and is the only other thing a cluster needs.
-- **Protocol**: CBOR in 8-byte frames, specified in [docs/PROTOCOL.md](docs/PROTOCOL.md) with test vectors.
-- **Operations**: backups, upgrades without interruption, checksums for everything that is stored, memory limits with eviction, limits for each client, ACLs by path prefix, TLS for clients and between nodes, new tokens and certificates without a restart, Prometheus metrics with alerts, an interactive shell, a container image, and a [Helm chart](deploy/helm/tremula). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- **Protocol**: CBOR in 8-byte frames, specified in [guides/PROTOCOL.md](guides/PROTOCOL.md) with test vectors.
+- **Operations**: backups, upgrades without interruption, checksums for everything that is stored, memory limits with eviction, limits for each client, ACLs by path prefix, TLS for clients and between nodes, new tokens and certificates without a restart, Prometheus metrics with alerts, an interactive shell, a container image, and a [Helm chart](deploy/helm/tremula). See [guides/OPERATIONS.md](guides/OPERATIONS.md).
+
+## Guides
+
+Full product documentation lives in [guides/](guides/README.md):
+
+- [Data Model, Types & Queries](guides/DATA_MODEL_AND_TYPES.md) — tree hierarchy, ownership roots, all 15 node types, bitmaps, path/query syntax, cascading expiry, versioning, and eviction.
+- [Command Reference](guides/COMMANDS.md) — every operation, parameter, option, return shape, ACL requirement, batchability, and error code.
+- [CLI, Configuration & Clients](guides/CLI_AND_CLIENTS.md) — server flags & YAML config, interactive `shell`, `backup`/`restore`, Crystal `Client` & `ClusterClient` APIs, admin HTTP endpoints, ACLs, and TLS.
+- [Architecture & Clustering](guides/ARCHITECTURE.md) — engine internals, sharding, Paxos elections, failover, replication, object-store durability, local journals, and partition salvage.
+- [Wire Protocol Specification](guides/PROTOCOL.md) — normative binary frame format, CBOR subset, schema tables, slot routing, and hex test vectors.
+- [Operations Runbook](guides/OPERATIONS.md) — Kubernetes deployment, sizing, client limits, backups & restores, rolling upgrades, secret rotation, metrics, and alert response.
 
 ## Quick start
 
@@ -62,7 +73,7 @@ docker build -t tremula .
 docker run -p 7420:7420 tremula --allow-unauthenticated --max-memory 500000000 --eviction allkeys-lru
 ```
 
-The image runs as a user without privileges, and listens on all interfaces. For Kubernetes, there is a [Helm chart](deploy/helm/tremula), and [docs/OPERATIONS.md](docs/OPERATIONS.md#installing-it-in-kubernetes) explains how to install it. There is no published image yet.
+The image runs as a user without privileges, and listens on all interfaces. For Kubernetes, there is a [Helm chart](deploy/helm/tremula), and [guides/OPERATIONS.md](guides/OPERATIONS.md#installing-it-in-kubernetes) explains how to install it. There is no published image yet.
 
 All options can be in a YAML file (`--config`), with underscores and, for times, the unit in the name: `flush_interval_ms`. See `--help`.
 
@@ -126,7 +137,7 @@ A failed node doesn't make writes fail. A write to a slot without a primary wait
 
 A write that has failed may still take effect later, unless the message says that it had none. If a node fails while it handles a write, the node that the client is connected to sends the write to the next primary. Each write has an id that is stored with the data, so a primary recognises what it already has, and nothing is applied twice.
 
-`ClusterClient` does the same if the node it is connected to fails. A plain `Client` loses its connection in that case, and can't know what became of the writes that had no reply; to repeat them safely, give them a [`write_id`](docs/PROTOCOL.md#write-ids). Writes that make no sense or aren't allowed, such as `incr` on a text, still get an error, and so does `noeviction` when the memory is full.
+`ClusterClient` does the same if the node it is connected to fails. A plain `Client` loses its connection in that case, and can't know what became of the writes that had no reply; to repeat them safely, give them a [`write_id`](guides/PROTOCOL.md#write-ids). Writes that make no sense or aren't allowed, such as `incr` on a text, still get an error, and so does `noeviction` when the memory is full.
 
 ### When something fails
 
@@ -171,16 +182,16 @@ A path is a dot-separated list of keys, each made of letters, digits, `_`, and `
 - If a node returns after more than an hour with increments or list and stream entries of which it doesn't know that they were confirmed, their clients may have repeated them somewhere else. They are left out, and `abandoned_writes` counts them.
 - Writes wait when there are 256 MB of them that the object store doesn't have yet, or a quarter of `--max-memory` if that is less, because the object store is slower than the clients or can't be reached.
 - Without the object store, no node can be replaced. Two copies are enough to survive one failure after the other, but not two within the same moment; use `--replication-factor 3` for that.
-- Tremula hasn't been released yet. From the first release on, nodes of different versions can work together during an [upgrade](docs/OPERATIONS.md#upgrades), and later versions can read what earlier ones stored. Until then, anything can still change.
+- Tremula hasn't been released yet. From the first release on, nodes of different versions can work together during an [upgrade](guides/OPERATIONS.md#upgrades), and later versions can read what earlier ones stored. Until then, anything can still change.
 - A node only keeps a limited number of writes waiting (1024 for each connection, 100,000 altogether) and reads no more from its clients until there is room. Waiting writes are in the memory of the node that received them, so if that node crashes, only the client can repeat them.
 - Repeated writes are recognised for an hour after the last write of the same client to the slot.
 - With only one node, or `--replication-factor 1`, `replicated` writes wait for the object store, too. If a node fails within moments after it got a slot, the others take a second to go on without it, because it may have had writes that aren't stored.
 - Batches are atomic within one slot, which means below one ownership root. Nothing is atomic across slots.
 - An ownership root can't be larger than what one node can hold, nor be busier than one node can handle.
-- The shard depth of a namespace can only be changed while it is empty. The number of slots of a cluster is fixed, too. Only a [restore into a new cluster](docs/OPERATIONS.md#changing-the-number-of-slots) can change them, during which nothing can be written.
+- The shard depth of a namespace can only be changed while it is empty. The number of slots of a cluster is fixed, too. Only a [restore into a new cluster](guides/OPERATIONS.md#changing-the-number-of-slots) can change them, during which nothing can be written.
 - Saving a complete copy of a slot, or sending one to a new replica, pauses that slot while it is encoded.
 - After a crash, a node without a journal that comes back alone waits for its own old lease to end before it takes writes.
-- `--max-memory` counts replicas as well, but not everything that the process needs, which can be [three to four times as much](docs/OPERATIONS.md#sizing). After an eviction policy has removed something, it is gone: it isn't loaded from the object store again. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
+- `--max-memory` counts replicas as well, but not everything that the process needs, which can be [three to four times as much](guides/OPERATIONS.md#sizing). After an eviction policy has removed something, it is gone: it isn't loaded from the object store again. With `noeviction`, a node that is full rejects writes, but still accepts what it has to replicate.
 - A node that is written to all the time uploads up to about 20 to 50 objects per second, depending on how long an upload takes. Where requests cost money, that adds up: at $5 per million, 30 per second are about $13 a day for each node. `--flush-interval 1000` limits it to one per second, but then `replicated` writes are only in memory and in the journals for that long. `durable` writes never wait for the interval.
 - With `--allow-unauthenticated`, everybody who can connect can read and write everything. Everybody who can read the object store can read all data, and the secret that nodes use among each other, unless that comes from a file (`--peer-secret-file`).
 - Clients exist only for Crystal so far.
@@ -219,6 +230,6 @@ deploy/test/kubernetes.sh
 
 The [workflow](.github/workflows/ci.yml) runs all of this on Linux, and scans the image for vulnerabilities. [Another one](.github/workflows/release.yml) publishes a version when a tag such as `v0.1.0` is pushed: the image for x86-64 and ARM, the chart, and programs for Linux.
 
-`vendor/pathological` is a copy of that library, because it isn't published anywhere yet. All other dependencies are fixed in `shard.lock`.
+`pathological` currently points to the sibling checkout at `../pathological` until it is published. All other dependencies are fixed in `shard.lock`.
 
 `spec/cluster_store_spec.cr`, `spec/cluster_failover_spec.cr`, `spec/cluster_failure_spec.cr`, and `spec/cluster_writes_spec.cr` have the failure scenarios, and `spec/process_spec.cr` runs and kills real processes.

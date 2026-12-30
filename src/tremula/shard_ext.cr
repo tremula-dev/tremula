@@ -8,7 +8,7 @@ module Tremula
     # absent. The block may set `changed` to false, and `grown` to the bytes added if
     # finding that out afterwards would be slow.
     private macro change(type, label, fresh, &block)
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
         changed = true
@@ -40,7 +40,7 @@ module Tremula
 
     # Like `change`, but returns `absent` if there is nothing at `segments`.
     private macro change_existing(type, label, absent, &block)
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         if trace(segments, now)
           %node = @trail.last
@@ -63,15 +63,13 @@ module Tremula
 
     # Runs the block with the collection at `segments` without changing it.
     private macro view(type, label, absent, &block)
-      @mutex.synchronize do
-        validate_concrete_path!(segments)
-        read(segments, now) do |%node|
-          if %node
-            {{block.args.first}} = %node.value.as?({{type}}) || raise wrong_type(%node, {{label}})
-            {{block.body}}
-          else
-            {{absent}}
-          end
+      validate_concrete_path!(segments)
+      read(segments, now) do |%node|
+        if %node
+          {{block.args.first}} = %node.value.as?({{type}}) || raise wrong_type(%node, {{label}})
+          {{block.body}}
+        else
+          {{absent}}
         end
       end
     end
@@ -164,6 +162,30 @@ module Tremula
     ) : Data::StreamEntry
       change(Data::StreamData, "a stream", Data::StreamData.new(max_len: max_len, max_age_ms: max_age_ms)) do |stream|
         stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now)
+      end
+    end
+
+    # Zero-parse dotted fast path for `stream.add` when the stream node already exists.
+    def stream_add_dotted(
+      dp : DottedPath | Pathological::EncodedPath,
+      depth : Int32,
+      payload : Value,
+      max_len : Int64? = nil,
+      max_age_ms : Int64? = nil,
+      now : Time = Time.utc,
+    ) : Data::StreamEntry
+      synchronize do
+        now = clamp(now)
+        if trace_dotted(dp, now)
+          node = @trail.last
+          stream = node.value.as?(Data::StreamData) || raise wrong_type(node, "a stream")
+          entry = stream.append(payload, id: nil, max_len: max_len, max_age_ms: max_age_ms, now: now)
+          recount(node)
+          commit
+          track_access(dp.prefix_string(depth), now) if @budget.track_access?
+          return entry
+        end
+        stream_add(dp.to_segments, payload, max_len: max_len, max_age_ms: max_age_ms, owner_key: dp.prefix_string(depth), now: now)
       end
     end
 
@@ -387,7 +409,7 @@ module Tremula
     end
 
     def bit_set(segments : Path, offset : Int64, value : Int64, owner_key : String? = nil, now : Time = Time.utc) : Int64
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
         exists = trace(segments, now)

@@ -1,3 +1,4 @@
+require "sync"
 require "digest/sha256"
 require "openssl"
 require "./config"
@@ -27,7 +28,7 @@ module Tremula
     getter peer_secrets : Array(String)?
 
     @fingerprint : String
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
     @problem : String?
 
     # Raises if anything is wrong.

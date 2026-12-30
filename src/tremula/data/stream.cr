@@ -1,5 +1,5 @@
-require "../types"
-require "../errors"
+require "tremula/types"
+require "tremula/errors"
 
 module Tremula
   module Data
@@ -42,7 +42,9 @@ module Tremula
       getter approx_bytes : Int64
 
       def initialize(@id : StreamId, @payload : Value)
-        @approx_bytes = 64_i64 + ValueHelpers.estimate_bytes(@payload)
+        # ValueHelpers.estimate_bytes already accounts for the 32-byte Value slot;
+        # StreamEntry adds StreamId (16B) + approx_bytes (8B) = 24B inline in Deque.
+        @approx_bytes = 24_i64 + ValueHelpers.estimate_bytes(@payload)
       end
 
       def to_value : Hash(String, Value)
@@ -76,7 +78,7 @@ module Tremula
     # Append-only structured log supporting bounded retention (max_len / max_age_ms)
     # and competing consumer groups.
     class StreamData
-      getter entries : Array(StreamEntry)
+      getter entries : Deque(StreamEntry)
       getter last_id : StreamId
       property max_len : Int64?
       property max_age_ms : Int64?
@@ -87,7 +89,7 @@ module Tremula
       PENDING_BYTES = 128_i64
 
       def initialize(@max_len : Int64? = nil, @max_age_ms : Int64? = nil)
-        @entries = Array(StreamEntry).new
+        @entries = Deque(StreamEntry).new
         @last_id = StreamId::MIN
         @groups = Hash(String, ConsumerGroup).new
         @approx_bytes = 96_i64
@@ -163,26 +165,18 @@ module Tremula
         removed = 0_i64
 
         if cutoff = cutoff_ms
-          drop_count = 0
-          @entries.each do |e|
-            break if e.id.timestamp_ms >= cutoff
+          while !@entries.empty? && @entries.first.id.timestamp_ms < cutoff
+            e = @entries.shift
             @approx_bytes = Math.max(96_i64, @approx_bytes - e.approx_bytes)
-            drop_count += 1
-          end
-          if drop_count > 0
-            @entries.shift(drop_count)
-            removed += drop_count
+            removed += 1
           end
         end
 
         if cap = max_len
-          if @entries.size > cap
-            excess = @entries.size - cap.to_i32
-            excess.times do
-              e = @entries.shift
-              @approx_bytes = Math.max(96_i64, @approx_bytes - e.approx_bytes)
-              removed += 1
-            end
+          while @entries.size > cap
+            e = @entries.shift
+            @approx_bytes = Math.max(96_i64, @approx_bytes - e.approx_bytes)
+            removed += 1
           end
         end
 
@@ -190,24 +184,57 @@ module Tremula
       end
 
       def range(start_id : StreamId = StreamId::MIN, end_id : StreamId = StreamId::MAX, count : Int32? = nil) : Array(StreamEntry)
+        return Array(StreamEntry).new if @entries.empty? || start_id > end_id || (count && count <= 0)
+        idx = lower_bound_id(start_id)
         result = Array(StreamEntry).new
-        @entries.each do |entry|
-          next if entry.id < start_id
+        while idx < @entries.size
+          entry = @entries[idx]
           break if entry.id > end_id
           result << entry
           break if count && result.size >= count
+          idx += 1
         end
         result
       end
 
       def after(after_id : StreamId, count : Int32? = nil) : Array(StreamEntry)
+        return Array(StreamEntry).new if @entries.empty? || (count && count <= 0)
+        idx = upper_bound_id(after_id)
         result = Array(StreamEntry).new
-        @entries.each do |entry|
-          next if entry.id <= after_id
-          result << entry
+        while idx < @entries.size
+          result << @entries[idx]
           break if count && result.size >= count
+          idx += 1
         end
         result
+      end
+
+      private def lower_bound_id(target : StreamId) : Int32
+        lo = 0
+        hi = @entries.size
+        while lo < hi
+          mid = (lo + hi) // 2
+          if @entries[mid].id < target
+            lo = mid + 1
+          else
+            hi = mid
+          end
+        end
+        lo
+      end
+
+      private def upper_bound_id(target : StreamId) : Int32
+        lo = 0
+        hi = @entries.size
+        while lo < hi
+          mid = (lo + hi) // 2
+          if @entries[mid].id <= target
+            lo = mid + 1
+          else
+            hi = mid
+          end
+        end
+        lo
       end
 
       # --- Consumer Groups ---

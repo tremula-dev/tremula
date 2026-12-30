@@ -1,5 +1,5 @@
 require "digest/crc32"
-require "../errors"
+require "tremula/errors"
 
 module Tremula
   module Storage

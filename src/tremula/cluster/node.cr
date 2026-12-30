@@ -62,10 +62,10 @@ module Tremula
       # The number of the latest segment, and which node it is of.
       @segments = 0_i64
       @segments_of = ""
-      @adopting = Mutex.new(:reentrant)
+      @adopting = Sync::Mutex.new(:reentrant)
       # Held while slots are given to other nodes.
-      @managing = Mutex.new(:reentrant)
-      @flushing = Mutex.new
+      @managing = Sync::Mutex.new(:reentrant)
+      @flushing = Sync::Mutex.new
       # Wakes the fiber that manages the slots.
       @news = Channel(Nil).new(1)
       @load_requests = Channel(Nil).new(1)
@@ -78,10 +78,10 @@ module Tremula
       @epoch = 0_i64
       @joined = false
       @incoming = Hash(Int32, {Int64, IO::Memory}).new
-      @incoming_mutex = Mutex.new
+      @incoming_mutex = Sync::Mutex.new
       @touches = Channel(String).new(1024)
       @touching = Set(String).new
-      @touching_mutex = Mutex.new
+      @touching_mutex = Sync::Mutex.new
       @finished = Channel(Nil).new
       # Whether nothing can be passed on to other nodes any more.
       @stopped = false
@@ -686,7 +686,9 @@ module Tremula
         @store.recover(loading.keys.to_set) do |id, recovered|
           slot = @slots[id]
           loaded = slot.finish_loading(loading[id]) do
-            unless recovered.state.nil?
+            if raw = recovered.raw_state
+              slot.load_cbor(raw) { |root| @engine.owner_roots(root) }
+            elsif !recovered.state.nil?
               slot.load(recovered.state) { |root| @engine.owner_roots(root) }
             end
             slot.log.reset(recovered.seq, recovered.term)
@@ -900,9 +902,13 @@ module Tremula
 
       # Writes a snapshot of the slot. Returns false if that isn't possible at the moment.
       private def checkpoint(slot : Slot, patience_ms : Int64 = 10_000_i64, repair : Bool = false) : Bool
-        term, base, state, seq, last_term = slot.synchronize do
+        snapshot = Storage::Envelope.buffer(slot.snapshot_bytes.to_i64 * 9 // 8)
+        term, base, seq = slot.synchronize do
           return false unless slot.role.primary?
-          {slot.term, slot.base} + slot.dump
+          Wire::Codec.write_head(snapshot, Wire::Codec::MAJOR_ARRAY, 2_u64)
+          Wire::Codec.encode_value(slot.log.last_term, snapshot)
+          dumped_seq, _ = slot.dump_cbor(snapshot)
+          {slot.term, slot.base, dumped_seq}
         end
         # What replicas don't have yet may not become part of the slot after all.
         deadline = Cluster.clock + patience_ms
@@ -911,8 +917,7 @@ module Tremula
           sleep 5.milliseconds
         end
         return false unless @lease.valid?
-        # Most are about as large as the last one.
-        slot.snapshot_bytes = @store.write_snapshot(slot.id, term, seq, base, last_term, state, repair, size: slot.snapshot_bytes.to_i64 * 9 // 8)
+        slot.snapshot_bytes = @store.write_snapshot_buffer(slot.id, term, seq, base, snapshot, repair)
         return false unless @lease.valid? && (slot.stored >= seq || unfenced?)
         slot.snapshot!(term, seq)
         true
@@ -1269,9 +1274,21 @@ module Tremula
         end
         return "ok" unless complete
 
-        state, tail = Wire::Codec.decode_value(complete.to_slice).as(Array(Value))
+        reader = Wire::SliceReader.new(complete.to_slice)
+        r = pointerof(reader)
+        initial = r.value.read_byte
+        unless (initial >> 5) == Wire::Codec::MAJOR_ARRAY && Wire::Codec.read_length_from(r, initial & 0x1f_u8) == 2
+          raise Error.new("Invalid replica.load payload")
+        end
+        r.value.reserve(2)
+        r.value.unreserve(1)
+        state_bytes = Wire::Codec.skip_item_slice(r, Wire::Codec::MAX_DEPTH)
+        r.value.unreserve(1)
+        tail = Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH)
+        Wire::Codec.reject_trailing_from!(reader)
+
         status = slot.install(upstream(opts["from"].as(String)), term, seq, last_term, stored, since, Slot::Tail.from_value(tail)) do
-          slot.load(state) { |root| @engine.owner_roots(root) }
+          slot.load_cbor(state_bytes) { |root| @engine.owner_roots(root) }
           @engine.rebuild_indexes(slot.shard, FastClock.now)
         end
         @disk.try(&.commit)

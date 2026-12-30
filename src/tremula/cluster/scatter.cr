@@ -1,5 +1,5 @@
-require "../types"
-require "../errors"
+require "tremula/types"
+require "tremula/errors"
 
 module Tremula
   module Cluster

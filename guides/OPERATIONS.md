@@ -1,5 +1,7 @@
 # Operating Tremula
 
+> See [guides/README.md](README.md) for the full documentation set, including [Data Model & Types](DATA_MODEL_AND_TYPES.md), [Command Reference](COMMANDS.md), [CLI & Clients](CLI_AND_CLIENTS.md), [Architecture](ARCHITECTURE.md), and [Wire Protocol](PROTOCOL.md).
+
 - [Installing it in Kubernetes](#installing-it-in-kubernetes)
 - [Sizing](#sizing)
 - [Limits for clients](#limits-for-clients)

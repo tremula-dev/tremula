@@ -1,5 +1,5 @@
-require "../types"
-require "../errors"
+require "tremula/types"
+require "tremula/errors"
 
 module Tremula
   module Data
@@ -18,12 +18,12 @@ module Tremula
         end
       end
 
-      getter samples : Array(Sample)
+      getter samples : Deque(Sample)
       property max_age_ms : Int64?
       property max_len : Int64?
 
       def initialize(@max_age_ms : Int64? = nil, @max_len : Int64? = nil)
-        @samples = Array(Sample).new
+        @samples = Deque(Sample).new
       end
 
       def size : Int64
@@ -87,6 +87,7 @@ module Tremula
       end
 
       # Downsampled window aggregation: avg, min, max, sum, count, first, last.
+      # Single-pass O(N) streaming over sorted samples with zero per-bucket array allocations.
       def aggregate(
         agg : String,
         bucket_ms : Int64,
@@ -94,32 +95,64 @@ module Tremula
         to_ms : Int64 = Int64::MAX,
       ) : Array(Sample)
         raise ClientError.new("ERR", "bucket_ms must be > 0") if bucket_ms <= 0
-        slice = range(from_ms, to_ms)
-        return Array(Sample).new if slice.empty?
-
-        buckets = Hash(Int64, Array(Float64)).new
-        slice.each do |s|
-          b = (s.timestamp_ms // bucket_ms) * bucket_ms
-          (buckets[b] ||= Array(Float64).new) << s.value
-        end
-
         op = agg.downcase
-        result = Array(Sample).new(buckets.size)
-        buckets.keys.sort!.each do |b_ts|
-          vals = buckets[b_ts]
-          agg_val = case op
-                    when "avg"   then vals.sum / vals.size.to_f64
-                    when "sum"   then vals.sum
-                    when "min"   then vals.min
-                    when "max"   then vals.max
-                    when "count" then vals.size.to_f64
-                    when "first" then vals.first
-                    when "last"  then vals.last
-                    else              raise ClientError.new("ERR", "Unknown aggregation '#{agg}' (expected avg|min|max|sum|count|first|last)")
-                    end
-          result << Sample.new(b_ts, agg_val)
+        unless op.in?("avg", "sum", "min", "max", "count", "first", "last")
+          raise ClientError.new("ERR", "Unknown aggregation '#{agg}' (expected avg|min|max|sum|count|first|last)")
         end
+        return Array(Sample).new if @samples.empty? || from_ms > to_ms
+
+        i = lower_bound(from_ms)
+        return Array(Sample).new if i >= @samples.size || @samples[i].timestamp_ms > to_ms
+
+        result = Array(Sample).new
+        first_s = @samples[i]
+        cur_bucket = (first_s.timestamp_ms // bucket_ms) * bucket_ms
+        sum = first_s.value
+        min_v = first_s.value
+        max_v = first_s.value
+        first_v = first_s.value
+        last_v = first_s.value
+        count = 1_i64
+        i += 1
+
+        while i < @samples.size
+          s = @samples[i]
+          break if s.timestamp_ms > to_ms
+          b = (s.timestamp_ms // bucket_ms) * bucket_ms
+          if b != cur_bucket
+            result << Sample.new(cur_bucket, reduce_bucket(op, sum, min_v, max_v, first_v, last_v, count))
+            cur_bucket = b
+            sum = s.value
+            min_v = s.value
+            max_v = s.value
+            first_v = s.value
+            last_v = s.value
+            count = 1_i64
+          else
+            v = s.value
+            sum += v
+            min_v = v if v < min_v
+            max_v = v if v > max_v
+            last_v = v
+            count += 1
+          end
+          i += 1
+        end
+        result << Sample.new(cur_bucket, reduce_bucket(op, sum, min_v, max_v, first_v, last_v, count))
         result
+      end
+
+      @[AlwaysInline]
+      private def reduce_bucket(op : String, sum : Float64, min_v : Float64, max_v : Float64, first_v : Float64, last_v : Float64, count : Int64) : Float64
+        case op
+        when "avg"   then sum / count.to_f64
+        when "sum"   then sum
+        when "min"   then min_v
+        when "max"   then max_v
+        when "count" then count.to_f64
+        when "first" then first_v
+        else              last_v
+        end
       end
 
       def trim!(max_age_ms : Int64? = nil, max_len : Int64? = nil, now : Time = Time.utc) : Int64
@@ -141,22 +174,16 @@ module Tremula
       private def apply_trim!(cutoff : Int64?, max_len : Int64?) : Int64
         removed = 0_i64
         if c = cutoff
-          drop = 0
-          @samples.each do |s|
-            break if s.timestamp_ms >= c
-            drop += 1
-          end
-          if drop > 0
-            @samples.shift(drop)
-            removed += drop
+          while !@samples.empty? && @samples.first.timestamp_ms < c
+            @samples.shift
+            removed += 1
           end
         end
 
         if cap = max_len
-          if @samples.size > cap
-            excess = @samples.size - cap.to_i32
-            @samples.shift(excess)
-            removed += excess
+          while @samples.size > cap
+            @samples.shift
+            removed += 1
           end
         end
         removed

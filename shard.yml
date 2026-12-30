@@ -1,4 +1,4 @@
-name: tremula
+name: tremula-server
 version: 0.1.0
 
 authors:
@@ -13,9 +13,27 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  # Not published on its own yet.
+  # Local checkout until tremula client shard is published.
+  tremula:
+    path: ../tremula
   pathological:
-    path: vendor/pathological
+    github: Qard/pathological
+    version: ~> 1.0
+  slab-allocator:
+    github: Qard/slab-allocator
+    version: ~> 1.0
+  bloom-filter:
+    github: algo-cr/bloom-filter
+    version: ~> 1.1.0
+  hyperloglog:
+    github: algo-cr/hyperloglog
+    version: ~> 1.1.0
+  sorted-set:
+    github: algo-cr/sorted-set
+    version: ~> 1.0.0
+  hdr-histogram:
+    github: algo-cr/hdr-histogram
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
     version: ~> 1.0.0

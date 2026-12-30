@@ -70,11 +70,13 @@ end
 
 private class ClientProbe < Tremula::ClusterClient
   def avoid(id : String) : Nil
-    @failed[id] = Tremula::Cluster.clock
+    record_failure(id)
   end
 
   def groups(requests : Array(Tremula::Wire::Request))
-    by_target(requests, (0...requests.size).to_a)
+    snap = @snapshot.get(:acquire)
+    slots = Array(Int32?).new(requests.size) { |i| slot_of(requests[i], snap.router) }
+    by_target(snap, requests, slots, (0...requests.size).to_a)
   end
 end
 

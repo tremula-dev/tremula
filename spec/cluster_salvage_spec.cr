@@ -1,6 +1,6 @@
 require "file_utils"
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"
 
 private alias Request = Tremula::Wire::Request
 private alias Entry = Tremula::Cluster::Entry

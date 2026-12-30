@@ -1,5 +1,5 @@
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"
 
 # An object store that can fail, stall, or disappear for one node.
 class FaultyStore

@@ -1,11 +1,11 @@
-require "../types"
+require "sorted-set"
+require "tremula/types"
 
 module Tremula
   module Data
-    # Ranked/scored collection supporting O(1) score lookups and O(log N)
-    # ordered insertion, rank queries, and range/score-range scans.
-    # Works at any path in the tree for leaderboards, priority queues,
-    # delayed job schedules, and geospatial indexes.
+    # Ranked/scored collection backed by `SortedSet::Set` (`algo-cr/sorted-set`)
+    # for O(1) score lookups and O(log N) ordered insertion, removal, rank
+    # queries, and range/score-range scans via a compact order-statistic skip list.
     class SortedSetData
       struct Item
         include Comparable(Item)
@@ -19,9 +19,7 @@ module Tremula
         def <=>(other : Item) : Int32
           cmp = (@score <=> other.score) || 0
           return cmp if cmp != 0
-          cmp = @member.to_s <=> other.member.to_s
-          return cmp if cmp != 0
-          Item.type_rank(@member) <=> Item.type_rank(other.member)
+          SortedSetData.compare_members(@member, other.member)
         end
 
         def self.type_rank(value : Value) : Int32
@@ -48,46 +46,43 @@ module Tremula
         end
       end
 
-      # A member is in the hash and in the ordered list.
-      MEMBER_BYTES = 128_i64
+      def self.compare_members(a : Value, b : Value) : Int32
+        if a.is_a?(String) && b.is_a?(String)
+          return a <=> b
+        end
+        cmp = a.to_s <=> b.to_s
+        return cmp if cmp != 0
+        Item.type_rank(a) <=> Item.type_rank(b)
+      end
 
-      @scores : Hash(Value, Float64)
-      @ordered : Array(Item)
+      # A member lives in the hash table and compact order-statistic skip list.
+      MEMBER_BYTES = 160_i64
+
+      @set : SortedSet::Set(Value, Float64)
       getter approx_bytes : Int64
 
       def initialize
-        @scores = Hash(Value, Float64).new
-        @ordered = Array(Item).new
+        @set = SortedSet::Set(Value, Float64).new { |a, b| SortedSetData.compare_members(a, b) }
         @approx_bytes = 96_i64
       end
 
       def size : Int64
-        @scores.size.to_i64
+        @set.size.to_i64
       end
 
       def empty? : Bool
-        @scores.empty?
+        @set.empty?
       end
 
       # Adds or updates a member's score. Returns true if the member was newly added.
       def add(member : Value, score : Float64) : Bool
-        if old_score = @scores[member]?
-          return false if old_score == score
-          remove_ordered(Item.new(old_score, member))
-          @scores[member] = score
-          insert_ordered(Item.new(score, member))
-          false
-        else
-          @scores[member] = score
-          insert_ordered(Item.new(score, member))
-          @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member)
-          true
-        end
+        added = @set.add(member, score)
+        @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member) if added
+        added
       end
 
       def remove(member : Value) : Bool
-        if old_score = @scores.delete(member)
-          remove_ordered(Item.new(old_score, member))
+        if @set.remove(member)
           @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(member)))
           true
         else
@@ -96,75 +91,58 @@ module Tremula
       end
 
       def score(member : Value) : Float64?
-        @scores[member]?
+        @set.score(member)
       end
 
       def incr_by(member : Value, delta : Float64) : Float64
-        new_score = (@scores[member]? || 0.0) + delta
-        add(member, new_score)
+        existed = @set.includes?(member)
+        new_score = @set.incr_by(member, delta)
+        @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member) unless existed
         new_score
       end
 
       def rank(member : Value, reverse : Bool = false) : Int64?
-        sc = @scores[member]? || return nil
-        idx = find_index(Item.new(sc, member))
-        return nil unless idx
-        reverse ? (@ordered.size - 1 - idx).to_i64 : idx.to_i64
+        @set.rank(member, reverse: reverse).try(&.to_i64)
       end
 
       def range(start_idx : Int64 = 0_i64, stop_idx : Int64 = -1_i64, reverse : Bool = false) : Array(Item)
-        n = @ordered.size.to_i64
-        return Array(Item).new if n == 0
-
-        s = start_idx < 0 ? n + start_idx : start_idx
-        e = stop_idx < 0 ? n + stop_idx : stop_idx
-        s = 0_i64 if s < 0
-        e = n - 1 if e >= n
-        return Array(Item).new if s > e || s >= n
-
-        if reverse
-          result = Array(Item).new((e - s + 1).to_i32)
-          (s..e).each do |i|
-            result << @ordered[(n - 1 - i).to_i32]
-          end
-          result
-        else
-          @ordered[s.to_i32..e.to_i32]
+        result = Array(Item).new
+        @set.each_range(start_idx.to_i32, stop_idx.to_i32, reverse: reverse) do |entry|
+          result << Item.new(entry.score, entry.member)
         end
+        result
       end
 
       def range_by_score(min : Float64, max : Float64, limit : Int32? = nil, reverse : Bool = false) : Array(Item)
-        items = @ordered.select { |item| item.score >= min && item.score <= max }
-        items.reverse! if reverse
-        limit ? items.first(limit) : items
+        result = Array(Item).new
+        @set.each_by_score(min, max, reverse: reverse, limit: limit) do |entry|
+          result << Item.new(entry.score, entry.member)
+        end
+        result
       end
 
       def pop_min(count : Int32 = 1) : Array(Item)
-        popped = Array(Item).new
-        count.times do
-          break if @ordered.empty?
-          item = @ordered.shift
-          @scores.delete(item.member)
-          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(item.member)))
-          popped << item
+        popped = @set.pop_min(count)
+        popped.map do |entry|
+          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(entry.member)))
+          Item.new(entry.score, entry.member)
         end
-        popped
       end
 
       def pop_max(count : Int32 = 1) : Array(Item)
-        popped = Array(Item).new
-        count.times do
-          break if @ordered.empty?
-          item = @ordered.pop
-          @scores.delete(item.member)
-          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(item.member)))
-          popped << item
+        popped = @set.pop_max(count)
+        popped.map do |entry|
+          @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(entry.member)))
+          Item.new(entry.score, entry.member)
         end
-        popped
       end
 
       def to_value : Array(Value)
-        @ordered.map { |item| item.to_value.as(Value) }
+        result = Array(Value).new(@set.size)
+        @set.each do |entry|
+          result << Item.new(entry.score, entry.member).to_value.as(Value)
+        end
+        result
       end
 
       def to_snapshot : Array(Value)
@@ -181,40 +159,6 @@ module Tremula
           end
         end
         zs
-      end
-
-      private def insert_ordered(item : Item) : Nil
-        idx = lower_bound(item)
-        @ordered.insert(idx, item)
-      end
-
-      private def remove_ordered(item : Item) : Nil
-        if idx = find_index(item)
-          @ordered.delete_at(idx)
-        end
-      end
-
-      private def lower_bound(target : Item) : Int32
-        lo = 0
-        hi = @ordered.size
-        while lo < hi
-          mid = (lo + hi) // 2
-          if @ordered[mid] < target
-            lo = mid + 1
-          else
-            hi = mid
-          end
-        end
-        lo
-      end
-
-      private def find_index(target : Item) : Int32?
-        idx = lower_bound(target)
-        while idx < @ordered.size && @ordered[idx].score == target.score
-          return idx if @ordered[idx].member == target.member
-          idx += 1
-        end
-        nil
       end
     end
   end

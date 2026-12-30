@@ -93,11 +93,10 @@ describe "A cluster in trouble" do
     cluster = TestCluster.new(3, replication_factor: 1, lease_ttl: 8.seconds) { |settings| settings.request_timeout = 300.milliseconds }
     begin
       here, there, _ = cluster.servers
-      # A query for something that is on one node, repeated for changes on the other.
-      query = (0..).each.map { |i| "sessions.q#{i}" }.find! { |path| cluster.primary(path) == there }
+      # A query spanning slots across nodes, triggered by a mutation on `here` after `there` dies.
       trigger = (0..).each.map { |i| "sessions.t#{i}" }.find! { |path| cluster.primary(path) == here }
       client = cluster.client(here)
-      sub = client.live_query(query, watch_prefix: trigger)
+      sub = client.live_query("sessions")
       sub.receive?(2.seconds).as(Hash(String, Tremula::Value))["event"].should eq "initial"
       cluster.without_store do
         # Without a replica, the slots of this node have to wait for the object store.
@@ -107,8 +106,17 @@ describe "A cluster in trouble" do
         until event && event["event"] == "closed"
           event = sub.receive?(5.seconds).as(Hash(String, Tremula::Value))
         end
-        event["reason"].should eq "failed"
+        event["reason"].as(String).in?("failed", "node_lost").should be_true
       end
+
+      # Also verify the "failed" close reason when re-evaluating a query raises an error.
+      client.set("sessions.s0", {"items" => [1, 2]}, consistency: "eventual")
+      sub2 = client.live_query("sessions.s0.items[0]")
+      sub2.receive?(2.seconds).as(Hash(String, Tremula::Value))["event"].should eq "initial"
+      client.set("sessions.s0.items", "not_a_list", consistency: "eventual")
+      closed = sub2.receive?(2.seconds).as(Hash(String, Tremula::Value))
+      closed["event"].should eq "closed"
+      closed["reason"].should eq "failed"
     ensure
       cluster.close
     end

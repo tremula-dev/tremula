@@ -4,7 +4,6 @@ FROM crystallang/crystal:1.22.3 AS build
 WORKDIR /src
 # These change less often than the rest.
 COPY shard.yml shard.lock ./
-COPY vendor vendor
 RUN shards install --production --frozen
 COPY src src
 RUN crystal build src/cli.cr -o /usr/local/bin/tremula -Dexecution_context --release --no-debug

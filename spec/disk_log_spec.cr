@@ -1,6 +1,6 @@
 require "spec"
 require "file_utils"
-require "../src/tremula"
+require "../src/tremula-server"
 
 private alias DiskLog = Tremula::Cluster::DiskLog
 private alias Entry = Tremula::Cluster::Entry

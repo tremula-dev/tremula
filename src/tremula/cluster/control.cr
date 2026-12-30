@@ -1,3 +1,4 @@
+require "sync"
 require "log"
 require "../storage/object_storage"
 require "./manifest"
@@ -32,7 +33,7 @@ module Tremula
       @listed_at : Int64
       # The last manifest that was found to be old, and when.
       @outdated : {String, Int64}?
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
 
       def self.name(epoch : Int64) : String
         "#{PREFIX}#{epoch.to_s.rjust(16, '0')}"

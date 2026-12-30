@@ -1,5 +1,5 @@
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"
 
 private alias SlotStore = Tremula::Storage::SlotStore
 private alias Entry = Tremula::Cluster::Entry

@@ -177,14 +177,35 @@ A server that isn't part of a cluster rejects it, because it wouldn't recognise 
 
 The store is one tree, and a path says where in it an operation applies. `.` is the root.
 
-A path starts with simple keys: one or more of `A-Z a-z 0-9 _ -`, separated by dots, as in
+A text path starts with simple keys: one or more of `A-Z a-z 0-9 _ -`, separated by dots, as in
 `sessions.550e8400-e29b-41d4-a716-446655440000.cart`. An expression in
 `pathological` syntax may follow, for list indexes
 (`items[0]`), wildcards, recursive descent (`a..name`), and filters. A path has at most 128
 segments. Operations that write need a path without wildcards, recursive descent, or filters.
 
-Keys with other characters can exist inside a stored map, but no path can name them. A client
-must not build paths from untrusted text without checking that it is a simple key.
+### Pre-compiled Binary Path Plans and Prepared Handles
+
+Instead of CBOR text, the `path` element of a request may be CBOR **bytes** (major type 2) in one
+of two forms:
+
+- **Pathological Binary IR (`"PI"`, `0x50 0x49 ...`):** A pre-parsed canonical binary plan encoded
+  according to `pathological`'s `IR_SPEC.md` (v1). Key-only plans execute zero-copy directly from
+  the frame buffer; complex and parameterized plans (`$0`, `$1`, ...) skip text parsing on the
+  server and safely address arbitrary UTF-8 keys (including keys containing `.`, `[`, or spaces)
+  without path injection.
+- **Prepared path handle (`"PH"`, 6 bytes `0x50 0x48 <u32_be>`):** A connection-scoped handle
+  returned by `path.prepare`. Handles remain valid for the lifetime of the connection (up to 256
+  per connection, oldest evicted first) and are automatically materialized when forwarded across
+  cluster nodes.
+
+When a binary plan or prepared handle contains parameter slots (`$0`, `$1`, ...), pass their
+positional values in the request option `params` (an array of text, int, float, bool, or null).
+Supplying `params` with a plain text path fails with `BADREQUEST`.
+
+Keys with characters outside `[A-Za-z0-9_-]` can exist inside a stored map; text paths cannot name
+them directly, but pre-compiled binary plans (or `$N` key parameters) can address them safely. A
+client building text paths from untrusted text must still validate simple keys or use a
+parameterized binary plan instead.
 
 ## Errors
 
@@ -196,6 +217,7 @@ usable.
 | `BADREQUEST` | The payload is not valid CBOR as restricted above, or the arguments don't fit the operation |
 | `UNKNOWNOP` | No such operation |
 | `INVALIDPATH` | The path is malformed, or not allowed for this operation |
+| `UNKNOWNPLAN` | The prepared path handle (`"PH"`) is unknown or expired on this connection |
 | `WRONGTYPE` | The value at the path has the wrong type for this operation |
 | `NOAUTH` | Authentication is required, or the token is not valid |
 | `NOPERM` | The token doesn't permit this operation on this path |
@@ -233,8 +255,8 @@ given a `token`:
 If the server requires authentication, everything except `hello`, `auth`, and `ping` fails with
 `NOAUTH` until `hello` or `auth` succeeds. Connections that send nothing for 10 seconds before that are
 closed, and so are those whose token is taken away or gets other permissions. A token grants read, write, subscribe, and admin
-permission by path prefix. Every path a request touches is checked, including `sources`,
-`watch_prefix`, and the operations and guards of a batch.
+permission by path prefix. Every path a request touches is checked, including `sources`
+and the operations and guards of a batch.
 
 ## Operations
 
@@ -362,7 +384,7 @@ Entry ids have the form `milliseconds-sequence`.
 |---|---|---|---|---|
 | `stream.follow` | yes | - | `after` text, `node` text | `{path}`. `after` is an entry id to replay from, or `"$"` (the default) for new entries only |
 | `watch` | optional | - | `node` text | `{path}`. Without a path, the whole tree |
-| `live_query` | yes | - | `watch_prefix` text, `node` text | `{path, watch_prefix}`. `watch_prefix` is the subtree whose changes re-run the query; by default the simple keys the path starts with |
+| `live_query` | yes | - | `node` text | `{path}`. Re-runs the query whenever anything changes under the leading simple keys of `path` |
 | `unsubscribe` | - | int | - | bool: false if there was no such subscription. The value is the subscription id |
 
 The option `node` is for [nodes only](#between-nodes).
@@ -421,6 +443,7 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 |---|---|---|---|---|
 | `hello` | - | - | `token` text | see [Connecting](#connecting) |
 | `auth` | - | text | - | `{authenticated: true, name}`. The value is the token |
+| `path.prepare` | yes | - | - | bytes: 6-byte connection-scoped handle (`"PH"`) for the compiled path or binary IR plan |
 | `ping` | - | any? | - | the value, or `"pong"` |
 | `info` | - | - | - | map of server statistics |
 | `metrics` | - | - | - | map of request metrics. In a cluster, it has `salvaged_writes`, `conflicting_writes`, and `abandoned_writes`, too: see [Writes that were left behind](#writes-that-were-left-behind) |

@@ -52,7 +52,8 @@ module Tremula
 
       private def execute_at_path(request : Wire::Request, forwarded : Bool, session : Session) : Commands::Response | Deferred
         path = request.path || "."
-        if @engine.router.route(@engine.parse_path(path)).slot
+        segs = request.resolved_segments || @engine.parse_path(path)
+        if @engine.router.route(segs).slot
           # Other paths that take part have to be in the same slot.
           return route_to_slot(request, Commands::BatchExecutor.slot(@engine, request), forwarded, session)
         end
@@ -79,19 +80,46 @@ module Tremula
       end
 
       # The slot and depth of a path if this node may answer an ordinary read of it.
-      def local_route(dp : DottedPath) : {Slot, Int32}?
+      def local_route(dp : DottedPath | Pathological::EncodedPath) : {Slot, Int32}?
         id, depth = @engine.router.route_dotted(dp) || return nil
         slot = @slots[id]
         {slot, depth} if slot.readable?(Consistency::Eventual, freshness_limit)
       end
 
-      # Runs the block with the slot locked if this node may answer an ordinary read.
+      # Runs the block with the slot read-locked if this node may answer an ordinary read.
       def with_readable(slot : Slot, &) : Bool
-        slot.synchronize do
+        slot.read_sync do
           return false unless slot.readable?(Consistency::Eventual, freshness_limit)
           yield
           true
         end
+      end
+
+      # Whether simple eventual writes may take the dotted fast path directly on the local primary.
+      def eventual_fast_write? : Bool
+        @settings.write_consistency == "eventual" && !crowded?
+      end
+
+      # Attempts a zero-alloc eventual dotted write on the local primary slot.
+      # Returns `{true, response}` if handled locally, or `{false, nil}` to fall back.
+      def try_write_dotted_eventual(
+        dp : DottedPath | Pathological::EncodedPath,
+        raw : Wire::RawRequest,
+        raw_payload : Bytes,
+        session : Session,
+      ) : {Bool, Commands::Response}
+        return {false, nil.as(Commands::Response)} if session.waiting? || !eventual_fast_write?
+        id, depth = @engine.router.route_dotted(dp) || return {false, nil.as(Commands::Response)}
+        slot = @slots[id]
+        return {false, nil.as(Commands::Response)} unless slot.writable?
+        outcome = slot.write_dotted(dp, depth, raw, raw_payload, FastClock.now)
+        return {false, nil.as(Commands::Response)} unless outcome.accepted
+        if outcome.changed
+          wake_replicators
+          flush_soon
+        end
+        session.unsaved = true if outcome.changed && @disk
+        {true, outcome.response}
       end
 
       # --- Other nodes ---

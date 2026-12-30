@@ -414,4 +414,35 @@ describe "The program" do
       output.lines.size.should eq 1
     end
   end
+
+  it "runs quoted JSON, spaced filter queries, and expire in tremula shell" do
+    directory = File.tempname("tremula", "shell")
+    Dir.mkdir(directory)
+    server = Program.new([] of String, directory)
+    begin
+      server.client.close
+      status, output = Program.run([
+        "shell", "-h", "127.0.0.1", "-p", server.port.to_s,
+        "-e", %(set sessions.s1 '{"user":{"name":"Ada"},"views":0,"cart":[{"sku":"book-1","qty":1},{"sku":"pen-9","qty":3}]}'),
+        "-e", "incr sessions.s1.views",
+        "-e", "get sessions.s1.cart[?(@.qty > 1)].sku",
+        "-e", "exists sessions.s1.user.name",
+        "-e", "type sessions.s1.cart",
+        "-e", "expire sessions.s1 60000 idle",
+        "-e", "pttl sessions.s1.views",
+      ])
+      status.success?.should be_true
+      lines = output.lines
+      lines[0].should eq "true"
+      lines[1].should eq "1"
+      lines[2].should eq %(["pen-9"])
+      lines[3].should eq "true"
+      lines[4].should eq "list"
+      lines[5].should eq "true"
+      lines[6].to_i64.should be > 0_i64
+    ensure
+      server.close
+      FileUtils.rm_rf(directory)
+    end
+  end
 end

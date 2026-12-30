@@ -1,4 +1,4 @@
-require "../errors"
+require "tremula/errors"
 
 module Tremula
   module Data

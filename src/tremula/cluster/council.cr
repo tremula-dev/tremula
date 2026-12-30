@@ -1,9 +1,9 @@
-require "../client"
+require "tremula/client"
 require "./background"
 require "./ballot"
 require "./control"
 require "./lease"
-require "./peer_pool"
+require "tremula/cluster/peer_pool"
 require "./planner"
 
 module Tremula
@@ -190,8 +190,8 @@ module Tremula
       @electorate : Electorate? = nil
       @vote = Vote.new
       # Guards the votes, and the permits, which depend on them.
-      @mutex = Mutex.new
-      @membership = Mutex.new
+      @mutex = Sync::Mutex.new
+      @membership = Sync::Mutex.new
       @round = Atomic(Int64).new(0_i64)
       @timeout_ms : Int64
       @permit_ms : Int64

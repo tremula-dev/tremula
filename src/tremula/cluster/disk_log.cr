@@ -1,8 +1,9 @@
+require "sync"
 require "digest/crc32"
 require "digest/sha256"
 require "file_utils"
 require "log"
-require "../errors"
+require "tremula/errors"
 require "../storage/directory"
 require "./slot_log"
 
@@ -71,11 +72,11 @@ module Tremula
       @size = 0_i64
       @node = ""
       # Guards what has been added. Taken with slots locked, so nothing waits for the disk here.
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       # Held while writing.
-      @writing = Mutex.new
+      @writing = Sync::Mutex.new
       # Held while waiting for the disk, and taken before `@writing`. New writes can go on meanwhile.
-      @syncing = Mutex.new
+      @syncing = Sync::Mutex.new
       # What has been written, but may not be on the disk itself yet, and files that were replaced
       # before that.
       @unsynced = Hash(Run, Int64).new

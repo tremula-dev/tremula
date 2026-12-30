@@ -1,8 +1,8 @@
 require "../engine"
-require "../types"
-require "../errors"
-require "../wire/codec"
-require "./schema"
+require "tremula/types"
+require "tremula/errors"
+require "tremula/wire/codec"
+require "tremula/commands/schema"
 
 module Tremula
   module Commands

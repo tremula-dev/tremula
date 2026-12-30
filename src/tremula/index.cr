@@ -1,7 +1,8 @@
+require "sync"
 require "pathological"
-require "./types"
-require "./errors"
-require "./paths"
+require "tremula/types"
+require "tremula/errors"
+require "tremula/paths"
 
 module Tremula
   # Finds the children of a prefix by the value of one of their fields. For example,
@@ -22,7 +23,7 @@ module Tremula
     getter prefix_keys : Array(String)
 
     @partitions = Hash(Int32, Partition).new
-    @mutex = Mutex.new
+    @lock = Sync::RWLock.new
 
     def initialize(@name : String, @prefix : String, @field_path : String)
       @prefix_keys = Paths.parse(@prefix).map do |segment|
@@ -44,7 +45,7 @@ module Tremula
     end
 
     def put(slot : Int32, entity_path : String, field_value : Value) : Nil
-      @mutex.synchronize do
+      @lock.write do
         partition = @partitions[slot] ||= Partition.new
         if old = partition.by_entity.delete(entity_path)
           if entities = partition.by_value[old]?
@@ -59,15 +60,15 @@ module Tremula
     end
 
     def clear(slot : Int32) : Nil
-      @mutex.synchronize { @partitions.delete(slot) }
+      @lock.write { @partitions.delete(slot) }
     end
 
     def candidates(slot : Int32, field_value : Value) : Array(String)
-      @mutex.synchronize { @partitions[slot]?.try(&.by_value[field_value]?).try(&.to_a) || Array(String).new }
+      @lock.read { @partitions[slot]?.try(&.by_value[field_value]?).try(&.to_a) || Array(String).new }
     end
 
     def size : Int64
-      @mutex.synchronize { @partitions.sum(0_i64) { |_, partition| partition.by_entity.size } }
+      @lock.read { @partitions.sum(0_i64) { |_, partition| partition.by_entity.size } }
     end
 
     def to_value : Hash(String, Value)
@@ -78,34 +79,34 @@ module Tremula
   class IndexManager
     @indexes = Hash(String, SecondaryIndex).new
     @has_indexes = Atomic(Bool).new(false)
-    @mutex = Mutex.new
+    @lock = Sync::RWLock.new
 
     def empty? : Bool
-      !@has_indexes.get
+      !@has_indexes.get(:relaxed)
     end
 
     def add(index : SecondaryIndex) : Nil
-      @mutex.synchronize do
+      @lock.write do
         raise ClientError.new("ERR", "Index '#{index.name}' already exists") if @indexes.has_key?(index.name)
         @indexes[index.name] = index
-        @has_indexes.set(true)
+        @has_indexes.set(true, :relaxed)
       end
     end
 
     def drop(name : String) : Bool
-      @mutex.synchronize do
+      @lock.write do
         removed = !@indexes.delete(name).nil?
-        @has_indexes.set(!@indexes.empty?)
+        @has_indexes.set(!@indexes.empty?, :relaxed)
         removed
       end
     end
 
     def get(name : String) : SecondaryIndex?
-      @mutex.synchronize { @indexes[name]? }
+      @lock.read { @indexes[name]? }
     end
 
     def all : Array(SecondaryIndex)
-      @mutex.synchronize { @indexes.values }
+      @lock.read { @indexes.values }
     end
   end
 end

@@ -39,7 +39,7 @@ acl:
 
 # What nodes authenticate with among each other. By default, this is a secret in the object store.
 peerSecret:
-  # A Secret with a key `secret`, which has at least 16 characters. See docs/OPERATIONS.md for how to replace it.
+  # A Secret with a key `secret`, which has at least 16 characters. See guides/OPERATIONS.md for how to replace it.
   existingSecret: ""
 
 tls:
@@ -93,7 +93,7 @@ terminationGracePeriodSeconds: 300
 podDisruptionBudget:
   enabled: true
 
-# Regular copies of everything, to go back to after a mistake. See docs/OPERATIONS.md for how to restore one.
+# Regular copies of everything, to go back to after a mistake. See guides/OPERATIONS.md for how to restore one.
 backup:
   enabled: false
   # Better another bucket than the one of the store, which this pod can write to with the same credentials.

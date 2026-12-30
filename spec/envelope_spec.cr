@@ -1,5 +1,5 @@
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"
 
 private alias Envelope = Tremula::Storage::Envelope
 private alias Damaged = Tremula::Storage::DamagedError

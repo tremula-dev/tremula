@@ -1,3 +1,5 @@
+require "sync"
+
 module Tremula
   module Security
     # How many requests each client may make. All connections with the same token share one allowance, and
@@ -13,7 +15,7 @@ module Tremula
       class Allowance
         # When everything that was taken so far would be used up at the regular rate.
         @spent_at = Time.instant - BURST
-        @mutex = Mutex.new
+        @mutex = Sync::Mutex.new
         @refs = Atomic(Int32).new(0)
 
         def initialize(@interval : Time::Span)
@@ -43,7 +45,7 @@ module Tremula
       end
 
       @allowances = Hash(String, Allowance).new
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
 
       def initialize(per_second : Int32)
         @interval = (1.0 / per_second).seconds

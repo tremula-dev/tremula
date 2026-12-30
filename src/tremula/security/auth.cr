@@ -1,7 +1,8 @@
+require "sync"
 require "crypto/subtle"
 require "digest/sha256"
-require "../errors"
-require "../commands/schema"
+require "tremula/errors"
+require "tremula/commands/schema"
 
 module Tremula
   module Security
@@ -15,8 +16,16 @@ module Tremula
     struct AclRule
       getter prefix : String
       getter permissions : Set(Permission)
+      @prefix_parts : Array(String)
+      @wildcard : Bool
+      @perm_mask : UInt8
 
       def initialize(@prefix : String, @permissions : Set(Permission))
+        @wildcard = @prefix == "*" || @prefix == "."
+        @prefix_parts = @wildcard ? Array(String).new : @prefix.split('.')
+        mask = 0_u8
+        @permissions.each { |p| mask |= (1_u8 << p.value) }
+        @perm_mask = mask
       end
 
       def self.parse(text : String, name : String) : AclRule
@@ -34,8 +43,13 @@ module Tremula
         new(prefix, permissions.to_set)
       end
 
+      @[AlwaysInline]
+      private def permits?(perm : Permission) : Bool
+        (@perm_mask & ((1_u8 << Permission::Admin.value) | (1_u8 << perm.value))) != 0_u8
+      end
+
       def matches_path?(path : String?) : Bool
-        return true if @prefix == "*" || @prefix == "."
+        return true if @wildcard
         return false unless path
         return true if path == @prefix
         return true if path.starts_with?("#{@prefix}.")
@@ -43,9 +57,38 @@ module Tremula
         false
       end
 
+      def matches_segments?(segments : Array(Pathological::PathSegment)) : Bool
+        return true if @wildcard
+        return false if segments.size < @prefix_parts.size
+        @prefix_parts.each_with_index do |part, i|
+          seg = segments.unsafe_fetch(i)
+          return false unless seg.is_a?(Pathological::KeySegment) && seg.key == part
+        end
+        true
+      end
+
+      def matches_dotted?(dp : DottedPath | Pathological::EncodedPath) : Bool
+        return true if @wildcard
+        return false if dp.size < @prefix_parts.size
+        @prefix_parts.each_with_index do |part, i|
+          return false unless dp.segment_eq?(i, part)
+        end
+        true
+      end
+
+      @[AlwaysInline]
+      def allows_dotted?(perm : Permission, dp : DottedPath | Pathological::EncodedPath) : Bool
+        permits?(perm) && matches_dotted?(dp)
+      end
+
+      @[AlwaysInline]
       def allows?(perm : Permission, path : String?) : Bool
-        return true if @permissions.includes?(Permission::Admin) && matches_path?(path)
-        @permissions.includes?(perm) && matches_path?(path)
+        permits?(perm) && matches_path?(path)
+      end
+
+      @[AlwaysInline]
+      def allows_segments?(perm : Permission, segments : Array(Pathological::PathSegment)) : Bool
+        permits?(perm) && matches_segments?(segments)
       end
     end
 
@@ -82,8 +125,16 @@ module Tremula
         new(digest, name, raw_rules.split(',').map { |rule| AclRule.parse(rule, name) })
       end
 
+      def allows_dotted?(perm : Permission, dp : DottedPath | Pathological::EncodedPath) : Bool
+        @rules.any?(&.allows_dotted?(perm, dp))
+      end
+
       def allows?(perm : Permission, path : String?) : Bool
         @rules.any?(&.allows?(perm, path))
+      end
+
+      def allows_segments?(perm : Permission, segments : Array(Pathological::PathSegment)) : Bool
+        @rules.any?(&.allows_segments?(perm, segments))
       end
     end
 
@@ -91,7 +142,7 @@ module Tremula
     # Zero overhead when disabled (no tokens configured).
     class AuthManager
       PUBLIC_OPS    = Set{"ping", "hello", "auth"}
-      AUTH_ONLY_OPS = Set{"unsubscribe"}
+      AUTH_ONLY_OPS = Set{"unsubscribe", "path.prepare"}
 
       ADMIN_OPS = Set{
         "flush", "save", "shard.set_depth", "shard.del_depth",
@@ -113,18 +164,20 @@ module Tremula
       # What the nodes of a cluster authenticate with. Each gives access to everything.
       property peer_secrets : Array(String) = Array(String).new
 
-      @tokens = Hash(String, AuthToken).new
+      @tokens : Atomic(Hash(String, AuthToken)) = Atomic(Hash(String, AuthToken)).new(Hash(String, AuthToken).new)
       @enabled = Atomic(Bool).new(false)
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
 
       def enabled? : Bool
-        @enabled.get
+        @enabled.get(:relaxed)
       end
 
       def add_token(token : AuthToken) : Nil
         @mutex.synchronize do
-          @tokens[token.digest] = token
-          @enabled.set(true)
+          next_map = @tokens.get(:relaxed).dup
+          next_map[token.digest] = token
+          @tokens.set(next_map, :release)
+          @enabled.set(true, :relaxed)
         end
       end
 
@@ -142,8 +195,8 @@ module Tremula
         table = tokens.to_h { |token| {token.digest, token} }
         raise ArgumentError.new("Two tokens are the same") unless table.size == tokens.size
         @mutex.synchronize do
-          @tokens = table
-          @enabled.set(!table.empty?)
+          @tokens.set(table, :release)
+          @enabled.set(!table.empty?, :relaxed)
         end
       end
 
@@ -153,16 +206,16 @@ module Tremula
           return AuthToken.new(AuthToken.digest(secret), "peer", [AclRule.new("*", Set{Permission::Admin})], peer: true)
         end
         digest = AuthToken.digest(secret)
-        @mutex.synchronize { @tokens[digest]? }
+        @tokens.get(:acquire)[digest]?
       end
 
       # Whether the token still exists, with the same permissions. Nodes stay connected if their secret is
       # replaced, because ending their connections would look like a failure.
       def current?(token : AuthToken) : Bool
-        token.peer? || @mutex.synchronize { @tokens[token.digest]? } == token
+        token.peer? || @tokens.get(:acquire)[token.digest]? == token
       end
 
-      def authorize!(token : AuthToken?, op : String, path : String?) : Nil
+      def authorize!(token : AuthToken?, op : String, path : String?, segments : Array(Pathological::PathSegment)? = nil) : Nil
         norm_op = op.downcase
         if PEER_OPS.includes?(norm_op) && !token.try(&.peer?)
           raise ClientError.new("NOPERM", "Only nodes of the cluster may do this")
@@ -177,7 +230,8 @@ module Tremula
         return if AUTH_ONLY_OPS.includes?(norm_op)
 
         perm = required_permission(norm_op)
-        unless token.allows?(perm, path)
+        allowed = segments ? token.allows_segments?(perm, segments) : token.allows?(perm, path)
+        unless allowed
           raise ClientError.new("NOPERM", "Token '#{token.name}' lacks #{perm.to_s.downcase} permission for #{(path || "*").inspect}")
         end
       end

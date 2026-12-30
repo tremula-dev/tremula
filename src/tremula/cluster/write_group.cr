@@ -1,20 +1,26 @@
 require "../commands/dispatcher"
-require "../types"
+require "tremula/types"
 require "./settings"
 require "./slot"
-require "./write_id"
+require "tremula/cluster/write_id"
 
 module Tremula
   module Cluster
     # A write to one slot that waits for its answer.
+    # Uses a lock-free atomic state machine instead of a per-write mutex.
     class PendingWrite
+      private STATE_IDLE          = 0_u8
+      private STATE_SETTING_REPLY = 1_u8
+      private STATE_WAITING       = 2_u8
+      private STATE_DONE          = 3_u8
+
       getter slot : Slot
       getter request : Wire::Request
       getter consistency : Consistency
       getter id : WriteId
       @started = Cluster.clock
-      @mutex = Mutex.new
-      @answered = false
+      @won = Atomic(Bool).new(false)
+      @state = Atomic(UInt8).new(STATE_IDLE)
       @response : Commands::Response = nil
       @reply : (Commands::Response -> Nil)?
 
@@ -34,23 +40,46 @@ module Tremula
 
       # Only the first answer counts.
       def answer(response : Commands::Response) : Nil
-        reply = @mutex.synchronize do
-          return if @answered
-          @answered = true
-          @response = response
-          @reply
+        return if @won.swap(true, :acquire_release)
+        @response = response
+        loop do
+          cur = @state.get(:acquire)
+          if cur == STATE_IDLE
+            _, ok = @state.compare_and_set(STATE_IDLE, STATE_DONE, :release, :relaxed)
+            if ok
+              answered
+              return
+            end
+          elsif cur == STATE_WAITING
+            _, ok = @state.compare_and_set(STATE_WAITING, STATE_DONE, :acquire_release, :relaxed)
+            if ok
+              reply = @reply
+              answered
+              reply.try(&.call(response))
+              return
+            end
+          else
+            # `when_answered` is storing `@reply`; wait for it to publish STATE_WAITING.
+            Intrinsics.pause
+          end
         end
-        answered
-        reply.try(&.call(response))
       end
 
       # Calls the block with the answer once it is there. The block must not wait.
       def when_answered(&reply : Commands::Response -> Nil) : Nil
-        there = @mutex.synchronize do
-          @reply = reply
-          @answered
+        loop do
+          cur = @state.get(:acquire)
+          if cur == STATE_DONE
+            reply.call(@response)
+            return
+          end
+          _, ok = @state.compare_and_set(STATE_IDLE, STATE_SETTING_REPLY, :acquire, :relaxed)
+          if ok
+            @reply = reply
+            @state.set(STATE_WAITING, :release)
+            return
+          end
         end
-        reply.call(@response) if there
       end
     end
 

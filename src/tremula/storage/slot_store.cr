@@ -1,7 +1,7 @@
 require "log"
 require "./object_storage"
 require "../cluster/slot_log"
-require "../wire/codec"
+require "tremula/wire/codec"
 
 module Tremula
   module Storage
@@ -53,7 +53,35 @@ module Tremula
       # entries after that. What comes after `certain` was only stored in an earlier term than the
       # latest one, whose primary may have had something else there. It has to be stored again
       # by whoever goes on with it, or else that could still turn up.
-      record Recovered, state : Value, seq : Int64, term : Int64, entries : Array(Cluster::Entry), certain : Int64
+      #
+      # When recovered from CBOR snapshots, `raw_state` holds the raw CBOR slice of `state`
+      # so `Slot#load_cbor` can stream directly into off-heap slabs without building an
+      # intermediate `Value` tree; `#state` decodes it lazily for callers that need `Value`.
+      class Recovered
+        getter seq : Int64
+        getter term : Int64
+        getter entries : Array(Cluster::Entry)
+        getter certain : Int64
+        getter raw_state : Bytes?
+        @state : Value
+        @state_decoded : Bool
+
+        def initialize(@state : Value, @seq : Int64, @term : Int64, @entries : Array(Cluster::Entry), @certain : Int64, @raw_state : Bytes? = nil)
+          @state_decoded = @raw_state.nil?
+        end
+
+        def state : Value
+          unless @state_decoded
+            @state = @raw_state.try { |raw| Wire::Codec.decode_value(raw) }
+            @state_decoded = true
+          end
+          @state
+        end
+
+        def has_state? : Bool
+          !@raw_state.nil? || !@state.nil?
+        end
+      end
 
       def initialize(@storage : ObjectStorage)
       end
@@ -83,12 +111,28 @@ module Tremula
           ([section.slot.to_i64, section.term, section.base, section.first, section.last] of Value).as(Value)
         end
         head = Wire::Codec.encode_value(([header, fence, statement] of Value).as(Value))
-        body = sections.map { |section| section.entries.map(&.to_value.as(Value)).as(Value) }
 
         io = Envelope.buffer(1024 + sections.sum { |section| 64 + section.entries.sum(&.bytes) })
         io.write_bytes(head.size.to_u32, IO::ByteFormat::BigEndian)
         io.write(head)
-        Wire::Codec.encode_value(body, io)
+        Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, sections.size.to_u64)
+        sections.each do |section|
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, section.entries.size.to_u64)
+          section.entries.each do |entry|
+            if id = entry.id
+              Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 4_u64)
+              Wire::Codec.encode_value(entry.term, io)
+              Wire::Codec.encode_value(entry.time, io)
+              Wire::Codec.encode_value(entry.payload, io)
+              Wire::Codec.encode_value(id.to_value, io)
+            else
+              Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 3_u64)
+              Wire::Codec.encode_value(entry.term, io)
+              Wire::Codec.encode_value(entry.time, io)
+              Wire::Codec.encode_value(entry.payload, io)
+            end
+          end
+        end
         io
       end
 
@@ -127,7 +171,7 @@ module Tremula
         size = 0
         names.each_slice(PACK_PARALLEL) do |some|
           loaded = Hash(String, Bytes?).new
-          mutex = Mutex.new
+          mutex = Sync::Mutex.new
           each_parallel(some) do |name|
             bytes = begin
               @storage.get?(name)
@@ -234,9 +278,14 @@ module Tremula
       # With `repair`, one that exists already is checked, and written again if it is damaged.
       # `size` is how large it will probably be. Returns how large it was.
       def write_snapshot(slot : Int32, term : Int64, seq : Int64, base : Int64, last_term : Int64, state : Value, repair : Bool = false, size : Int = 1024) : Int32
-        name = Snapshot.name(slot, term, seq, base)
         snapshot = Envelope.buffer(size)
         Wire::Codec.encode_value([last_term, state] of Value, snapshot)
+        write_snapshot_buffer(slot, term, seq, base, snapshot, repair)
+      end
+
+      # Writes a pre-encoded `[last_term, state]` snapshot envelope buffer directly to storage.
+      def write_snapshot_buffer(slot : Int32, term : Int64, seq : Int64, base : Int64, snapshot : IO::Memory, repair : Bool = false) : Int32
+        name = Snapshot.name(slot, term, seq, base)
         # It may exist from an attempt that seemed to fail, and has the same content then.
         unless @storage.create(name, snapshot) || !repair
           replace_damaged(name, snapshot)
@@ -287,7 +336,7 @@ module Tremula
         getter entries = Hash(Int32, StoredEntries).new { |hash, slot| hash[slot] = StoredEntries.new }
 
         def initialize(@slots : Set(Int32))
-          @mutex = Mutex.new
+          @mutex = Sync::Mutex.new
         end
 
         def synchronize(& : -> T) : T forall T
@@ -368,7 +417,7 @@ module Tremula
         end
         raise Outdated.new if missing.get
 
-        turn = Mutex.new
+        turn = Sync::Mutex.new
         each_parallel(slots.to_a) do |slot|
           next if found.synchronize { found.damaged.has_key?(slot) }
           known, first, saved, entries = found.synchronize { {found.bases[slot], found.firsts[slot], snapshots[slot], found.entries[slot]} }
@@ -389,13 +438,23 @@ module Tremula
       private def assemble(slot : Int32, bases : Hash(Int64, Int64), firsts : Hash(Int64, Int64), snapshots : Array(Snapshot), entries : StoredEntries) : Recovered
         valid = ->(term : Int64, seq : Int64) { bases.all? { |later, base| later <= term || seq <= base } }
 
-        state : Value = nil
+        raw_state : Bytes? = nil
         seq = last_term = 0_i64
         if best = snapshots.select { |snapshot| valid.call(snapshot.term, snapshot.seq) }.max_by?(&.seq)
           bytes = @storage.get?(best.name) || raise Outdated.new
-          term, state = Wire::Codec.decode_value(bytes).as(Array(Value))
+          reader = Wire::SliceReader.new(bytes)
+          r = pointerof(reader)
+          initial = r.value.read_byte
+          unless (initial >> 5) == Wire::Codec::MAJOR_ARRAY && Wire::Codec.read_length_from(r, initial & 0x1f_u8) == 2
+            raise DamagedError.new("Invalid snapshot envelope in #{best.name}")
+          end
+          r.value.reserve(2)
+          r.value.unreserve(1)
+          last_term = Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH).as(Int64)
+          r.value.unreserve(1)
+          raw_state = Wire::Codec.skip_item_slice(r, Wire::Codec::MAX_DEPTH)
+          Wire::Codec.reject_trailing_from!(reader)
           seq = best.seq
-          last_term = term.as(Int64)
         end
 
         chosen = Hash(Int64, Cluster::Entry).new
@@ -415,13 +474,13 @@ module Tremula
         end
         latest = bases.keys.max?
         doubtful = contiguous.find { |entry| latest && entry.seq >= firsts[latest] && !entries[latest]?.try(&.has_key?(entry.seq)) }
-        Recovered.new(state, seq, last_term, contiguous, doubtful ? doubtful.seq - 1 : seq + contiguous.size)
+        Recovered.new(nil, seq, last_term, contiguous, doubtful ? doubtful.seq - 1 : seq + contiguous.size, raw_state: raw_state)
       end
 
       # --- Garbage collection ---
 
       @headers = Hash(String, Array(SectionHeader)).new
-      @collecting = Mutex.new
+      @collecting = Sync::Mutex.new
 
       # Deletes what newer snapshots have replaced. A snapshot only counts if it is of the
       # current term of its slot, because then every later primary will know about it. The
@@ -438,7 +497,7 @@ module Tremula
         names = segments + @storage.list(PACKS)
         names_set = names.to_set
         @headers.select! { |name, _| names_set.includes?(name) }
-        mutex = Mutex.new
+        mutex = Sync::Mutex.new
         unknown = names.reject { |name| @headers.has_key?(name) }
         unreadable = Array(String).new
         each_parallel(unknown) do |name|

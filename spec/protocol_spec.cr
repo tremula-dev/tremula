@@ -247,22 +247,22 @@ describe "Wire protocol" do
       end
     end
 
-    it "documents every op, and only those ops, in docs/PROTOCOL.md" do
-      doc = File.read(File.join(__DIR__, "..", "docs", "PROTOCOL.md"))
+    it "documents every op, and only those ops, in guides/PROTOCOL.md" do
+      doc = File.read(File.join(__DIR__, "..", "guides", "PROTOCOL.md"))
       documented = doc.scan(/^\| `([a-z_.]+)` \| (?:yes|optional|-) \|/m).map(&.[1])
       documented.sort.should eq Tremula::Commands::Schema::OPS.keys.sort!
     end
 
     it "documents each op's path, value, and options as the schema defines them" do
-      doc = File.read(File.join(__DIR__, "..", "docs", "PROTOCOL.md"))
+      doc = File.read(File.join(__DIR__, "..", "guides", "PROTOCOL.md"))
       Tremula::Commands::Schema::OPS.each do |name, op|
         doc.should contain "| `#{name}` | #{Tremula::Commands::Schema.doc_columns(op)} |"
       end
     end
 
-    it "assigns slots as docs/PROTOCOL.md says" do
+    it "assigns slots as guides/PROTOCOL.md says" do
       router = Tremula::ShardRouter.new(256, 1, {"sessions" => 2})
-      doc = File.read(File.join(__DIR__, "..", "docs", "PROTOCOL.md"))
+      doc = File.read(File.join(__DIR__, "..", "guides", "PROTOCOL.md"))
       vectors = doc.scan(/^\| `([a-z0-9.]+)` \| `([a-z0-9.]+)` \| (\d+) \|$/m)
       vectors.size.should eq 4
       vectors.each do |match|
@@ -271,8 +271,8 @@ describe "Wire protocol" do
       end
     end
 
-    it "matches the hex vectors in docs/PROTOCOL.md" do
-      doc = File.read(File.join(__DIR__, "..", "docs", "PROTOCOL.md"))
+    it "matches the hex vectors in guides/PROTOCOL.md" do
+      doc = File.read(File.join(__DIR__, "..", "guides", "PROTOCOL.md"))
       vectors = doc.scan(/^\| (.+?) \| `(1[0-9a-f] [0-9a-f ]+)` \|$/m)
       vectors.size.should be >= 8
       vectors.each do |match|
@@ -563,6 +563,39 @@ describe "Wire protocol" do
         expect_raises(IO::Error) { client.ping }
       end
     end
+
+    it "keeps the connection usable after a fast-path GET raises WRONGTYPE through a scalar" do
+      with_server do |_, port|
+        client = Tremula::Client.new("127.0.0.1", port)
+        client.set("scalar", "hello").should be_true
+        expect_raises(Tremula::ClientError, /WRONGTYPE/) { client.get("scalar.child") }
+        # Connection framing must stay intact for subsequent commands.
+        client.get("scalar").should eq "hello"
+        client.ping.should eq "pong"
+        client.close
+      end
+    end
+
+    it "accepts natural Crystal literals and extended helpers on Client" do
+      with_server do |_, port|
+        client = Tremula::Client.new("127.0.0.1", port)
+        client.set("sessions.s1", {
+          "user"  => {"id" => 42, "name" => "Ada"},
+          "views" => 0,
+          "cart"  => [
+            {"sku" => "book-1", "qty" => 1},
+            {"sku" => "pen-9", "qty" => 3},
+          ],
+        }, idle_ttl_ms: 60_000_i64).should be_true
+        client.get("sessions.s1.user.name").should eq "Ada"
+        client.get("sessions.s1.cart[?(@.qty > 1)].sku").should eq ["pen-9"]
+        client.zset_add("lb", [{"alice", 100.0}, {"bob", 250.0}]).should eq 2
+        client.bloom_add("seen", ["a", "b"], capacity: 1000_i64, error_rate: 0.01).should eq 2
+        client.ts_add("m", 12.5, max_len: 10_i64).size.should eq 2
+        client.expire("sessions.s1", idle_ttl_ms: 30_000_i64).should be_true
+        client.close
+      end
+    end
   end
 
   describe "path syntax" do
@@ -593,6 +626,85 @@ describe "Wire protocol" do
     it "rejects paths deeper than the documented limit" do
       engine = Tremula::Engine.new
       expect_raises(Tremula::InvalidPathError) { engine.set((["a"] * 200).join("."), 1_i64) }
+    end
+  end
+
+  describe "binary path plans and prepared handles" do
+    it "executes KEY_ONLY binary IR via the zero-copy fast path and complex parameterized plans" do
+      with_server do |_, port|
+        client = Tremula::Client.new("127.0.0.1", port)
+
+        # KEY_ONLY binary IR: set, zero-copy get, zero-copy incr
+        counter_plan = Pathological::Plan.compile("sessions.s1.hits")
+        client.set(counter_plan, 10_i64).should be_true
+        client.get(counter_plan).should eq 10_i64
+        client.incr(counter_plan).should eq 11_i64
+        client.get(counter_plan).should eq 11_i64
+
+        # Parameterized filter plan compiled ahead-of-time on the client
+        client.set("sessions.s1.cart", [
+          opts(sku: "apple", qty: 1_i64, active: true).as(Tremula::Value),
+          opts(sku: "laptop", qty: 4_i64, active: true).as(Tremula::Value),
+          opts(sku: "mouse", qty: 9_i64, active: false).as(Tremula::Value),
+        ] of Tremula::Value).should be_true
+
+        filter_plan = Pathological::Plan.compile("sessions.$0.cart[?(@.qty > $1 && @.active == true)].sku")
+        client.get(filter_plan, params: ["s1".as(Tremula::Value), 2_i64.as(Tremula::Value)]).should eq ["laptop"]
+        client.get(filter_plan, params: ["s1".as(Tremula::Value), 0_i64.as(Tremula::Value)]).should eq ["apple", "laptop"]
+
+        # Connection-scoped path.prepare returns a 6-byte "PH" handle reusable across requests
+        handle = client.prepare_path("sessions.$0.cart[?(@.qty > $1 && @.active == true)].sku")
+        handle.size.should eq 6
+        handle[0, 2].should eq "PH".to_slice
+        client.get(handle, params: ["s1".as(Tremula::Value), 2_i64.as(Tremula::Value)]).should eq ["laptop"]
+
+        # Arbitrary keys with dots/brackets and path-injection resistance
+        weird_plan = Pathological.builder.key("sessions").key("s1").key("a.b[0]").build
+        client.set(weird_plan, "safe").should be_true
+        client.get(weird_plan).should eq "safe"
+
+        param_key_plan = Pathological::Plan.compile("sessions.s1.$0")
+        client.set(param_key_plan, "literal", params: ["..admin".as(Tremula::Value)]).should be_true
+        client.get(param_key_plan, params: ["..admin".as(Tremula::Value)]).should eq "literal"
+
+        # Error handling: bogus handle, malformed IR, params on text path
+        bogus_handle = Bytes[0x50, 0x48, 0x00, 0x00, 0x00, 0x99]
+        expect_raises(Tremula::ClientError, /UNKNOWNPLAN/) { client.get(bogus_handle) }
+        expect_raises(Tremula::ClientError, /INVALIDPATH/) { client.get(Bytes[0x00, 0x01, 0x02, 0x03]) }
+        expect_raises(Tremula::ClientError, /BADREQUEST/) do
+          client.call("get", "sessions.s1.hits", opts: opts(params: ["s1".as(Tremula::Value)] of Tremula::Value))
+        end
+
+        client.close
+      end
+    end
+
+    it "enforces ACLs and segment-level prefix isolation on prepared handles and binary plans" do
+      auth = Tremula::Security::AuthManager.new
+      auth.add_rule_spec("t:app:pub=rw")
+      with_server(auth) do |server, port|
+        server.engine.set("secret.key", "hidden")
+        client = Tremula::Client.new("127.0.0.1", port)
+
+        # Unauthenticated path.prepare is rejected
+        expect_raises(Tremula::ClientError, /NOAUTH/) { client.prepare_path("pub.$0") }
+
+        client.auth("t")
+        handle = client.prepare_path("$0.$1")
+        client.set(handle, "ok", params: ["pub".as(Tremula::Value), "item".as(Tremula::Value)]).should be_true
+        client.get(handle, params: ["pub".as(Tremula::Value), "item".as(Tremula::Value)]).should eq "ok"
+
+        # Binding a disallowed root segment is rejected by ACL
+        expect_raises(Tremula::ClientError, /NOPERM/) do
+          client.get(handle, params: ["secret".as(Tremula::Value), "key".as(Tremula::Value)])
+        end
+
+        # A literal key containing "pub." cannot spoof the "pub" prefix ACL
+        spoof_plan = Pathological.builder.key("pub.spoofed").build
+        expect_raises(Tremula::ClientError, /NOPERM/) { client.set(spoof_plan, "nope") }
+
+        client.close
+      end
     end
   end
 end

@@ -1,6 +1,6 @@
 require "yaml"
 require "./memory_budget"
-require "./wire/frame"
+require "tremula/wire/frame"
 require "./cluster/settings"
 
 module Tremula

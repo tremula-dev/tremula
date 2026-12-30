@@ -1,5 +1,5 @@
 require "../storage/object_storage"
-require "../wire/codec"
+require "tremula/wire/codec"
 require "./settings"
 
 module Tremula
@@ -106,7 +106,7 @@ module Tremula
       # The nodes whose leases were ended here. That can't be undone.
       @revoked = Set(String).new
       @returned = Set(String).new
-      @mutex = Mutex.new(:reentrant)
+      @mutex = Sync::Mutex.new(:reentrant)
 
       def initialize(@storage : Storage::ObjectStorage, ttl_ms : Int64)
         # Some extra time makes up for clocks that don't run at quite the same speed.

@@ -1,5 +1,5 @@
 require "../commands/dispatcher"
-require "../paths"
+require "tremula/paths"
 require "../shard"
 require "./slot_log"
 

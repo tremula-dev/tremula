@@ -1,5 +1,5 @@
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"
 
 private alias Ballot = Tremula::Cluster::Ballot
 private alias Vote = Tremula::Cluster::Vote

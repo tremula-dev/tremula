@@ -230,4 +230,84 @@ describe Tremula::Engine do
     result.should be_a(Tremula::ClientError)
     engine.exists?("missing_stream").should be_false
   end
+
+  it "keeps FlatMap inline for 0-2 keys and promotes cleanly to a hash table" do
+    map = Tremula::FlatMap(Int64).new
+    map.inline?.should be_true
+    map.size.should eq 0
+    map["a"] = 1_i64
+    map.inline?.should be_true
+    map["b"] = 2_i64
+    map.inline?.should be_true
+    map.get_bytes?("a".to_slice).should eq 1_i64
+    map.get_bytes?("b".to_slice).should eq 2_i64
+
+    map["a"] = 10_i64
+    map.size.should eq 2
+    map.delete("a").should eq 10_i64
+    map.size.should eq 1
+    map["b"].should eq 2_i64
+
+    map["c"] = 3_i64
+    map["d"] = 4_i64
+    map.inline?.should be_false
+    map.size.should eq 3
+    map.keys.sort!.should eq ["b", "c", "d"]
+    map.delete("c").should eq 3_i64
+    map.size.should eq 2
+    map.clear
+    map.inline?.should be_true
+    map.empty?.should be_true
+  end
+
+  it "streams NodeCodec CBOR snapshots byte-for-byte identically to Value encoding" do
+    engine = Tremula::Engine.new(shard_count: 1)
+    t0 = Time.utc(2026, 6, 1, 12, 0, 0)
+    engine.set(
+      "sessions.s1",
+      Hash(String, Tremula::Value){
+        "user"  => Hash(String, Tremula::Value){"id" => 1_i64, "name" => "Ada", "role" => "admin"},
+        "prefs" => Hash(String, Tremula::Value){"theme" => "dark"},
+        "tags"  => Set(Tremula::Value){"vip".as(Tremula::Value), "beta".as(Tremula::Value)},
+        "cart"  => [Hash(String, Tremula::Value){"sku" => "book-1", "qty" => 2_i64}.as(Tremula::Value)] of Tremula::Value,
+        "raw"   => Bytes[1, 2, 3, 4],
+      },
+      idle_ttl_ms: 60_000_i64,
+      now: t0,
+    )
+    engine.stream_add("sessions.s1.events", "login", now: t0)
+    engine.zset_add("sessions.s1.scores", [{"alice".as(Tremula::Value), 42.5}], now: t0)
+    engine.bloom_add("sessions.s1.seen", ["item-1".as(Tremula::Value)], now: t0)
+    engine.hll_add("sessions.s1.uniques", ["u1", "u2"] of Tremula::Value, now: t0)
+    engine.ts_add("sessions.s1.latency", 1.25, timestamp_ms: 1000_i64, now: t0)
+
+    shard = engine.shards[0]
+    via_value = Tremula::Wire::Codec.encode_value(shard.dump)
+    io = IO::Memory.new
+    shard.dump_cbor(io)
+    via_stream = io.to_slice
+
+    # Decode both into fresh shards and verify identical materialized state
+    target = Tremula::Shard.new(0, Tremula::MemoryBudget.new(0_i64))
+    reader = Tremula::Wire::SliceReader.new(via_stream)
+    target.load_cbor(pointerof(reader)) { [] of String }
+    Tremula::Wire::Codec.reject_trailing_from!(reader)
+
+    target.dump.should eq shard.dump
+    Tremula::Wire::Codec.decode_value(via_stream).should eq Tremula::Wire::Codec.decode_value(via_value)
+  end
+
+  it "decodes structured CBOR directly into Node + SlabAllocator on set_dotted_cbor" do
+    shard = Tremula::Shard.new(0, Tremula::MemoryBudget.new(0_i64))
+    payload = Hash(String, Tremula::Value){
+      "user" => Hash(String, Tremula::Value){"name" => "Ada", "null_dropped" => nil},
+      "list" => ["x".as(Tremula::Value), nil, 42_i64.as(Tremula::Value)] of Tremula::Value,
+    }
+    cbor = Tremula::Wire::Codec.encode_value(payload)
+    dp = Tremula::DottedPath.try_parse("sessions.s42").not_nil!
+    shard.set_dotted_cbor(dp, 2, cbor).should be_true
+    got = shard.get_dotted(dp, 2).as(Hash(String, Tremula::Value))
+    got["user"].as(Hash(String, Tremula::Value)).should eq({"name" => "Ada"})
+    got["list"].as(Array(Tremula::Value)).should eq(["x", 42_i64])
+  end
 end

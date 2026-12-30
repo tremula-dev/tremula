@@ -1,29 +1,45 @@
-require "./types"
+require "sync"
+require "tremula/types"
 require "./engine"
 require "./histogram"
 
 module Tremula
   # Lightweight in-memory observability collector tracking command throughput,
-  # error counts, per-op distribution, and rolling p50/p95/p99 latencies (microseconds).
+  # error counts, per-op distribution, and HDR-histogram p50/p95/p99 latencies
+  # (microseconds). Uses 16 cache-line-padded command counter shards and lock-free
+  # `HDRHistogram::ConcurrentHistogram` to eliminate cross-core contention under
+  # parallel worker threads.
   class MetricsCollector
-    LATENCY_WINDOW = 1024
+    COUNTER_SHARDS =     16
+    STRIDE_I64     =      8 # 64 bytes per shard (one CPU cache line)
+    SAMPLE_MASK    = 63_i64
 
-    @total_commands = Atomic(Int64).new(0_i64)
+    @cmd_shards = Slice(Int64).new(COUNTER_SHARDS * STRIDE_I64, 0_i64)
     @total_errors = Atomic(Int64).new(0_i64)
     @op_counts = Hash(String, Int64).new
-    @latencies_us = Array(Int64).new(LATENCY_WINDOW)
-    @latency_idx = 0
-    @mutex = Mutex.new
+    @mutex = Sync::Mutex.new
 
-    # Lock-free atomic increment on every command; returns true on 1-in-16 commands
-    # to sample latency + op histogram without mutex contention on the hot path.
-    def tick_and_should_sample? : Bool
-      (@total_commands.add(1_i64) & 15_i64) == 0_i64
+    # Lock-free sharded increment (avoids global cache-line contention across workers).
+    # Samples latency 1-in-64 commands (plus the first command on a shard).
+    @[AlwaysInline]
+    def tick_and_should_sample?(shard_id : UInt64 = 0_u64) : Bool
+      slot = (shard_id & (COUNTER_SHARDS - 1).to_u64).to_i32 * STRIDE_I64
+      prev = Atomic::Ops.atomicrmw(:add, @cmd_shards.to_unsafe + slot, 1_i64, :monotonic, false)
+      (prev & SAMPLE_MASK) == 0_i64
+    end
+
+    def total_commands : Int64
+      sum = 0_i64
+      ptr = @cmd_shards.to_unsafe
+      COUNTER_SHARDS.times do |i|
+        sum &+= Atomic::Ops.load(ptr + i * STRIDE_I64, :monotonic, false)
+      end
+      sum
     end
 
     # How long it took until writes were confirmed, for about one in 16.
     getter confirmations = Histogram.new
-    # How long the server worked on requests, for one in 16.
+    # How long the server worked on requests, for one in 64.
     getter durations = Histogram.new(Histogram::FAST)
     # Connections that were refused because there were too many, and requests that had to wait.
     getter refused = Counter.new
@@ -35,16 +51,16 @@ module Tremula
       @value = Atomic(Int64).new(0_i64)
 
       def increment : Nil
-        @value.add(1_i64)
+        @value.add(1_i64, :relaxed)
       end
 
       def value : Int64
-        @value.get
+        @value.get(:relaxed)
       end
     end
 
     def record_error(code : String) : Nil
-      @total_errors.add(1_i64)
+      @total_errors.add(1_i64, :relaxed)
       @mutex.synchronize { @error_codes[code] += 1 }
     end
 
@@ -55,32 +71,26 @@ module Tremula
 
     def record_sample(op : String, elapsed : Time::Span) : Nil
       @durations.add(elapsed)
-      elapsed_us = elapsed.total_microseconds.to_i64
       @mutex.synchronize do
-        @op_counts[op] = (@op_counts[op]? || 0_i64) + 16_i64
-        if @latencies_us.size < LATENCY_WINDOW
-          @latencies_us << elapsed_us
-        else
-          @latencies_us[@latency_idx] = elapsed_us
-          @latency_idx = (@latency_idx + 1) % LATENCY_WINDOW
-        end
+        @op_counts[op] = (@op_counts[op]? || 0_i64) + (SAMPLE_MASK + 1)
       end
     end
 
     def snapshot : Hash(String, Value)
-      ops_copy, sorted = @mutex.synchronize do
+      ops_copy = @mutex.synchronize do
         o = Hash(String, Value).new(initial_capacity: @op_counts.size)
         @op_counts.each { |k, v| o[k] = v }
-        {o, @latencies_us.sort}
+        o
       end
 
-      p50 = percentile(sorted, 0.50)
-      p95 = percentile(sorted, 0.95)
-      p99 = percentile(sorted, 0.99)
+      snap = @durations.snapshot
+      p50 = snap.value_at_percentile(50.0) // 1_000_i64
+      p95 = snap.value_at_percentile(95.0) // 1_000_i64
+      p99 = snap.value_at_percentile(99.0) // 1_000_i64
 
       Hash(String, Value){
-        "total_commands" => @total_commands.get,
-        "total_errors"   => @total_errors.get,
+        "total_commands" => total_commands,
+        "total_errors"   => @total_errors.get(:relaxed),
         "errors"         => errors.transform_values(&.as(Value)),
         "latency_p50_us" => p50,
         "latency_p95_us" => p95,
@@ -101,12 +111,6 @@ module Tremula
       scored.first(limit).map do |k, bytes|
         Hash(String, Value){"prefix" => k, "bytes" => bytes}.as(Value)
       end
-    end
-
-    private def percentile(sorted : Array(Int64), pct : Float64) : Int64
-      return 0_i64 if sorted.empty?
-      idx = ((sorted.size - 1) * pct).round.to_i32.clamp(0, sorted.size - 1)
-      sorted[idx]
     end
   end
 end

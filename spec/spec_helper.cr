@@ -1,2 +1,2 @@
 require "spec"
-require "../src/tremula"
+require "../src/tremula-server"

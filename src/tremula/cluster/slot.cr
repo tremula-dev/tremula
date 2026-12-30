@@ -4,6 +4,7 @@ require "./disk_log"
 require "./salvage"
 require "./manifest"
 require "./lease"
+require "./write_history"
 
 module Tremula
   module Cluster
@@ -168,6 +169,10 @@ module Tremula
         @shard.synchronize { yield }
       end
 
+      def read_sync(&)
+        @shard.read_sync { yield }
+      end
+
       # --- Requests ---
 
       # Whether this node may answer a read of the slot. `since` is when a replica must have
@@ -239,10 +244,56 @@ module Tremula
         response
       end
 
+      # Applies a simple dotted write on the local primary without allocating `Wire::Request`
+      # or re-encoding the CBOR request payload into the replication log.
+      def write_dotted(
+        dp : DottedPath | Pathological::EncodedPath,
+        depth : Int32,
+        raw : Wire::RawRequest,
+        raw_payload : Bytes,
+        now : Time,
+      ) : Outcome
+        synchronize do
+          return REFUSED unless writable?
+          version = @shard.version
+          response : Commands::Response = @shard.record(now) do |time|
+            case raw.op
+            when "incr"
+              delta = raw.value.as?(Int64) || 1_i64
+              @shard.incr_by_dotted(dp, depth, delta, time)
+            when "set"
+              if rv = raw.raw_value_bytes
+                @shard.set_dotted_raw(dp, depth, rv, raw.raw_value_is_string?, time)
+              elsif cbor = raw.raw_cbor_value
+                @shard.set_dotted_cbor(dp, depth, cbor, time)
+              else
+                @shard.set_dotted(dp, depth, raw.value, time)
+              end
+            when "del"
+              @shard.delete_dotted(dp, time)
+            when "stream.add"
+              entry = @shard.stream_add_dotted(dp, depth, raw.value, max_len: raw.stream_max_len, max_age_ms: raw.stream_max_age_ms, now: time)
+              entry.id.to_s
+            else
+              return REFUSED
+            end
+          end
+          if @shard.dirty?
+            log_write_payload(raw_payload.dup, version, nil)
+          end
+          Outcome.new(true, response, @log.last_seq, @term, @shard.dirty?)
+        end
+      end
+
       # `version` is that of the slot before the write.
       private def log_write(request : Wire::Request, version : UInt64, id : WriteId? = nil) : Nil
+        payload = request.raw_payload.try(&.dup) || Wire::Codec.encode_request(request)
+        log_write_payload(payload, version, id)
+      end
+
+      private def log_write_payload(payload : Bytes, version : UInt64, id : WriteId? = nil) : Nil
         @lineage.note(@term, @log.last_seq + 1, version)
-        entry = @log.append(@term, @shard.clock, Wire::Codec.encode_request(request), id)
+        entry = @log.append(@term, @shard.clock, payload, id)
         @logged += entry.bytes
         advance_commit if @required.empty?
       end
@@ -742,12 +793,63 @@ module Tremula
 
       # Applies a recorded write again.
       def repeat(entry : Entry) : Nil
-        request = Wire::Codec.decode_request(entry.payload)
         @lineage.note(entry.term, entry.seq, @shard.version)
-        response = @shard.record(entry.time) { |time| @dispatcher.execute(request, replaying: true, now: time) }
+        response = repeat_fast(entry)
+        if response.nil?
+          request = Wire::Codec.decode_request(entry.payload)
+          response = @shard.record(entry.time) { |time| @dispatcher.execute(request, replaying: true, now: time) }
+        end
         @log.push(entry)
         if (id = entry.id) && !response.is_a?(ClientError)
           @history.add(id, entry.seq, response, @shard.clock)
+        end
+      end
+
+      private def repeat_fast(entry : Entry) : Commands::Response?
+        return nil unless @dispatcher.engine.indexes.empty?
+        raw = Wire::Codec.decode_raw_request(entry.payload)
+        return nil if raw.opts
+        op = raw.op
+        return nil unless op == "incr" || op == "set" || op == "del" || op == "stream.add"
+        return nil if raw.has_stream_opts? && op != "stream.add"
+
+        if op == "del"
+          return nil if raw.has_value?
+        elsif op == "incr"
+          return nil unless raw.raw_value_bytes.nil? && raw.raw_cbor_value.nil? && (raw.value.nil? || raw.value.is_a?(Int64))
+        elsif op == "stream.add"
+          return nil if raw.value.nil?
+        else # set
+          return nil unless raw.raw_value_bytes || raw.raw_cbor_value || raw.value.is_a?(Int64 | Float64 | Bool | Time)
+        end
+
+        path = raw.path_bytes || return nil
+        dp = case raw.path_kind
+             when .text?   then DottedPath.try_parse(path)
+             when .binary? then Pathological::EncodedPath.try_parse(path)
+             else               nil
+             end
+        return nil unless dp
+        _, depth = @dispatcher.engine.router.route_dotted(dp) || return nil
+
+        @shard.record(entry.time) do |time|
+          case op
+          when "incr"
+            delta = raw.value.as?(Int64) || 1_i64
+            @shard.incr_by_dotted(dp, depth, delta, time).as(Commands::Response)
+          when "set"
+            if rv = raw.raw_value_bytes
+              @shard.set_dotted_raw(dp, depth, rv, raw.raw_value_is_string?, time).as(Commands::Response)
+            elsif cbor = raw.raw_cbor_value
+              @shard.set_dotted_cbor(dp, depth, cbor, time).as(Commands::Response)
+            else
+              @shard.set_dotted(dp, depth, raw.value, time).as(Commands::Response)
+            end
+          when "del"
+            @shard.delete_dotted(dp, time).as(Commands::Response)
+          else # stream.add
+            @shard.stream_add_dotted(dp, depth, raw.value, max_len: raw.stream_max_len, max_age_ms: raw.stream_max_age_ms, now: time).id.to_s.as(Commands::Response)
+          end
         end
       end
 
@@ -810,12 +912,47 @@ module Tremula
         synchronize { {[@shard.dump, @history.to_value, @lineage.to_value] of Value, @log.last_seq, @log.last_term} }
       end
 
+      # Streams the exact same CBOR payload as `Wire::Codec.encode_value(dump[0], io)`
+      # directly to `io` without building an intermediate `Value` tree.
+      def dump_cbor(io : IO) : {Int64, Int64}
+        synchronize do
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 3_u64)
+          @shard.dump_cbor(io)
+          Wire::Codec.encode_value(@history.to_value, io)
+          Wire::Codec.encode_value(@lineage.to_value, io)
+          {@log.last_seq, @log.last_term}
+        end
+      end
+
       # Replaces the data with the result of `dump`. See `Shard#load`.
       def load(state : Value, & : Tremula::Node -> Array(String)) : Nil
         data, history, lineage = state.as(Array(Value))
         @shard.load(data) { |root| yield root }
         @history.load(history)
         @lineage.load(lineage)
+      end
+
+      # Streams a CBOR slot snapshot directly into `@shard` without building an
+      # intermediate `Value` mirror.
+      def load_cbor(bytes : Bytes, & : Tremula::Node -> Array(String)) : Nil
+        reader = Wire::SliceReader.new(bytes)
+        r = pointerof(reader)
+        load_cbor(r) { |root| yield root }
+        Wire::Codec.reject_trailing_from!(reader)
+      end
+
+      def load_cbor(r : Pointer(Wire::SliceReader), & : Tremula::Node -> Array(String)) : Nil
+        initial = r.value.read_byte
+        unless (initial >> 5) == Wire::Codec::MAJOR_ARRAY && Wire::Codec.read_length_from(r, initial & 0x1f_u8) == 3
+          raise Error.new("Invalid slot snapshot")
+        end
+        r.value.reserve(3)
+        r.value.unreserve(1)
+        @shard.load_cbor(r) { |root| yield root }
+        r.value.unreserve(1)
+        @history.load(Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH))
+        r.value.unreserve(1)
+        @lineage.load(Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH))
       end
 
       # --- The object store ---

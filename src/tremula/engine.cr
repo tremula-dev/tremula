@@ -2,7 +2,7 @@ require "pathological"
 require "log"
 require "./shard"
 require "./shard_ext"
-require "./shard_router"
+require "tremula/shard_router"
 require "./path_cache"
 require "./index"
 
@@ -16,6 +16,7 @@ module Tremula
     getter shards : Array(Shard)
     getter budget : MemoryBudget
     getter path_cache : PathCache
+    getter plan_cache : Pathological::PlanCache
     getter indexes : IndexManager
 
     # Decides which shards eviction may take from, and how, if not by simply deleting.
@@ -44,6 +45,7 @@ module Tremula
       @shards = Array(Shard).new(shard_count) { |id| Shard.new(id, budget) }
       @scatter = @shards
       @path_cache = PathCache.new
+      @plan_cache = Pathological::PlanCache.new(Pathological::DecodeLimits.new(max_segments: Paths::MAX_SEGMENTS))
       @indexes = IndexManager.new
     end
 
@@ -52,6 +54,7 @@ module Tremula
       @shards = engine.shards
       @budget = engine.budget
       @path_cache = engine.path_cache
+      @plan_cache = engine.plan_cache
       @indexes = engine.indexes
     end
 
@@ -71,7 +74,7 @@ module Tremula
     end
 
     def route(segments : Shard::Path) : RouteResult
-      result = @router.route(segments)
+      result = @router.route(segments, need_owner_key: @budget.track_access?)
       (shard = @pinned) ? RouteResult.new(shard.id, result.owner_key) : result
     end
 
@@ -89,7 +92,10 @@ module Tremula
         end
       end
 
-      segments = parse_path(path)
+      get_segments(parse_path(path), now)
+    end
+
+    def get_segments(segments : Shard::Path, now : Time = Time.utc) : Value
       route = route(segments)
 
       if route.single_shard?
@@ -123,7 +129,21 @@ module Tremula
         end
       end
 
-      segments = parse_path(path)
+      set_segments(parse_path(path), value, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, nx: nx, xx: xx, keep_ttl: keep_ttl, if_version: if_version, now: now, fallback_path: path)
+    end
+
+    def set_segments(
+      segments : Shard::Path,
+      value : Value,
+      expires_at : Time? = nil,
+      idle_ttl_ms : Int64? = nil,
+      nx : Bool = false,
+      xx : Bool = false,
+      keep_ttl : Bool = false,
+      if_version : UInt64? = nil,
+      now : Time = Time.utc,
+      fallback_path : String? = nil,
+    ) : Bool
       route = route(segments)
 
       if route.single_shard?
@@ -137,18 +157,24 @@ module Tremula
         # Writing an entire multi-shard namespace map (e.g. SET sessions {a: ..., b: ...})
         if value.is_a?(Hash(String, Value)) && !nx && !xx && if_version.nil?
           value.each do |k, v|
-            child_path = path.empty? || path == "." ? k : "#{path}.#{k}"
-            set(child_path, v, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, keep_ttl: keep_ttl, now: now)
+            child_segs = Array(Pathological::PathSegment).new(segments.size + 1)
+            child_segs.concat(segments)
+            child_segs << Pathological::KeySegment.new(k)
+            set_segments(child_segs, v, expires_at: expires_at, idle_ttl_ms: idle_ttl_ms, keep_ttl: keep_ttl, now: now)
           end
           true
         else
-          raise InvalidPathError.new("Path #{path.inspect} is shallower than its configured shard depth")
+          label = fallback_path || Pathological::Plan.from_segments(segments).to_s
+          raise InvalidPathError.new("Path #{label.inspect} is shallower than its configured shard depth")
         end
       end
     end
 
     def merge(path : String, value : Value, expires_at : Time? = nil, now : Time = Time.utc) : Bool
-      segments = parse_path(path)
+      merge_segments(parse_path(path), value, expires_at: expires_at, now: now, fallback_path: path)
+    end
+
+    def merge_segments(segments : Shard::Path, value : Value, expires_at : Time? = nil, now : Time = Time.utc, fallback_path : String? = nil) : Bool
       route = route(segments)
 
       if route.single_shard?
@@ -156,18 +182,24 @@ module Tremula
       else
         if value.is_a?(Hash(String, Value))
           value.each do |k, v|
-            child_path = path.empty? || path == "." ? k : "#{path}.#{k}"
-            merge(child_path, v, expires_at: expires_at, now: now)
+            child_segs = Array(Pathological::PathSegment).new(segments.size + 1)
+            child_segs.concat(segments)
+            child_segs << Pathological::KeySegment.new(k)
+            merge_segments(child_segs, v, expires_at: expires_at, now: now)
           end
           true
         else
-          raise InvalidPathError.new("Path #{path.inspect} is shallower than its configured shard depth")
+          label = fallback_path || Pathological::Plan.from_segments(segments).to_s
+          raise InvalidPathError.new("Path #{label.inspect} is shallower than its configured shard depth")
         end
       end
     end
 
     def delete(path : String, now : Time = Time.utc) : Int64
-      segments = parse_path(path)
+      delete_segments(parse_path(path), now)
+    end
+
+    def delete_segments(segments : Shard::Path, now : Time = Time.utc) : Int64
       route = route(segments)
 
       if route.single_shard?
@@ -182,7 +214,10 @@ module Tremula
     end
 
     def exists?(path : String, now : Time = Time.utc) : Bool
-      segments = parse_path(path)
+      exists_segments?(parse_path(path), now)
+    end
+
+    def exists_segments?(segments : Shard::Path, now : Time = Time.utc) : Bool
       route = route(segments)
 
       if route.single_shard?
@@ -193,7 +228,10 @@ module Tremula
     end
 
     def type_of(path : String, now : Time = Time.utc) : String?
-      segments = parse_path(path)
+      type_of_segments(parse_path(path), now)
+    end
+
+    def type_of_segments(segments : Shard::Path, now : Time = Time.utc) : String?
       route = route(segments)
 
       if route.single_shard?
@@ -316,8 +354,15 @@ module Tremula
           return @shards[r[0]].incr_by_dotted(dp, r[1], delta, now)
         end
       end
-      shard, segments, owner_key = require_single_shard(path)
-      shard.incr_by(segments, delta, owner_key, now)
+      incr_by_segments(parse_path(path), delta, now)
+    end
+
+    def incr_by_segments(segments : Shard::Path, delta : Int64, now : Time = Time.utc) : Int64
+      route = route(segments)
+      unless route.single_shard?
+        raise InvalidPathError.new("Path #{Pathological::Plan.from_segments(segments).to_s.inspect} is shallower than its configured shard depth")
+      end
+      @shards[route.shard_id.not_nil!].incr_by(segments, delta, route.owner_key, now)
     end
 
     def incr_by_float(path : String, delta : Float64, now : Time = Time.utc) : Float64

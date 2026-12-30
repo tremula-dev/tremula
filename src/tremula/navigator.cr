@@ -187,6 +187,13 @@ module Tremula
     end
 
     def handle_filter_access(filter_expression : Pathological::FilterExpression) : Bool
+      handle_filter_access_with_params(filter_expression, Pathological::EMPTY_PARAMS)
+    end
+
+    protected def handle_filter_access_with_params(
+      filter_expression : Pathological::FilterExpression,
+      params : Indexable(Pathological::ParamValue),
+    ) : Bool
       return false if @current.expired?(@now)
 
       case v = @current.value
@@ -195,7 +202,7 @@ module Tremula
         v.each do |item|
           next if item.expired?(@now)
           @budget.visit!
-          if evaluate_filter_ast(TreeNavigator.new(item, @now, @budget), filter_expression)
+          if evaluate_filter_ast(item, filter_expression, params)
             filtered << item
           end
         end
@@ -292,54 +299,211 @@ module Tremula
       end
     end
 
-    private def evaluate_filter_ast(nav : TreeNavigator, expr : Pathological::FilterExpression) : Bool
+    private def evaluate_filter_ast(item : Node, expr : Pathological::FilterExpression, params : Indexable(Pathological::ParamValue)) : Bool
       case expr
       when Pathological::ComparisonExpression
-        left = eval_expr_value(nav, expr.left)
-        right = eval_expr_value(nav, expr.right)
-        compare_values(left, expr.operator, right)
+        compare_exprs(item, expr.left, expr.operator, expr.right, params)
       when Pathological::LogicalExpression
         case expr.operator
         when "&&"
-          expr.operands.all? { |op| evaluate_filter_ast(nav, op) }
+          return false unless evaluate_filter_ast(item, expr.left, params)
+          if right = expr.right
+            evaluate_filter_ast(item, right, params)
+          else
+            true
+          end
         when "||"
-          expr.operands.any? { |op| evaluate_filter_ast(nav, op) }
+          return true if evaluate_filter_ast(item, expr.left, params)
+          if right = expr.right
+            evaluate_filter_ast(item, right, params)
+          else
+            false
+          end
         when "!"
-          !evaluate_filter_ast(nav, expr.operands.first)
+          !evaluate_filter_ast(item, expr.left, params)
         else
           false
         end
       when Pathological::PathExpression
-        val = eval_expr_value(nav, expr)
-        truthy?(val)
+        node = resolve_filter_node(item, expr, params)
+        node ? node_truthy?(node) : false
       when Pathological::LiteralExpression
         truthy?(expr.value)
+      when Pathological::ParamExpression
+        truthy?(params[expr.slot])
       else
         false
       end
     end
 
-    private def eval_expr_value(nav : TreeNavigator, expr : Pathological::FilterExpression) : Value
+    # Zero-allocation comparison directly against Node / SlabHandle when comparing
+    # a path expression against a literal or parameter.
+    private def compare_exprs(
+      item : Node,
+      left_expr : Pathological::FilterExpression,
+      op : String,
+      right_expr : Pathological::FilterExpression,
+      params : Indexable(Pathological::ParamValue),
+    ) : Bool
+      if left_expr.is_a?(Pathological::PathExpression) && (right_expr.is_a?(Pathological::LiteralExpression) || right_expr.is_a?(Pathological::ParamExpression))
+        node = resolve_filter_node(item, left_expr, params)
+        rhs = right_expr.is_a?(Pathological::LiteralExpression) ? right_expr.value : params[right_expr.slot]
+        return compare_node_to_param(node, op, rhs)
+      end
+      left = eval_expr_value(item, left_expr, params)
+      right = eval_expr_value(item, right_expr, params)
+      compare_values(left, op, right)
+    end
+
+    @[AlwaysInline]
+    private def compare_node_to_param(node : Node?, op : String, rhs : Pathological::ParamValue) : Bool
+      return compare_values(nil, op, param_to_value(rhs)) unless node
+      case nv = node.value
+      when Int64
+        case rhs
+        when Int32   then compare_i64(nv, op, rhs.to_i64)
+        when Int64   then compare_i64(nv, op, rhs)
+        when Float64 then compare_f64(nv.to_f64, op, rhs)
+        else              compare_values(nv, op, param_to_value(rhs))
+        end
+      when Float64
+        case rhs
+        when Int32   then compare_f64(nv, op, rhs.to_f64)
+        when Int64   then compare_f64(nv, op, rhs.to_f64)
+        when Float64 then compare_f64(nv, op, rhs)
+        else              compare_values(nv, op, param_to_value(rhs))
+        end
+      when Bool
+        case op
+        when "==" then rhs.is_a?(Bool) && nv == rhs
+        when "!=" then !rhs.is_a?(Bool) || nv != rhs
+        else           false
+        end
+      when SlabHandle
+        if nv.is_string? && rhs.is_a?(String)
+          case op
+          when "==" then nv.to_bytes_view == rhs.to_slice
+          when "!=" then nv.to_bytes_view != rhs.to_slice
+          else           compare_values(nv.to_value, op, rhs)
+          end
+        else
+          compare_values(nv.to_value, op, param_to_value(rhs))
+        end
+      else
+        compare_values(node.to_value(@now), op, param_to_value(rhs))
+      end
+    end
+
+    @[AlwaysInline]
+    private def compare_i64(l : Int64, op : String, r : Int64) : Bool
+      case op
+      when "==" then l == r
+      when "!=" then l != r
+      when "<"  then l < r
+      when "<=" then l <= r
+      when ">"  then l > r
+      when ">=" then l >= r
+      else           false
+      end
+    end
+
+    @[AlwaysInline]
+    private def compare_f64(l : Float64, op : String, r : Float64) : Bool
+      case op
+      when "==" then l == r
+      when "!=" then l != r
+      when "<"  then l < r
+      when "<=" then l <= r
+      when ">"  then l > r
+      when ">=" then l >= r
+      else           false
+      end
+    end
+
+    @[AlwaysInline]
+    private def param_to_value(val : Pathological::ParamValue) : Value
+      case val
+      when Int32 then val.to_i64
+      else            val
+      end
+    end
+
+    @[AlwaysInline]
+    private def node_truthy?(node : Node) : Bool
+      case v = node.value
+      when Bool       then v
+      when Nil        then false
+      when SlabHandle then v.len > 0
+      when Int64      then v != 0
+      when Float64    then v != 0.0
+      else                 true
+      end
+    end
+
+    # Fast path for resolving a `PathExpression` directly on `item : Node` without
+    # allocating a sub-navigator, `Array(PathSegment)`, or raising exceptions on misses.
+    private def resolve_filter_node(item : Node, expr : Pathological::PathExpression, params : Indexable(Pathological::ParamValue)) : Node?
+      if key = expr.single_key
+        map = item.map? || return nil
+        child = map[key]? || return nil
+        return child.expired?(@now) ? nil : child
+      end
+
+      segs = expr.path_segments
+      cur = item
+      i = 0
+      n = segs.size
+      while i < n
+        seg = segs.unsafe_fetch(i)
+        case seg
+        when Pathological::KeySegment
+          map = cur.map? || return nil
+          child = map[seg.key]? || return nil
+          return nil if child.expired?(@now)
+          cur = child
+        when Pathological::ParamKeySegment
+          map = cur.map? || return nil
+          key = params[seg.slot].as?(String) || return nil
+          child = map[key]? || return nil
+          return nil if child.expired?(@now)
+          cur = child
+        when Pathological::IndexSegment
+          list = cur.list? || return nil
+          idx = seg.index < 0 ? list.size + seg.index : seg.index
+          return nil if idx < 0 || idx >= list.size
+          child = list.unsafe_fetch(idx)
+          return nil if child.expired?(@now)
+          cur = child
+        when Pathological::ParamIndexSegment
+          list = cur.list? || return nil
+          pidx = Pathological::Plan.extract_index_param(params, seg.slot)
+          idx = pidx < 0 ? list.size + pidx : pidx
+          return nil if idx < 0 || idx >= list.size
+          child = list.unsafe_fetch(idx)
+          return nil if child.expired?(@now)
+          cur = child
+        else
+          sub = TreeNavigator.new(cur, @now, @budget)
+          begin
+            sub.navigate(Pathological::Plan.from_segments(segs[i..-1]), params)
+            return sub.current
+          rescue Pathological::Error
+            return nil
+          end
+        end
+        i &+= 1
+      end
+      cur
+    end
+
+    private def eval_expr_value(item : Node, expr : Pathological::FilterExpression, params : Indexable(Pathological::ParamValue)) : Value
       case expr
       when Pathological::LiteralExpression
-        case v = expr.value
-        when Int32
-          v.to_i64
-        when Int64, Float64, String, Bool, Nil
-          v
-        else
-          v.to_s
-        end
+        param_to_value(expr.value)
+      when Pathological::ParamExpression
+        param_to_value(params[expr.slot])
       when Pathological::PathExpression
-        saved = nav.save_state
-        begin
-          nav.navigate(expr.path_segments)
-          nav.current_value
-        rescue Pathological::Error
-          nil
-        ensure
-          nav.restore_state(saved)
-        end
+        resolve_filter_node(item, expr, params).try(&.to_value(@now))
       else
         nil
       end

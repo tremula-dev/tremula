@@ -1,6 +1,6 @@
 require "option_parser"
 require "json"
-require "./tremula"
+require "./tremula-server"
 require "./tremula/backup_command"
 
 private def json_to_value(any : JSON::Any) : Tremula::Value
@@ -95,20 +95,85 @@ private def run_shell(args : Array(String)) : Nil
   client.close
 end
 
+# Tokenizes a shell command line while preserving:
+# - single- and double-quoted arguments (stripping outer quotes),
+# - bracketed/parenthesized/braced expressions containing spaces (e.g. `cart[?(@.qty > 1)].sku` or raw JSON `{...}`).
+private def tokenize_shell(line : String) : Array(String)
+  tokens = Array(String).new
+  buf = IO::Memory.new
+  in_token = false
+  quote : Char? = nil
+  bracket_depth = 0
+  paren_depth = 0
+  brace_depth = 0
+  escaped = false
+
+  line.each_char do |ch|
+    if escaped
+      buf << ch
+      escaped = false
+      in_token = true
+      next
+    end
+
+    if q = quote
+      if ch == '\\' && q == '"'
+        escaped = true
+      elsif ch == q
+        quote = nil
+      else
+        buf << ch
+      end
+      next
+    end
+
+    inside_expr = bracket_depth > 0 || paren_depth > 0 || brace_depth > 0
+    if ch.ascii_whitespace? && !inside_expr
+      if in_token
+        tokens << buf.to_s
+        buf.clear
+        in_token = false
+      end
+      next
+    end
+
+    if (ch == '\'' || ch == '"') && !in_token
+      quote = ch
+      in_token = true
+      next
+    end
+
+    case ch
+    when '[' then bracket_depth += 1
+    when ']' then bracket_depth -= 1 if bracket_depth > 0
+    when '(' then paren_depth += 1
+    when ')' then paren_depth -= 1 if paren_depth > 0
+    when '{' then brace_depth += 1
+    when '}' then brace_depth -= 1 if brace_depth > 0
+    end
+    buf << ch
+    in_token = true
+  end
+
+  tokens << buf.to_s if in_token
+  tokens
+end
+
 # Returns whether it worked.
 private def run_command(client : Tremula::Client, line : String) : Bool
-  parts = line.strip.split(' ', 3)
+  parts = tokenize_shell(line.strip)
+  return true if parts.empty?
   command = parts[0].downcase
   path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
   case command
   when "help"
-    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | incr <path> [delta] | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
+    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
   when "ping"
     puts client.ping
   when "get"
     puts format_value(client.get(path.call))
   when "set"
-    raw = parts[2]? || ""
+    raw = parts.size > 3 ? parts[2..].join(" ") : (parts[2]? || "")
     val : Tremula::Value = begin
       json_to_value(JSON.parse(raw))
     rescue
@@ -117,9 +182,22 @@ private def run_command(client : Tremula::Client, line : String) : Bool
     puts client.set(path.call, val)
   when "del"
     puts client.del(path.call)
+  when "exists"
+    puts client.exists?(path.call)
+  when "type"
+    puts client.type(path.call)
   when "incr"
     delta = parts[2]?.try(&.to_i64?) || 1_i64
     puts client.incr(path.call, delta)
+  when "expire"
+    ms = parts[2]?.try(&.to_i64?) || raise ArgumentError.new("expire needs <path> <ttl_ms> [idle]")
+    if parts[3]?.try(&.downcase) == "idle"
+      puts client.expire(path.call, idle_ttl_ms: ms)
+    else
+      puts client.expire(path.call, ttl_ms: ms)
+    end
+  when "pttl"
+    puts client.pttl(path.call)
   when "ls", "children"
     puts format_value(client.children(parts[1]? || ".").map(&.as(Tremula::Value)))
   when "info"

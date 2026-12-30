@@ -1,5 +1,5 @@
-require "./types"
-require "./errors"
+require "tremula/types"
+require "tremula/errors"
 require "./slab_allocator"
 require "./flat_map"
 require "./data/stream"
@@ -70,6 +70,10 @@ module Tremula
 
     def self.entry_bytes(key : String) : Int64
       ENTRY_OVERHEAD + key.bytesize
+    end
+
+    def self.entry_bytes(key_len : Int32) : Int64
+      ENTRY_OVERHEAD + key_len
     end
 
     # What a member of a set takes.

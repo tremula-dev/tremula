@@ -2,7 +2,7 @@ require "http/server"
 require "json"
 require "log"
 require "./server"
-require "./version"
+require "tremula/version"
 
 module Tremula
   # Lightweight HTTP admin & observability server exposing:

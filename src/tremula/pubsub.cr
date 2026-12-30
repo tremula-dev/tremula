@@ -1,4 +1,5 @@
-require "./types"
+require "sync"
+require "tremula/types"
 require "./data/stream"
 
 module Tremula
@@ -87,14 +88,14 @@ module Tremula
     @stream_subs = Hash(String, Array(Subscription)).new
     @watch_subs = Hash(String, Array(Subscription)).new
     @by_connection = Hash(UInt64, Array(Int64)).new
-    @mutex = Mutex.new
+    @lock = Sync::RWLock.new
 
     def subscribe_stream(path : String, connection_id : UInt64, queue_capacity : Int32 = Subscription::DEFAULT_QUEUE_CAPACITY, &callback : Value ->) : Int64
-      @mutex.synchronize do
+      @lock.write do
         id = (@next_id += 1)
         sub = Subscription.new(id, Kind::StreamFollow, path, connection_id, queue_capacity, &callback)
         @by_id[id] = sub
-        @count.set(@by_id.size)
+        @count.set(@by_id.size, :relaxed)
         (@stream_subs[path] ||= Array(Subscription).new) << sub
         (@by_connection[connection_id] ||= Array(Int64).new) << id
         id
@@ -102,11 +103,11 @@ module Tremula
     end
 
     def subscribe_watch(path : String, connection_id : UInt64, queue_capacity : Int32 = Subscription::DEFAULT_QUEUE_CAPACITY, &callback : Value ->) : Int64
-      @mutex.synchronize do
+      @lock.write do
         id = (@next_id += 1)
         sub = Subscription.new(id, Kind::SubtreeWatch, path, connection_id, queue_capacity, &callback)
         @by_id[id] = sub
-        @count.set(@by_id.size)
+        @count.set(@by_id.size, :relaxed)
         (@watch_subs[path] ||= Array(Subscription).new) << sub
         (@by_connection[connection_id] ||= Array(Int64).new) << id
         id
@@ -114,13 +115,14 @@ module Tremula
     end
 
     def unsubscribe(sub_id : Int64) : Bool
-      @mutex.synchronize do
+      @lock.write do
         remove_unlocked(sub_id)
       end
     end
 
     def unsubscribe_connection(connection_id : UInt64) : Nil
-      @mutex.synchronize do
+      return if @count.get(:relaxed) == 0
+      @lock.write do
         if ids = @by_connection.delete(connection_id)
           ids.each { |id| remove_unlocked(id, skip_conn_cleanup: true) }
         end
@@ -129,12 +131,14 @@ module Tremula
 
     # Ends the subscriptions to paths that the block returns true for.
     def end_subscriptions(reason : String, & : String -> Bool) : Nil
-      ending = @mutex.synchronize { @by_id.values }.select { |sub| yield sub.path }
+      return if @count.get(:relaxed) == 0
+      ending = @lock.read { @by_id.values }.select { |sub| yield sub.path }
       ending.each { |sub| sub.deliver(SubscriptionBroker.closed_event(sub.kind.event_name, sub.path, reason)) }
     end
 
     def publish_stream_entry(path : String, entry : Data::StreamEntry) : Nil
-      targets = @mutex.synchronize do
+      return if @count.get(:relaxed) == 0
+      targets = @lock.read do
         @stream_subs[path]?.try(&.dup)
       end
       return unless targets && !targets.empty?
@@ -147,15 +151,16 @@ module Tremula
       event["payload"] = entry.payload
 
       targets.each do |sub|
-        @dropped.add(1_i64) unless sub.deliver(event)
+        @dropped.add(1_i64, :relaxed) unless sub.deliver(event)
       end
     end
 
     def publish_mutation(path : String, op : String, value : Value = nil) : Nil
+      return if @count.get(:relaxed) == 0
       watchers = Array(Subscription).new
       closed_streams = Array(Subscription).new
 
-      @mutex.synchronize do
+      @lock.read do
         # A change above the watched path affects it as much as one below it.
         @watch_subs.each do |watch_path, subs|
           if path_matches_prefix?(path, watch_path) || path_matches_prefix?(watch_path, path)

@@ -1,6 +1,7 @@
+require "sync"
 require "socket"
 require "openssl"
-require "./tls_socket"
+require "concurrent-tls"
 require "log"
 {% if flag?(:execution_context) %}
   require "fiber/execution_context"
@@ -12,8 +13,8 @@ require "./security/auth"
 require "./security/rate_limiter"
 require "./commands/dispatcher"
 require "./cluster/routing"
-require "./wire/frame"
-require "./wire/codec"
+require "tremula/wire/frame"
+require "tremula/wire/codec"
 
 module Tremula
   class Server
@@ -47,7 +48,7 @@ module Tremula
       @worker_ctx : Fiber::ExecutionContext::Parallel? = nil
     {% end %}
     @connections = Set(ClientConnection).new
-    @connections_mutex = Mutex.new
+    @connections_mutex = Sync::Mutex.new
     @next_conn_id : Atomic(UInt64) = Atomic(UInt64).new(0_u64)
     @expiry_interval : Time::Span
 
@@ -322,18 +323,25 @@ module Tremula
         raise Wire::ProtocolError.new("Id 0 is for NO_REPLY requests, and only for those")
       end
 
-      sample_metrics = @metrics.tick_and_should_sample?
+      sample_metrics = @metrics.tick_and_should_sample?(connection.id)
       start_t = sample_metrics ? Time.instant : nil
       op_name = "unknown"
 
       begin
         raw = Wire::Codec.decode_raw_request(frame.payload)
-        op_name = Commands::Schema::OPS.has_key?(raw.op) ? raw.op : "unknown"
+        op_name = Commands::Schema::OPS.has_key?(raw.op) ? raw.op : "unknown" if sample_metrics
         return if try_fast_path(raw, frame, connection, flush)
 
-        request = raw.to_request
+        raw_payload = if @cluster && raw.opts.nil? && Commands::Schema::WRITES.includes?(raw.op) &&
+                         (raw.path_kind != Wire::RawRequest::PathKind::Binary || !raw.path_bytes.try { |pb| ClientConnection.handle_bytes?(pb) })
+                        frame.payload.dup
+                      end
+        request = raw.to_request(raw_payload)
         reject_surplus(request, connection) if connection.surplus?
         Commands::Schema.validate!(request)
+        if request.op != "path.prepare"
+          request = resolve_plan_request(request, connection)
+        end
         authorize!(request, frame, connection)
 
         if SUBSCRIBE_OPS.includes?(request.op)
@@ -383,22 +391,67 @@ module Tremula
       end
     end
 
-    # Zero-allocation path for dotted GET, and for INCR by one when nothing has to
-    # observe the write. Returns false if the request needs the general path.
+    # Zero-allocation fast path for dotted text or KEY_ONLY binary IR GET, EXISTS,
+    # INCR, DEL, scalar SET, and STREAM.ADD. Supports ACL-enabled servers via zero-alloc prefix checks.
     private def try_fast_path(raw : Wire::RawRequest, frame : Wire::Frame, connection : ClientConnection, flush : Bool) : Bool
-      return false if @auth.enabled? || connection.surplus? || frame.flags.no_reply? || !raw.value.nil? || raw.opts
+      return false if connection.surplus? || frame.flags.no_reply? || raw.opts
       return false if frame.flags.forwarded? && !connection.auth_token.try(&.peer?)
       op = raw.op
-      return false unless op == "get" || op == "incr"
+      is_read = op == "get" || op == "exists"
+      is_write = op == "incr" || op == "set" || op == "del" || op == "stream.add"
+      return false unless is_read || is_write
+      return false if raw.has_stream_opts? && op != "stream.add"
+
+      if is_read || op == "del"
+        return false if raw.has_value?
+      elsif op == "incr"
+        return false unless raw.raw_value_bytes.nil? && raw.raw_cbor_value.nil? && (raw.value.nil? || raw.value.is_a?(Int64))
+      elsif op == "stream.add"
+        return false if raw.value.nil?
+      else # set
+        return false unless raw.raw_value_bytes || raw.raw_cbor_value || raw.value.is_a?(Int64 | Float64 | Bool | Time)
+      end
+
       path = raw.path_bytes || return false
-      dp = DottedPath.try_parse(path) || return false
+      dp = case raw.path_kind
+           when .text?   then DottedPath.try_parse(path)
+           when .binary? then Pathological::EncodedPath.try_parse(path)
+           else               nil
+           end
+      return false unless dp
+
+      if @auth.enabled?
+        token = connection.auth_token || return false
+        perm = is_write ? Security::Permission::Write : Security::Permission::Read
+        return false unless token.allows_dotted?(perm, dp)
+      end
 
       if cluster = @cluster
-        # Writes that arrived earlier may still be waiting.
-        return false if op != "get" || connection.session.waiting?
-        slot, depth = cluster.local_route(dp) || return false
-        return connection.write_encoded_get(frame.id, flush) do |io|
-          cluster.with_readable(slot) { slot.shard.get_dotted_encoded(dp, depth, io, FastClock.now) }
+        return false if connection.session.waiting?
+        if op == "get"
+          slot, depth = cluster.local_route(dp) || return false
+          return connection.write_encoded_get(frame.id, flush) do |io|
+            cluster.with_readable(slot) { slot.shard.get_dotted_encoded_unlocked(dp, depth, io, FastClock.now) }
+          end
+        elsif op == "exists"
+          slot, depth = cluster.local_route(dp) || return false
+          found = false
+          ok = cluster.with_readable(slot) { found = slot.shard.exists_dotted_unlocked?(dp, depth, FastClock.now) }
+          return false unless ok
+          connection.write_value(frame.id, found, flush: flush)
+          return true
+        elsif is_write && !frame.flags.forwarded? && @engine.indexes.empty? && @broker.subscription_count == 0 && @engine.budget.limit == 0
+          handled, response = cluster.try_write_dotted_eventual(dp, raw, frame.payload, connection.session)
+          return false unless handled
+          if response.is_a?(ClientError)
+            @metrics.record_error(response.code)
+            connection.write_error(frame.id, response, flush: flush)
+          else
+            connection.write_value(frame.id, response, flush: flush)
+          end
+          return true
+        else
+          return false
         end
       end
 
@@ -409,11 +462,123 @@ module Tremula
           shard.get_dotted_encoded(dp, depth, io, FastClock.now)
           true
         end
+      elsif op == "exists"
+        connection.write_value(frame.id, shard.exists_dotted?(dp, depth, FastClock.now), flush: flush)
+        return true
       end
 
+      # Write fast path (standalone, no indexes/subscriptions/eviction budget)
       return false unless @engine.indexes.empty? && @broker.subscription_count == 0 && @engine.budget.limit == 0
-      connection.write_value(frame.id, shard.incr_by_dotted(dp, depth, 1_i64, FastClock.now), flush: flush)
+      now = FastClock.now
+      case op
+      when "incr"
+        delta = raw.value.as?(Int64) || 1_i64
+        connection.write_value(frame.id, shard.incr_by_dotted(dp, depth, delta, now), flush: flush)
+      when "set"
+        ok = if rv = raw.raw_value_bytes
+               shard.set_dotted_raw(dp, depth, rv, raw.raw_value_is_string?, now)
+             elsif cbor = raw.raw_cbor_value
+               shard.set_dotted_cbor(dp, depth, cbor, now)
+             else
+               shard.set_dotted(dp, depth, raw.value, now)
+             end
+        connection.write_value(frame.id, ok, flush: flush)
+      when "del"
+        connection.write_value(frame.id, shard.delete_dotted(dp, now), flush: flush)
+      when "stream.add"
+        entry = shard.stream_add_dotted(dp, depth, raw.value, max_len: raw.stream_max_len, max_age_ms: raw.stream_max_age_ms, now: now)
+        connection.write_stream_id(frame.id, entry.id, flush: flush)
+      end
       true
+    end
+
+    # Resolves a binary Path IR (`"PI"`) or prepared handle (`"PH"`) and optional
+    # `"params"` array into bound segments and canonical path string (skipped for
+    # standalone segment-aware reads).
+    private def resolve_plan_request(request : Wire::Request, connection : ClientConnection) : Wire::Request
+      pb = request.plan_bytes
+      if pb.nil?
+        if request.opts.try(&.["params"]?)
+          raise ClientError.new("BADREQUEST", "params option requires a binary path plan or prepared handle")
+        end
+        return request
+      end
+
+      plan = decode_plan_or_handle(pb, connection)
+      params = extract_plan_params(request.opts)
+      segments = begin
+        plan.bind(params)
+      rescue ex : Pathological::InvalidPathError
+        raise InvalidPathError.new(ex.message || "Invalid path parameters")
+      end
+
+      if segments.size > Paths::MAX_SEGMENTS
+        raise InvalidPathError.new("Path has #{segments.size} segments, the limit is #{Paths::MAX_SEGMENTS}")
+      end
+
+      if @cluster.nil? && request.op.in?("get", "exists", "type")
+        return Wire::Request.new(
+          op: request.op,
+          value: request.value,
+          opts: request.opts,
+          resolved_segments: segments,
+        )
+      end
+
+      canonical = Pathological::Plan.from_segments(segments).to_s
+      canonical = "." if canonical.empty?
+      # Materialize connection-scoped handles to stateless binary IR so cluster forwarding works across nodes.
+      stateless_bytes = ClientConnection.handle_bytes?(pb) ? plan.to_bytes : pb
+      Wire::Request.new(
+        op: request.op,
+        path: canonical,
+        value: request.value,
+        opts: request.opts,
+        plan_bytes: stateless_bytes,
+        resolved_segments: segments,
+      )
+    end
+
+    private def decode_plan_or_handle(bytes : Bytes, connection : ClientConnection) : Pathological::Plan
+      if ClientConnection.handle_bytes?(bytes)
+        connection.lookup_plan(bytes) || raise ClientError.new("UNKNOWNPLAN", "Unknown prepared path handle")
+      else
+        begin
+          @engine.plan_cache.decode(bytes)
+        rescue ex : Pathological::InvalidPathError
+          raise InvalidPathError.new(ex.message || "Invalid binary path plan")
+        end
+      end
+    end
+
+    private def extract_plan_params(opts : Hash(String, Value)?) : Array(Pathological::ParamValue)
+      raw = opts.try(&.["params"]?).as?(Array(Value))
+      return Array(Pathological::ParamValue).new unless raw
+      params = Array(Pathological::ParamValue).new(raw.size)
+      raw.each do |v|
+        case v
+        when String, Int64, Float64, Bool, Nil
+          params << v
+        else
+          raise ClientError.new("BADREQUEST", "Plan parameter must be text, int, float, bool, or null, got #{v.class}")
+        end
+      end
+      params
+    end
+
+    private def handle_path_prepare(request : Wire::Request, connection : ClientConnection) : Bytes
+      plan = if pb = request.plan_bytes
+               decode_plan_or_handle(pb, connection)
+             elsif p = request.path
+               begin
+                 Pathological::Plan.compile(p, max_segments: Paths::MAX_SEGMENTS)
+               rescue ex : Pathological::InvalidPathError
+                 raise InvalidPathError.new(ex.message || "Invalid path: #{p.inspect}")
+               end
+             else
+               raise ClientError.new("BADREQUEST", "path.prepare requires a path")
+             end
+      connection.prepare_plan(plan)
     end
 
     # Ends the connection unless it turns out to be from another node.
@@ -432,7 +597,8 @@ module Tremula
       # Skipping cluster routing is reserved for peers.
       @auth.authorize!(connection.auth_token, "cluster.forward", nil) if frame.flags.forwarded?
       Commands::Schema.each_access(request) do |op, path|
-        @auth.authorize!(connection.auth_token, op, path)
+        segs = (op == request.op && path == request.path) ? request.resolved_segments : nil
+        @auth.authorize!(connection.auth_token, op, path, segs)
       end
     end
 
@@ -441,6 +607,8 @@ module Tremula
       when "auth"
         token = authenticate!(request.value.as(String), connection)
         Hash(String, Value){"authenticated" => true, "name" => token.name}
+      when "path.prepare"
+        handle_path_prepare(request, connection)
       when "hello"
         if secret = request.opts.try(&.["token"]?).as?(String)
           authenticate!(secret, connection)
@@ -583,7 +751,7 @@ module Tremula
 
       begin
         # Changes are announced by the node that makes them.
-        source = request.op == "live_query" ? watch_prefix(path, request) : path
+        source = request.op == "live_query" ? derive_watch_prefix(path) : path
         forwarded = frame.flags.forwarded?
         remote = @cluster.try { |cluster| forwarded ? cluster.followed_node(request) : cluster.remote_primary(source) }
         if remote
@@ -641,7 +809,7 @@ module Tremula
 
     # Calls the block for each change on this node and `others`, one at a time.
     private def watch_changes(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), &block : Value -> Nil) : Nil
-      mutex = Mutex.new
+      mutex = Sync::Mutex.new
       sub_id = @broker.subscribe_watch(path, connection.id) do |event|
         gate.receive?
         mutex.synchronize { block.call(event) }
@@ -650,7 +818,7 @@ module Tremula
       others.each { |node| watch_node(node, id, path, connection, gate, mutex, block) }
     end
 
-    private def watch_node(node : Cluster::NodeInfo, id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Mutex, block : Value -> Nil) : Nil
+    private def watch_node(node : Cluster::NodeInfo, id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Sync::Mutex, block : Value -> Nil) : Nil
       upstream, sub = @cluster.not_nil!.follow(node, Wire::Request.new("watch", path), SubscriptionBroker::Subscription::DEFAULT_QUEUE_CAPACITY)
       connection.on_cancel(id) { upstream.close }
       spawn do
@@ -665,10 +833,6 @@ module Tremula
       ensure
         upstream.close
       end
-    end
-
-    private def watch_prefix(path : String, request : Wire::Request) : String
-      request.opts.try(&.["watch_prefix"]?).as?(String) || derive_watch_prefix(path)
     end
 
     private def follow_query(id : UInt16, path : String, watch_prefix : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo)) : Nil
@@ -693,7 +857,7 @@ module Tremula
       end
 
       last_value = query(path)
-      connection.write_value(id, Hash(String, Value){"path" => path, "watch_prefix" => watch_prefix})
+      connection.write_value(id, Hash(String, Value){"path" => path})
       connection.write_push(id, query_event("initial", path, last_value))
     end
 
@@ -767,6 +931,16 @@ module Tremula
     # As many as there are ids for.
     MAX_EXPECTED = 65_536
 
+    # Connection-scoped prepared path handle format: `"PH"` + 4-byte big-endian UInt32.
+    HANDLE_MAGIC_0     = 0x50_u8
+    HANDLE_MAGIC_1     = 0x48_u8
+    HANDLE_SIZE        =       6
+    MAX_PREPARED_PLANS =     256
+
+    def self.handle_bytes?(bytes : Bytes) : Bool
+      bytes.size == HANDLE_SIZE && bytes.to_unsafe[0] == HANDLE_MAGIC_0 && bytes.to_unsafe[1] == HANDLE_MAGIC_1
+    end
+
     getter id : UInt64
     getter address : String
     # The requests that wait for the cluster.
@@ -779,34 +953,49 @@ module Tremula
     # Absolute deadline by which the client must authenticate, if required.
     property auth_deadline : Time::Instant?
     property set_read_timeout : (Time::Span -> Nil)?
-    # What it may still do, if that is limited.
-    @allowance : Security::RateLimiter::Allowance?
-    @allowance_mutex = Mutex.new
+    # What it may still do, if that is limited (lock-free read on every frame).
+    @allowance = Atomic(Security::RateLimiter::Allowance?).new(nil)
 
     def set_allowance(allowance : Security::RateLimiter::Allowance?) : Nil
-      old = @allowance_mutex.synchronize do
-        prev = @allowance
-        @allowance = allowance
-        prev
-      end
+      old = @allowance.swap(allowance)
       old.try(&.release)
     end
 
-    # Guards the socket, the encode buffer, and the subscription table. Sharing it
-    # is what guarantees that no Push follows the reply to an `unsubscribe`.
-    @write_mutex = Mutex.new
-    @encode_buf = IO::Memory.new(256)
+    # Guards the socket, the coalesced reply buffer, and the subscription table.
+    @write_mutex = Sync::Mutex.new
+    @encode_buf = IO::Memory.new(512)
     @subscriptions = Hash(UInt16, Proc(Nil)).new
+    @prepared_plans = Hash(UInt32, Pathological::Plan).new
+    @next_plan_id = 1_u32
     # Replies that will come later, and those that are ready to be sent.
     @expected = Atomic(Int32).new(0)
     @ready = Array({UInt16, Commands::Response, Bool}).new
-    @ready_mutex = Mutex.new
+    @ready_mutex = Sync::Mutex.new
     @sending = false
-    # How much the socket has been given since it was last flushed.
-    @held_back = 0
     SOCKET_BUFFER = IO::DEFAULT_BUFFER_SIZE
 
     def initialize(@id : UInt64, @socket : IO, @server : Server, @address : String = "")
+    end
+
+    def prepare_plan(plan : Pathological::Plan) : Bytes
+      if @prepared_plans.size >= MAX_PREPARED_PLANS
+        @prepared_plans.shift?
+      end
+      assigned = @next_plan_id
+      @next_plan_id &+= 1_u32
+      @next_plan_id = 1_u32 if @next_plan_id == 0_u32
+      @prepared_plans[assigned] = plan
+      bytes = Bytes.new(HANDLE_SIZE)
+      bytes[0] = HANDLE_MAGIC_0
+      bytes[1] = HANDLE_MAGIC_1
+      IO::ByteFormat::BigEndian.encode(assigned, bytes[2, 4])
+      bytes
+    end
+
+    def lookup_plan(handle : Bytes) : Pathological::Plan?
+      return nil unless ClientConnection.handle_bytes?(handle)
+      id = IO::ByteFormat::BigEndian.decode(UInt32, handle[2, 4])
+      @prepared_plans[id]?
     end
 
     def run : Nil
@@ -851,10 +1040,10 @@ module Tremula
       end
     end
 
-    # Waits if the client has done more than it may.
+    # Waits if the client has done more than it may (lock-free when no limiter is active).
     private def throttle(bytes : Int) : Nil
-      allowance = @allowance_mutex.synchronize { @allowance }
-      wait = allowance.try(&.take(bytes)) || return
+      allowance = @allowance.get(:acquire) || return
+      wait = allowance.take(bytes)
       return if wait <= Time::Span.zero
       @server.metrics.throttled.increment
       # Earlier replies may have been held back.
@@ -986,16 +1175,32 @@ module Tremula
     # Sends the value that the block encodes, unless it returns false.
     def write_encoded_get(id : UInt16, flush : Bool, & : IO::Memory -> Bool) : Bool
       @write_mutex.synchronize do
+        start_pos = @encode_buf.pos
         encoded = false
-        slice = Wire::Frame.build(@encode_buf, Wire::FrameType::Response, id) { |io| encoded = yield io }
-        send_slice(slice, flush) if encoded
-        encoded
+        begin
+          Wire::Frame.append(@encode_buf, Wire::FrameType::Response, id) { |io| encoded = yield io }
+        rescue ex
+          rewind_encode_buf(start_pos)
+          raise ex
+        end
+        unless encoded
+          rewind_encode_buf(start_pos)
+          return false
+        end
+        flush_encoded(flush)
+        true
       end
     end
 
     def write_value(id : UInt16, value : Value, flush : Bool = true) : Nil
       @write_mutex.synchronize do
         send_frame(Wire::FrameType::Response, id, flush) { |io| Wire::Codec.encode_value(value, io) }
+      end
+    end
+
+    def write_stream_id(id : UInt16, stream_id : Data::StreamId, flush : Bool = true) : Nil
+      @write_mutex.synchronize do
+        send_frame(Wire::FrameType::Response, id, flush) { |io| Wire::Codec.encode_stream_id(stream_id.timestamp_ms, stream_id.seq, io) }
       end
     end
 
@@ -1019,14 +1224,12 @@ module Tremula
 
     def flush : Nil
       @write_mutex.synchronize do
-        save
-        @socket.flush
+        flush_encoded(true)
       end
     end
 
     # Makes sure that what the client is about to hear of survives the end of the process.
     private def save : Nil
-      @held_back = 0
       return unless @session.unsaved?
       @session.unsaved = false
       @server.cluster.try(&.commit_journal)
@@ -1034,22 +1237,43 @@ module Tremula
 
     # Must be called with `@write_mutex` held.
     private def send_frame(type : Wire::FrameType, id : UInt16, flush : Bool, flags : Wire::FrameFlags = Wire::FrameFlags::None, & : IO::Memory ->) : Nil
-      send_slice(Wire::Frame.build(@encode_buf, type, id, flags) { |io| yield io }, flush)
+      start_pos = @encode_buf.pos
+      begin
+        Wire::Frame.append(@encode_buf, type, id, flags) { |io| yield io }
+      rescue ex
+        rewind_encode_buf(start_pos)
+        raise ex
+      end
+      flush_encoded(flush)
     end
 
-    private def send_slice(slice : Bytes, flush : Bool) : Nil
+    private def rewind_encode_buf(pos : Int32) : Nil
+      if pos == 0
+        @encode_buf.clear
+      else
+        @encode_buf.pos = pos
+      end
+    end
+
+    # Coalesces pipelined frames in `@encode_buf` until `flush` is true or buffer hits
+    # `SOCKET_BUFFER`, turning 32-op pipelines into a single `@socket.write` syscall.
+    private def flush_encoded(flush : Bool) : Nil
+      size = @encode_buf.pos
+      return unless flush || size >= SOCKET_BUFFER
       begin
-        # The buffer of the socket makes room for itself if there is too much.
-        @held_back += slice.bytesize
-        save if flush || @held_back >= SOCKET_BUFFER
-        @socket.write(slice)
+        save
+        if size > 0
+          @socket.write(@encode_buf.to_slice[0, size])
+          @encode_buf.clear
+        end
         @socket.flush if flush
       rescue ex : IO::Error
+        @encode_buf.clear
         # The frame may be half-written, so nothing valid can follow it.
         close_socket
         raise ex
       end
-      @encode_buf = IO::Memory.new(256) if slice.bytesize > MAX_RETAINED_BUFFER
+      @encode_buf = IO::Memory.new(512) if size > MAX_RETAINED_BUFFER
     end
 
     def close_socket : Nil

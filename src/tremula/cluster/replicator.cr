@@ -1,6 +1,7 @@
-require "../client"
+require "sync"
+require "tremula/client"
 require "./slot"
-require "./peer_pool"
+require "tremula/cluster/peer_pool"
 require "./settings"
 require "./background"
 
@@ -51,7 +52,7 @@ module Tremula
       # When the replica node last replied.
       @replied_at = Atomic(Int64).new(Cluster.clock)
       @progress = Hash(Int32, Progress).new
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @wake = Channel(Nil).new(1)
       @awake = Atomic(Bool).new(false)
       @loads : Channel(Int32)
@@ -362,12 +363,16 @@ module Tremula
       end
 
       private def send_slot(connection : Client, slot : Slot, term : Int64, since : Int64) : Int64?
-        state, seq, last_term, stored, tail = slot.synchronize do
+        io = IO::Memory.new(Math.max(1024, slot.snapshot_bytes))
+        seq, last_term, stored, tail = slot.synchronize do
           return nil unless slot.role.primary? && slot.term == term
           slot.hold(@peer.id, slot.log.last_seq)
-          slot.dump + {slot.settled, slot.tail}
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 2_u64)
+          dumped_seq, dumped_term = slot.dump_cbor(io)
+          {dumped_seq, dumped_term, slot.settled, slot.tail}
         end
-        bytes = Wire::Codec.encode_value([state, tail.to_value] of Value)
+        Wire::Codec.encode_value(tail.to_value, io)
+        bytes = io.to_slice
         parts = Math.max(1, (bytes.size + LOAD_PART_BYTES - 1) // LOAD_PART_BYTES)
         transfer = Random.rand(Int64::MAX)
 

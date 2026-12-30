@@ -11,4 +11,4 @@ helm install cache . \
 helm test cache
 ```
 
-[docs/OPERATIONS.md](../../../docs/OPERATIONS.md#installing-it-in-kubernetes) explains this, sizing, backups, upgrades, and what to do about alerts. [values.yaml](values.yaml) has all settings with explanations, and [ci/full-values.yaml](ci/full-values.yaml) an example that uses most of them.
+[guides/OPERATIONS.md](../../../guides/OPERATIONS.md#installing-it-in-kubernetes) explains this, sizing, backups, upgrades, and what to do about alerts. [values.yaml](values.yaml) has all settings with explanations, and [ci/full-values.yaml](ci/full-values.yaml) an example that uses most of them.

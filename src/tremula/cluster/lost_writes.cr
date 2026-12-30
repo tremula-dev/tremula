@@ -13,7 +13,7 @@ module Tremula
       MAX_SALVAGE_BYTES = 16_i64 * 1024 * 1024
 
       @lost = Array(LostWrites).new
-      @lost_mutex = Mutex.new
+      @lost_mutex = Sync::Mutex.new
       @lost_requests = Channel(Nil).new(1)
       @salvaged_writes = Atomic(Int64).new(0_i64)
       @conflicting_writes = Atomic(Int64).new(0_i64)

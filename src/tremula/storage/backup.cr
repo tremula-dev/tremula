@@ -82,7 +82,7 @@ module Tremula
             if slot.nil?
               raise DamagedError.new("Slot #{id} is damaged, so the backup would not be complete") unless skip_damaged
               skipped << id
-            elsif slot.state || !slot.entries.empty?
+            elsif slot.has_state? || !slot.entries.empty?
               data = encode_slot(slot)
               raise ArgumentError.new("There is already something with the name #{name}") unless @target.create(slot_name(name, id), data)
               sizes[id] = data.size.to_i64
@@ -105,8 +105,18 @@ module Tremula
       end
 
       private def encode_slot(slot : SlotStore::Recovered) : Bytes
-        entries = slot.entries.map(&.to_value.as(Value))
-        Wire::Codec.encode_value([slot.state, slot.seq, slot.term, entries] of Value)
+        io = IO::Memory.new
+        Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 4_u64)
+        if raw = slot.raw_state
+          io.write(raw)
+        else
+          Wire::Codec.encode_value(slot.state, io)
+        end
+        Wire::Codec.encode_value(slot.seq, io)
+        Wire::Codec.encode_value(slot.term, io)
+        Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, slot.entries.size.to_u64)
+        slot.entries.each { |entry| Wire::Codec.encode_value(entry.to_value, io) }
+        io.to_slice
       end
 
       private def read_slot(name : String, id : Int32) : SlotStore::Recovered

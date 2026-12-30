@@ -1,9 +1,10 @@
+require "sync"
 require "uri"
 require "object-store"
 require "object-store-s3"
 require "object-store-gcs"
 require "object-store-azure"
-require "../errors"
+require "tremula/errors"
 require "../histogram"
 require "./directory"
 require "./envelope"
@@ -17,7 +18,7 @@ module Tremula
     # unlike conditional replacement.
     class ObjectStorage
       @@memory = Hash(String, ObjectStore::MemoryObjectStore).new
-      @@memory_mutex = Mutex.new
+      @@memory_mutex = Sync::Mutex.new
 
       getter label : String
 
@@ -168,7 +169,7 @@ module Tremula
         @health.synchronize { @failures.dup }
       end
 
-      @health = Mutex.new
+      @health = Sync::Mutex.new
       @succeeded_at = Time.instant
       # When the first request started that failed since the last one that worked.
       @failing_since : Time::Instant?

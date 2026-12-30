@@ -1,5 +1,5 @@
 require "file_utils"
-require "../src/tremula"
+require "../src/tremula-server"
 {% if flag?(:execution_context) %}
   require "fiber/execution_context"
 {% end %}

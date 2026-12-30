@@ -1,3 +1,4 @@
+require "sync"
 require "../commands/dispatcher"
 require "./write_group"
 
@@ -45,7 +46,7 @@ module Tremula
       # With more than this, the connection isn't read from until there are fewer.
       MAX_WAITING = 1024
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       # Closed when the last request for the slot is done.
       @tails = Hash(Int32, Channel(Nil)).new
       @waiting = Atomic(Int32).new(0)

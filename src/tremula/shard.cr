@@ -1,13 +1,14 @@
+require "sync"
 require "pathological"
 require "./node"
 require "./expiry_heap"
 require "./memory_budget"
 require "./navigator"
-require "./errors"
-require "./paths"
-require "./dotted_path"
+require "tremula/errors"
+require "tremula/paths"
+require "tremula/dotted_path"
 require "./storage/node_codec"
-require "./wire/codec"
+require "tremula/wire/codec"
 
 module Tremula
   # The data of one slot: a self-contained tree with its own lock, version counter,
@@ -46,7 +47,9 @@ module Tremula
     @slab = SlabAllocator.new
     # Ownership roots, least recently used first. Only kept for LRU eviction.
     @access = Hash(String, Time).new
-    @mutex = Mutex.new(:reentrant)
+    @lock = Sync::RWLock.new(:reentrant)
+    @writer = Atomic(Fiber?).new(nil)
+    @has_idle_ttl = Atomic(Bool).new(false)
     @recording = false
     @touch_due = false
     # What `@heap` and `@access` were last counted as.
@@ -61,15 +64,44 @@ module Tremula
       @root = Node.new_map(version: 0_u64)
     end
 
-    # The lock is reentrant, so a sequence of operations can be made atomic with this.
+    # The exclusive write lock is reentrant, so a sequence of operations can be made atomic.
     def synchronize(&)
-      @mutex.synchronize { yield }
+      @lock.write do
+        prev = @writer.get(:relaxed)
+        @writer.set(Fiber.current, :relaxed)
+        begin
+          yield
+        ensure
+          @writer.set(prev, :relaxed)
+        end
+      end
+    end
+
+    # Shared read lock allowing concurrent readers when no idle-TTL touch or LRU
+    # tracking is active on this shard. Falls back transparently to the write lock
+    # when needed, and skips locking if the current fiber already owns the write lock.
+    # Double-checks after acquiring the read lock to eliminate any TOCTOU with writers
+    # introducing idle-TTL keys.
+    def read_sync(&)
+      return yield if @writer.get(:relaxed) == Fiber.current
+      if !@has_idle_ttl.get(:acquire) && !@budget.track_access?
+        @lock.lock_read
+        if !@has_idle_ttl.get(:relaxed) && !@budget.track_access?
+          begin
+            return yield
+          ensure
+            @lock.unlock_read
+          end
+        end
+        @lock.unlock_read
+      end
+      synchronize { yield }
     end
 
     # Runs one write (or one batch) that will be recorded, and yields the time it must
     # use. Afterwards `dirty?` tells whether there is anything to record.
     def record(now : Time, & : Time ->)
-      @mutex.synchronize do
+      synchronize do
         @clock = now if now > @clock
         @recording = true
         @dirty = false
@@ -83,13 +115,19 @@ module Tremula
 
     # --- Reading ---
 
-    def get_dotted(dp : DottedPath, depth : Int32, now : Time = Time.utc) : Value
+    def get_dotted(dp : DottedPath | Pathological::EncodedPath, depth : Int32, now : Time = Time.utc) : Value
       read_dotted(dp, depth, now) { |node, time| node.try(&.to_value(time)) }
     end
 
     # Encodes the value directly from off-heap memory to `io`.
-    def get_dotted_encoded(dp : DottedPath, depth : Int32, io : IO, now : Time = Time.utc) : Nil
-      read_dotted(dp, depth, now) do |node, time|
+    def get_dotted_encoded(dp : DottedPath | Pathological::EncodedPath, depth : Int32, io : IO, now : Time = Time.utc) : Nil
+      read_sync { get_dotted_encoded_unlocked(dp, depth, io, now) }
+    end
+
+    # Same as `get_dotted_encoded`, for callers that already hold `read_sync` or `synchronize`.
+    # Must NOT re-enter `read_sync` because `Sync::RWLock` read locks cannot safely nest when a writer waits.
+    def get_dotted_encoded_unlocked(dp : DottedPath | Pathological::EncodedPath, depth : Int32, io : IO, now : Time = Time.utc) : Nil
+      read_dotted_unlocked(dp, depth, now) do |node, time|
         case v = node.try(&.value)
         when SlabHandle                 then Wire::Codec.encode_slab_handle(v, io)
         when Int64, Float64, Bool, Time then Wire::Codec.encode_value(v, io)
@@ -98,21 +136,29 @@ module Tremula
       end
     end
 
-    private def read_dotted(dp : DottedPath, depth : Int32, now : Time, &)
-      @mutex.synchronize do
-        now = clamp(now)
-        track_access(dp.prefix_string(depth), now) if @budget.track_access?
-        begin
-          yield find_dotted(dp, now), now
-        ensure
-          settle_touch(now) { String.new(dp.bytes) }
-        end
+    def exists_dotted_unlocked?(dp : DottedPath | Pathological::EncodedPath, depth : Int32, now : Time = Time.utc) : Bool
+      read_dotted_unlocked(dp, depth, now) { |node, _| !node.nil? }
+    end
+
+    private def read_dotted(dp : DottedPath | Pathological::EncodedPath, depth : Int32, now : Time, &)
+      read_sync do
+        read_dotted_unlocked(dp, depth, now) { |node, time| yield node, time }
+      end
+    end
+
+    private def read_dotted_unlocked(dp : DottedPath | Pathological::EncodedPath, depth : Int32, now : Time, &)
+      now = clamp(now)
+      track_access(dp.prefix_string(depth), now) if @budget.track_access?
+      begin
+        yield find_dotted(dp, now), now
+      ensure
+        settle_touch(now) { dp.is_a?(DottedPath) ? String.new(dp.bytes) : dp.prefix_string(dp.size) }
       end
     end
 
     # Yields the node at a concrete path, or nil.
     private def read(segments : Path, now : Time, &)
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         begin
           yield find(segments, now), now
@@ -123,7 +169,7 @@ module Tremula
     end
 
     def get(segments : Path, owner_key : String? = nil, now : Time = Time.utc) : Value
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         track_access(owner_key, now)
         query(segments, now) { |node, _| node.to_value(now) }
@@ -131,7 +177,7 @@ module Tremula
     end
 
     def get_meta(segments : Path, owner_key : String? = nil, now : Time = Time.utc) : Hash(String, Value)?
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         track_access(owner_key, now)
         query(segments, now) do |node, expiry|
@@ -147,7 +193,7 @@ module Tremula
     end
 
     def exists?(segments : Path, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         return live_children(@root, now) > 0 if segments.empty?
         !!lenient { query(segments, now) { true } }
@@ -155,7 +201,7 @@ module Tremula
     end
 
     def type_of(segments : Path, now : Time = Time.utc) : String?
-      @mutex.synchronize { lenient { query(segments, clamp(now)) { |node, _| node.type_name } } }
+      read_sync { lenient { query(segments, clamp(now)) { |node, _| node.type_name } } }
     end
 
     def children(segments : Path, now : Time = Time.utc) : Array(String)
@@ -176,7 +222,7 @@ module Tremula
     # Milliseconds until the node or one of its ancestors expires: -1 if never, -2 if
     # there is no such node.
     def pttl(segments : Path, now : Time = Time.utc) : Int64
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         return -1_i64 if segments.empty?
         nav = TreeNavigator.new(@root, now)
@@ -191,12 +237,12 @@ module Tremula
 
     # The value without counting as an access.
     def peek(segments : Path, now : Time) : Value
-      @mutex.synchronize { live_node(segments, clamp(now)).try(&.to_value(now)) }
+      read_sync { live_node(segments, clamp(now)).try(&.to_value(now)) }
     end
 
     # The simple keys below a node, without counting as an access.
     def child_keys(segments : Path, now : Time) : Array(String)
-      @mutex.synchronize do
+      read_sync do
         now = clamp(now)
         keys = Array(String).new
         live_node(segments, now).try(&.map?).try &.each do |key, child|
@@ -210,7 +256,7 @@ module Tremula
 
     # Restarts the idle expiries along the path, as reading it would.
     def touch(segments : Path, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         exists = !find(segments, clamp(now)).nil?
         settle_touch(now) { Paths.join(segments) }
@@ -219,8 +265,8 @@ module Tremula
     end
 
     # Creates or replaces a leaf that has no expiry, without parsing the path.
-    def set_dotted(dp : DottedPath, depth : Int32, value : Value, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+    def set_dotted(dp : DottedPath | Pathological::EncodedPath, depth : Int32, value : Value, now : Time = Time.utc) : Bool
+      synchronize do
         if value.is_a?(String | Bytes | Int64 | Float64 | Bool | Time) && trace_dotted(dp, now)
           node = @trail.last
           unless node.value.is_a?(MapData | ListData)
@@ -236,11 +282,107 @@ module Tremula
       end
     end
 
-    def incr_by_dotted(dp : DottedPath, depth : Int32, delta : Int64, now : Time = Time.utc) : Int64
-      @mutex.synchronize do
+    # Zero-copy leaf SET for raw String/Bytes slices directly from the wire frame buffer
+    # into off-heap SlabAllocator (reusing the existing slab slot in-place when same size class!).
+    def set_dotted_raw(dp : DottedPath | Pathological::EncodedPath, depth : Int32, raw_bytes : Bytes, is_string : Bool, now : Time = Time.utc) : Bool
+      synchronize do
+        if trace_dotted(dp, now)
+          node = @trail.last
+          unless node.value.is_a?(MapData | ListData)
+            replace_value_raw(node, raw_bytes, is_string)
+            node.expires_at = nil
+            node.idle_ttl_ms = nil
+            commit
+            track_access(dp.prefix_string(depth), now) if @budget.track_access?
+            return true
+          end
+        end
+        val : Value = is_string ? String.new(raw_bytes) : raw_bytes.dup
+        set(dp.to_segments, val, owner_key: dp.prefix_string(depth), now: now)
+      end
+    end
+
+    # Direct CBOR -> `Node` + `SlabAllocator` SET for structured maps/arrays/sets
+    # without allocating intermediate `Hash(String, Value)` / `Array(Value)` / `String`s.
+    def set_dotted_cbor(dp : DottedPath | Pathological::EncodedPath, depth : Int32, cbor_bytes : Bytes, now : Time = Time.utc) : Bool
+      synchronize do
+        if trace_dotted(dp, now)
+          @trail.pop
+          parent = @trail.last
+          if map = parent.map?
+            version = @version + 1
+            node = Storage::NodeCodec.decode_value_node(cbor_bytes, @slab, version)
+            key = KeyIntern.intern_bytes(dp.segment_bytes(dp.size - 1))
+            if old = map[key]?
+              settle(-old.release!(@slab))
+            else
+              parent.own_bytes += Node.entry_bytes(key)
+              settle(Node.entry_bytes(key))
+            end
+            map[key] = node
+            settle(node.total_bytes)
+            commit
+            track_access(dp.prefix_string(depth), now) if @budget.track_access?
+            return true
+          end
+        elsif @trail.size == dp.size
+          parent = @trail.last
+          if map = parent.map?
+            version = @version + 1
+            node = Storage::NodeCodec.decode_value_node(cbor_bytes, @slab, version)
+            key = KeyIntern.intern_bytes(dp.segment_bytes(dp.size - 1))
+            if old = map[key]?
+              settle(-old.release!(@slab))
+            else
+              parent.own_bytes += Node.entry_bytes(key)
+              settle(Node.entry_bytes(key))
+            end
+            map[key] = node
+            settle(node.total_bytes)
+            commit
+            track_access(dp.prefix_string(depth), now) if @budget.track_access?
+            return true
+          end
+        end
+        segments = dp.to_segments
+        validate_concrete_path!(segments)
+        trace(segments, now)
+        put(segments, now) do |ver|
+          Storage::NodeCodec.decode_value_node(cbor_bytes, @slab, ver)
+        end
+        track_access(dp.prefix_string(depth), now) if @budget.track_access?
+        true
+      end
+    end
+
+    def incr_by_dotted(dp : DottedPath | Pathological::EncodedPath, depth : Int32, delta : Int64, now : Time = Time.utc) : Int64
+      synchronize do
         return incr_by(dp.to_segments, delta, dp.prefix_string(depth), now) unless trace_dotted(dp, now)
         track_access(dp.prefix_string(depth), now) if @budget.track_access?
         increment(@trail.last, delta)
+      end
+    end
+
+    def exists_dotted?(dp : DottedPath | Pathological::EncodedPath, depth : Int32, now : Time = Time.utc) : Bool
+      read_dotted(dp, depth, now) { |node, _| !node.nil? }
+    end
+
+    def delete_dotted(dp : DottedPath | Pathological::EncodedPath, now : Time = Time.utc) : Int64
+      synchronize do
+        return 0_i64 unless trace_dotted(dp, now)
+        @trail.pop
+        parent = @trail.last
+        if map = parent.map?
+          key_bytes = dp.segment_bytes(dp.size - 1)
+          if removed = map.delete_bytes(key_bytes)
+            entry_bytes = Node.entry_bytes(key_bytes.size)
+            parent.own_bytes -= entry_bytes
+            settle(-(entry_bytes + removed.release!(@slab)))
+            commit
+            return 1_i64
+          end
+        end
+        0_i64
       end
     end
 
@@ -259,10 +401,11 @@ module Tremula
       owner_key : String? = nil,
       now : Time = Time.utc,
     ) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         if idle = idle_ttl_ms
           raise ClientError.new("BADREQUEST", "idle_ttl_ms must be between 1 and #{MAX_TTL_MS}") unless 1 <= idle <= MAX_TTL_MS
+          @has_idle_ttl.set(true, :release)
         end
         existing = trace(segments, now) ? @trail.last : nil
         return false if nx && existing
@@ -285,7 +428,7 @@ module Tremula
 
     # Merges maps recursively. Anything else replaces what was there, but not its expiry.
     def merge(segments : Path, value : Value, expires_at : Time? = nil, owner_key : String? = nil, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         raise ClientError.new("BADREQUEST", "null cannot be stored") if value.nil?
         if trace(segments, now)
@@ -305,7 +448,7 @@ module Tremula
 
     # Returns the number of nodes removed, not counting what was below them.
     def delete(segments : Path, now : Time = Time.utc) : Int64
-      @mutex.synchronize do
+      synchronize do
         if segments.empty?
           count = live_children(@root, now)
           flush!
@@ -319,10 +462,11 @@ module Tremula
     end
 
     def expire(segments : Path, expires_at : Time, idle_ttl_ms : Int64? = nil, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         if idle = idle_ttl_ms
           raise ClientError.new("BADREQUEST", "idle_ttl_ms must be between 1 and #{MAX_TTL_MS}") unless 1 <= idle <= MAX_TTL_MS
+          @has_idle_ttl.set(true, :release)
         end
         return false unless trace(segments, now)
         if expires_at <= now
@@ -339,7 +483,7 @@ module Tremula
     end
 
     def persist(segments : Path, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         return false unless trace(segments, now) && @trail.last.expires_at
         @trail.last.expires_at = nil
@@ -352,7 +496,7 @@ module Tremula
     # --- Leases ---
 
     def lease_acquire(segments : Path, ttl_ms : Int64, owner : String, owner_key : String? = nil, now : Time = Time.utc) : Hash(String, Value)
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         raise ClientError.new("BADREQUEST", "ttl_ms must be between 1 and #{MAX_TTL_MS}") unless 1 <= ttl_ms <= MAX_TTL_MS
         if trace(segments, now)
@@ -373,7 +517,7 @@ module Tremula
     end
 
     def lease_renew(segments : Path, fence : UInt64, ttl_ms : Int64, now : Time = Time.utc) : Hash(String, Value)
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         raise ClientError.new("BADREQUEST", "ttl_ms must be between 1 and #{MAX_TTL_MS}") unless 1 <= ttl_ms <= MAX_TTL_MS
         unless trace(segments, now) && holds_lease?(@trail.last, fence)
@@ -393,7 +537,7 @@ module Tremula
     end
 
     def lease_release(segments : Path, fence : UInt64, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         return false unless trace(segments, now) && holds_lease?(@trail.last, fence)
         remove_target(segments)
@@ -408,7 +552,7 @@ module Tremula
     # --- Numbers and booleans ---
 
     def incr_by(segments : Path, delta : Int64, owner_key : String? = nil, now : Time = Time.utc) : Int64
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
         return increment(@trail.last, delta) if trace(segments, now)
@@ -418,7 +562,7 @@ module Tremula
     end
 
     def incr_by_float(segments : Path, delta : Float64, owner_key : String? = nil, now : Time = Time.utc) : Float64
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
         unless trace(segments, now)
@@ -439,7 +583,7 @@ module Tremula
     end
 
     def toggle(segments : Path, owner_key : String? = nil, now : Time = Time.utc) : Bool
-      @mutex.synchronize do
+      synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
         unless trace(segments, now)
@@ -479,7 +623,7 @@ module Tremula
     # uses an earlier time afterwards.
     def sweep(now : Time, max : Int32 = Int32::MAX, & : Path ->) : Int32
       freed = 0
-      @mutex.synchronize do
+      synchronize do
         while freed < max && (entry = @heap.peek?) && entry.at <= now
           @heap.pop?
           parent = @root
@@ -509,7 +653,7 @@ module Tremula
     end
 
     def flush! : Nil
-      @mutex.synchronize do
+      synchronize do
         clear_data
         @trail << @root
         commit
@@ -517,13 +661,13 @@ module Tremula
     end
 
     def expiry_heap_size : Int32
-      @mutex.synchronize { @heap.size }
+      read_sync { @heap.size }
     end
 
     # What eviction should remove from this shard next, and how it compares with the
     # candidates of other shards (lowest first).
     def victim(now : Time) : {Path, Time}?
-      @mutex.synchronize do
+      synchronize do
         case @budget.policy
         in .no_eviction? then nil
         in .all_keys_lru?
@@ -557,7 +701,7 @@ module Tremula
     # dropped here: they are the oldest ones, and there would soon be nothing else to be found.
     def victims(count : Int32, now : Time) : Array(Path)
       found = Array(Path).new
-      @mutex.synchronize do
+      synchronize do
         case @budget.policy
         in .no_eviction?
         in .all_keys_lru?
@@ -587,7 +731,7 @@ module Tremula
     # The version of what is stored at a path, or else of the closest node above that is
     # there. The second value tells which of the two it is.
     def nearest_version(segments : Path) : {UInt64, Bool}
-      @mutex.synchronize do
+      read_sync do
         node = @root
         segments.each { |segment| node = stored_child(node, segment) || return {node.version, false} }
         {node.version, true}
@@ -596,15 +740,26 @@ module Tremula
 
     # The complete state, for `load`.
     def dump : Value
-      @mutex.synchronize do
+      synchronize do
         [@version.to_i64, @clock, Storage::NodeCodec.encode(@root)] of Value
+      end
+    end
+
+    # Streams the exact same CBOR payload as `Wire::Codec.encode_value(dump, io)`
+    # directly from `@root` + `@slab` without allocating an intermediate `Value` tree.
+    def dump_cbor(io : IO) : Nil
+      synchronize do
+        Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 3_u64)
+        Wire::Codec.encode_value(@version.to_i64, io)
+        Wire::Codec.encode_value(@clock, io)
+        Storage::NodeCodec.encode_cbor(@root, io)
       end
     end
 
     # Replaces everything with the result of `dump`. `owner_roots` finds the ownership
     # roots in the new tree, which eviction needs to know.
     def load(state : Value, & : Node -> Array(String)) : Nil
-      @mutex.synchronize do
+      synchronize do
         version, clock, tree = state.as(Array(Value))
         clear_data
         @version = version.as(Int64).to_u64
@@ -617,9 +772,38 @@ module Tremula
       end
     end
 
+    # Streams a CBOR snapshot directly into `@root` + `@slab` without allocating an
+    # intermediate `Hash`/`Array`/`String` tree.
+    def load_cbor(r : Pointer(Wire::SliceReader), & : Node -> Array(String)) : Nil
+      synchronize do
+        initial = r.value.read_byte
+        unless (initial >> 5) == Wire::Codec::MAJOR_ARRAY
+          raise Error.new("Invalid shard snapshot: expected array")
+        end
+        len = Wire::Codec.read_length_from(r, initial & 0x1f_u8)
+        raise Error.new("Invalid shard snapshot: expected 3 elements, got #{len}") unless len == 3
+        r.value.reserve(3)
+
+        r.value.unreserve(1)
+        version = Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH).as(Int64).to_u64
+        r.value.unreserve(1)
+        clock = Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH).as(Time)
+        r.value.unreserve(1)
+
+        clear_data
+        @version = version
+        @clock = clock
+        @root = Storage::NodeCodec.decode_cbor(r, @slab, Wire::Codec::MAX_DEPTH)
+        settle(@root.total_bytes - Node.new_map.own_bytes)
+        schedule_all(@root, Path.new)
+        yield(@root).each { |key| @access[key] = @clock } if @budget.track_access?
+        count_bookkeeping
+      end
+    end
+
     # Forgets everything, including the version.
     def reset! : Nil
-      @mutex.synchronize do
+      synchronize do
         clear_data
         @version = 0_u64
         @clock = Time::UNIX_EPOCH
@@ -629,7 +813,7 @@ module Tremula
     # Runs the block and restores the subtrees at `paths` if it raises. Nothing else may
     # be changed by it.
     def rollback_on_error(paths : Array(Path), now : Time, &)
-      @mutex.synchronize do
+      synchronize do
         version = @version
         undo = outermost(paths).map { |segments| capture(segments, now) }
         begin
@@ -755,7 +939,7 @@ module Tremula
       @journal.try(&.touched(yield, now)) unless @recording
     end
 
-    private def find_dotted(dp : DottedPath, now : Time) : Node?
+    private def find_dotted(dp : DottedPath | Pathological::EncodedPath, now : Time) : Node?
       current = @root
       dp.size.times do |i|
         map = current.map? || raise wrong_type(current, "a map")
@@ -782,7 +966,7 @@ module Tremula
       true
     end
 
-    private def trace_dotted(dp : DottedPath, now : Time) : Bool
+    private def trace_dotted(dp : DottedPath | Pathological::EncodedPath, now : Time) : Bool
       current = @root
       @trail.clear
       @trail << current
@@ -956,14 +1140,36 @@ module Tremula
 
     # Replaces the content of a node that has no children.
     private def replace_value(node : Node, value : String | Bytes | Int64 | Float64 | Bool | Time) : Nil
+      case value
+      in String
+        replace_value_raw(node, value.to_slice, true)
+      in Bytes
+        replace_value_raw(node, value, false)
+      in Int64, Float64, Bool, Time
+        if old = node.value.as?(SlabHandle)
+          @slab.free(old)
+        end
+        node.value = value
+        recount(node)
+      end
+    end
+
+    # Replaces a leaf with raw String/Bytes, reusing the existing off-heap slab slot
+    # in-place when the new payload fits in the same size class (zero alloc/free!).
+    private def replace_value_raw(node : Node, data : Bytes, is_string : Bool) : Nil
+      len = data.bytesize
+      if (old = node.value.as?(SlabHandle)) && len > 0 && old.size_class != SlabAllocator::LARGE_CLASS
+        new_sc = @slab.class_for_bytes(len)
+        if new_sc == old.size_class
+          data.copy_to(old.ptr, len)
+          node.value = SlabHandle.new(old.ptr, len.to_u32, old.size_class, is_string)
+          return
+        end
+      end
       if old = node.value.as?(SlabHandle)
         @slab.free(old)
       end
-      node.value = case value
-                   in String                     then @slab.alloc_string(value)
-                   in Bytes                      then @slab.alloc(value)
-                   in Int64, Float64, Bool, Time then value
-                   end
+      node.value = @slab.alloc(data, is_string: is_string)
       recount(node)
     end
 
@@ -1009,6 +1215,7 @@ module Tremula
 
     # Makes sure the sweep looks at `node` no later than it expires.
     private def schedule(node : Node, segments : Path) : Nil
+      @has_idle_ttl.set(true, :release) if node.idle_ttl_ms
       at = node.expires_at || return
       queued = node.queued_at
       return if queued && queued <= at
@@ -1079,6 +1286,7 @@ module Tremula
       @heap.clear
       @slab.reset!
       @access.clear
+      @has_idle_ttl.set(false, :release)
       @budget.add(-@used_bytes)
       @used_bytes = 0_i64
       count_bookkeeping

@@ -35,7 +35,7 @@ jobs:
         run: crystal tool format --check src spec benchmarks deploy
       - name: Install ameba
         run: |
-          git clone --depth 1 --branch v1.6.4 https://github.com/crystal-ameba/ameba /tmp/ameba
+          git clone --depth 1 --branch v1.7.1 https://github.com/crystal-ameba/ameba /tmp/ameba
           cd /tmp/ameba && shards build --production
       - name: Lint
         run: /tmp/ameba/bin/ameba src spec benchmarks deploy/test/load.cr

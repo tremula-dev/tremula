@@ -1,4 +1,4 @@
-# Alerts for Prometheus. docs/OPERATIONS.md says what to do about each.
+# Alerts for Prometheus. guides/OPERATIONS.md says what to do about each.
 groups:
   - name: tremula
     rules:
