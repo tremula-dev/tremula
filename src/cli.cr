@@ -438,6 +438,7 @@ end
 # After `on_terminate`, which would take this signal as a reason to stop.
 Signal::HUP.trap { spawn { server.secrets.try(&.reload(server, force: true)) } }
 
+Tremula::ProcessMemory.pace_collections
 begin
   server.start
 rescue ex : Tremula::Error

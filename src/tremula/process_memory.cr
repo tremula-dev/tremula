@@ -4,6 +4,11 @@
   end
 {% end %}
 
+lib LibGC
+  # Since libgc 8.2.
+  fun set_min_bytes_allocd = GC_set_min_bytes_allocd(size : SizeT)
+end
+
 module Tremula
   # What the system says about the memory of this process. The limit for the data is only part of it.
   module ProcessMemory
@@ -31,6 +36,16 @@ module Tremula
     end
 
     MIN_ALLOWANCE = 64_i64 * 1024 * 1024
+
+    # How much is allocated at least until the garbage is collected again.
+    COLLECTION_BYTES = 32_u64 * 1024 * 1024
+
+    # Makes the garbage collector wait for a sensible amount of garbage. By default, that only depends on how much
+    # there is to go through, which is very little, because the data is elsewhere. Under load, it would
+    # stop everything dozens of times per second for a few megabytes each. Affects the whole process.
+    def self.pace_collections : Nil
+      LibGC.set_min_bytes_allocd(COLLECTION_BYTES)
+    end
 
     # Collects the garbage if there can be more of it than `allowance`. The collector does that by itself,
     # but how much it waits for depends on what it found the last time. If something large was just being

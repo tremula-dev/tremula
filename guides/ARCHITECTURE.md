@@ -28,7 +28,8 @@ Every Tremula node runs the same multi-shard `Engine` (`src/tremula/engine.cr`),
 - **`PathCache` (`path_cache.cr`):** Caches parsed `pathological` segment arrays and interns repeated path segment strings.
 - **`FastClock` (`fast_clock.cr`):** Background coarse UTC clock updated at millisecond resolution to avoid `clock_gettime` overhead on every command.
 - **`ExpiryHeap` (`expiry_heap.cr`):** Per-shard min-heap of `(expires_at, path)` reminders. Reads check expiration lazily on every ancestor, while a background sweep pops due reminders, deletes expired nodes, updates secondary indexes, and emits `watch` `expired` events. Stale reminders (for deleted/overwritten nodes) are compacted lazily.
-- **`ProcessMemory` (`process_memory.cr`):** Periodically triggers GC once allocated garbage exceeds `max(max_memory // 3, 64 MiB)` and invokes `malloc_trim(0)` on GNU/Linux so freed slab and heap memory returns to the OS.
+- **`ProcessMemory` (`process_memory.cr`):** Periodically triggers GC once allocated garbage exceeds `max(max_memory // 3, 64 MiB)` and invokes `malloc_trim(0)` on GNU/Linux so freed slab and heap memory returns to the OS. The server also tells the GC to let at least 32 MiB be allocated between collections: the scanned heap is small, so it would otherwise stop the process dozens of times per second under load.
+- **Finished fibers (`finished_fibers.cr`):** Crystal's scheduler queues keep references to fibers that have finished, and those keep whatever their blocks captured. A small patch of `Fiber` drops the block when it is done, so that upload buffers become garbage at once. `benchmarks/memory.cr` checks that the heap levels off.
 - **`SubscriptionBroker` (`pubsub.cr`):** Per-subscription bounded queues decouple slow consumers from writers. If a subscriber falls behind and its queue fills, its subscription is closed with an `END_OF_STREAM` `lagged` event rather than blocking writers.
 
 ---
