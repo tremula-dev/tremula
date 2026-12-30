@@ -17,11 +17,6 @@ private def keeper(classes : Tremula::Objects::Classes, pattern : String, mode :
   classes.add(Tremula::Objects::ObjectClass.new(Tremula::Objects::Pattern.new(pattern), File.read(KEEPER).to_slice, limits, mode, mode.to_slice), report)
 end
 
-private def schema(classes : Tremula::Objects::Classes, pattern : String, text : String, report = false) : Nil
-  limits = Tremula::Objects::Limits.new
-  classes.add(Tremula::Objects::ObjectClass.new(Tremula::Objects::Pattern.new(pattern), Tremula::Objects::Schema.component, limits, "schema", text.to_slice), report)
-end
-
 # Runs the block with a cluster that has gates, and with a client of each person for each of its nodes.
 private def with_gates(nodes : Int32, configure : Tremula::Objects::Classes -> Nil, depth : Int32 = 2, &)
   classes = Tremula::Objects::Classes.new
@@ -211,8 +206,7 @@ describe "Gates in a cluster" do
   end
 
   it "can check what is there already, and count what they would refuse" do
-    text = %({"type": "object", "required": ["name"], "properties": {"name": {"type": "string"}}})
-    with_gates(3, ->(classes : Tremula::Objects::Classes) { schema(classes, "users.*", text, report: true) }) do |cluster, people|
+    with_gates(3, ->(classes : Tremula::Objects::Classes) { keeper(classes, "users.*", "name", report: true) }) do |cluster, people|
       root = people["root"][1]
       40.times { |i| root.set("users.u#{i}", i % 4 == 0 ? {"name" => i} : {"name" => "x"}) }
       root.set("others.x", {"name" => 1})
@@ -222,7 +216,7 @@ describe "Gates in a cluster" do
         problems = result["problems"].as(Array(Tremula::Value)).map(&.as(Fields))
         problems.size.should eq 10
         problems.each do |problem|
-          {problem["gate"], problem["code"], problem["problem"]}.should eq({"schema", "REFUSED", "type: name must be text, not an integer"})
+          {problem["gate"], problem["code"], problem["problem"]}.should eq({"name", "REFUSED", "name: name must be text"})
           problem["path"].as(String).lchop("users.u").to_i.divisible_by?(4).should be_true
         end
       end
@@ -232,21 +226,23 @@ describe "Gates in a cluster" do
 
       # All nodes are in this process, and share the gate. Checking doesn't count.
       gate = root.metrics["gates"].as(Array(Tremula::Value)).first.as(Fields)
-      {gate["asked"], gate["refused"]}.should eq({40, 10})
+      # It is asked before each change, and after.
+      {gate["asked"], gate["refused"]}.should eq({80, 10})
       port = TCPServer.open("127.0.0.1", 0, &.local_address.port)
       admin = Tremula::AdminHttpServer.new(cluster.servers[0], port: port)
       spawn admin.start
       body = ""
       eventually { (body = HTTP::Client.get("http://127.0.0.1:#{port}/metrics").body rescue "").presence != nil }
-      body.lines.find("", &.starts_with?("tremula_gate_refused")).should match /^tremula_gate_refused_total\{pattern="users\.\*",gate="schema",mode="report",digest="[0-9a-f]+"\} \d+$/m
+      body.lines.find("", &.starts_with?("tremula_gate_refused")).should match /^tremula_gate_refused_total\{pattern="users\.\*",gate="name",mode="report",digest="[0-9a-f]+"\} \d+$/m
       admin.close
     end
   end
 
   it "go on after failovers, also on nodes that come later" do
-    text = %({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "maximum": 100}}, "additionalProperties": false})
     classes = Tremula::Objects::Classes.new
-    schema(classes, "users.*", text)
+    # This one only judges changes, so whoever lacks it can still answer reads.
+    classes.add("users.*=#{__DIR__}/../examples/objects/order/order.wasm", Tremula::Objects::Limits.new)
+    order = value_of({"customer" => "ann", "state" => "new", "total" => 0, "lines" => {} of String => Int32})
     classes.only_methods(Tremula::Objects::Pattern.new("locked.*"))
     known = true
     cluster = TestCluster.new do |settings|
@@ -256,12 +252,12 @@ describe "Gates in a cluster" do
     begin
       3.times { cluster.add }
       cluster.settle
-      20.times { |i| cluster.client(cluster.servers[i % 3]).set("users.u#{i}.n", i.to_i64) }
+      20.times { |i| cluster.client(cluster.servers[i % 3]).set("users.u#{i}", order) }
       cluster.primary("users.u1").abort
       client = cluster.client(cluster.alive[0])
-      eventually(20.seconds) { code { client.set("users.u1.n", 5_i64) }.nil? }
+      eventually(20.seconds) { code { client.set("users.u1.note", "x") }.nil? }
       20.times do |i|
-        code { client.set("users.u#{i}.n", -1_i64) }.should eq "REFUSED"
+        code { client.incr("users.u#{i}.total", 1_i64) }.should eq "REFUSED"
         code { client.set("locked.u#{i}.n", 1_i64) }.should eq "REFUSED"
       end
 
@@ -272,8 +268,8 @@ describe "Gates in a cluster" do
       owned = (0...20).select { |i| cluster.primary("users.u#{i}") == late }
       owned.should_not be_empty
       owned.each do |i|
-        {client, cluster.client(late)}.each { |any| code { any.set("users.u#{i}.n", 6_i64) }.should eq "NOGATE" }
-        client.get("users.u#{i}.n", consistency: "primary").should_not be_nil
+        {client, cluster.client(late)}.each { |any| code { any.set("users.u#{i}.note", "y") }.should eq "NOGATE" }
+        client.get("users.u#{i}.customer", consistency: "primary").should_not be_nil
       end
       cluster.client(late).set("free", 1_i64)
       cluster.check_copies
