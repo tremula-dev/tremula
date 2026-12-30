@@ -1,4 +1,5 @@
 require "tremula"
+require "./tremula/finished_fibers"
 require "./tremula/fast_clock"
 require "./tremula/slab_allocator"
 require "./tremula/flat_map"
