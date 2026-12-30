@@ -99,6 +99,7 @@ impl object::Guest for Probe {
                 tree::set(&text(&arguments, "path"), &value, ttl)?;
                 one(Value::Boolean(true))
             }
+            "who" => one(context::caller().map_or(Value::Null, Value::Text)),
             "ids" => one(Value::Text(format!("{} {}", context::random_id(), context::now()))),
             "remember" => one(Value::Integer(CALLS.fetch_add(1, Ordering::Relaxed))),
             _ => refuse("no-method"),

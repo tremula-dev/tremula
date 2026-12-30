@@ -9,8 +9,8 @@ require "fiber/execution_context"
 #
 # `sale` compares a flash sale by method, by a batch whose guard is the version that was read before, and
 # by a batch whose guard is the stock itself. `trivial` compares small calls with `incr`. `ordinary` measures
-# commands that have nothing to do with objects, also for another build: `BIN=a:b`. `ONLY=set,incr` leaves out
-# the rest.
+# commands that have nothing to do with objects, also for another build: `BIN=a:b`. `gates` measures what gates cost,
+# with the first build for comparison. `ONLY=set,incr` leaves out the rest.
 alias Client = Tremula::ClusterClient
 alias Fields = Hash(String, Tremula::Value)
 alias Request = Tremula::Wire::Request
@@ -34,7 +34,7 @@ class Cluster
     nodes.times do
       port = TCPServer.open("127.0.0.1", 0, &.local_address.port)
       @ports << port
-      arguments = ["--port=#{port}", "--workers=2", "--slots=64", "--shard-depth=sales=2", "--shard-depth=probe=2", "--store=file://#{@directory}/store"]
+      arguments = ["--port=#{port}", "--workers=2", "--slots=64", "--shard-depth=sales=2", "--shard-depth=probe=2", "--shard-depth=small=2", "--shard-depth=large=2", "--store=file://#{@directory}/store"]
       @processes << Process.new(binary, arguments + options, chdir: @directory, output: Process::Redirect::Close, error: Process::Redirect::Close)
     end
     wait(nodes)
@@ -290,11 +290,78 @@ def ordinary(binaries : Array(String)) : Nil
   works.each { |work| variants.each { |name, _, _| report("#{work}: #{name}", results[{work, name}]) } }
 end
 
+ORDER_SCHEMA = %({"type": "object", "required": ["state", "total"], "additionalProperties": false, "properties": {
+  "state": {"enum": ["new", "paid", "sent"]}, "total": {"type": "integer", "minimum": 0}, "email": {"type": "string", "maxLength": 100, "pattern": "^[^@ ]+@[^@ ]+$"},
+  "lines": {"type": "object", "additionalProperties": {"type": "object", "required": ["sku"], "additionalProperties": false,
+    "properties": {"sku": {"type": "string", "maxLength": 20}, "count": {"type": "integer", "minimum": 1}}}}}})
+
+def order(lines : Int32) : Fields
+  fields = Fields{"state" => "new", "total" => 0_i64, "email" => "somebody@example.com"}
+  fields["lines"] = Fields.new.tap { |all| lines.times { |i| all["l#{i}"] = Fields{"sku" => "sku-#{i}", "count" => 3_i64} } }
+  fields
+end
+
+def gates(binaries : Array(String)) : Nil
+  schema, mode = File.tempname("order", ".json"), File.tempname("mode", ".txt")
+  File.write(schema, ORDER_SCHEMA)
+  File.write(mode, "accept")
+  keeper = "#{ROOT}/spec/objects/gatekeeper.wasm,settings=#{mode}"
+  last = binaries.last
+  variants = [
+    {"#{File.basename(binaries[0])}, without gates", binaries[0], Array(String).new},
+    {"without gates", last, Array(String).new},
+    {"gates for other paths", last, ["--object-class=others.*=#{keeper}", "--schema=more.*=#{schema}"]},
+    {"a gate that accepts everything", last, ["--object-class=small.*=#{keeper}", "--object-class=large.*=#{keeper},name=large"]},
+    {"a schema", last, ["--schema=small.*=#{schema}", "--schema=large.*=#{schema}"]},
+  ]
+  results = Hash({String, String}, Array(Result)).new { |hash, key| hash[key] = Array(Result).new }
+  works = wanted({"get a field", "set a field", "incr", "set a small object", "incr in a large object", "set a large object"})
+  small, large = order(2), order(100)
+  ROUNDS.times do |round|
+    variants.rotate(round).each do |name, binary, options|
+      cluster = Cluster.new(binary, options)
+      begin
+        client = cluster.client
+        1000.times { |i| client.set("small.k#{i}", small, consistency: "eventual") }
+        100.times { |i| client.set("large.k#{i}", large, consistency: "eventual") }
+        works.each do |work|
+          results[{work, name}] << measure(cluster, CLIENTS[0]) do |_, connection, rng|
+            path = "small.k#{rng.rand(1000)}"
+            case work
+            when "get a field"            then connection.get("#{path}.email")
+            when "set a field"            then connection.set("#{path}.email", "another@example.com", consistency: "eventual")
+            when "incr"                   then connection.incr("#{path}.total", consistency: "eventual")
+            when "set a small object"     then connection.set(path, small, consistency: "eventual")
+            when "incr in a large object" then connection.incr("large.k#{rng.rand(100)}.total", consistency: "eventual")
+            else                               connection.set("large.k#{rng.rand(100)}", large, consistency: "eventual")
+            end
+            true
+          end
+        end
+      ensure
+        cluster.close
+      end
+    end
+  end
+  works.each do |work|
+    # Compared within each round, because the machine isn't always equally busy.
+    base = results[{work, variants[1][0]}]
+    variants.each do |name, _, _|
+      list = results[{work, name}]
+      report("#{work}: #{name}", list)
+      printf("%60s rate %+.0f%%, CPU %+.1f us\n", "in the same round:", (median(list.zip(base).map { |a, b| a.rate / b.rate }) - 1) * 100, median(list.zip(base).map { |a, b| a.cpu - b.cpu }))
+    end
+  end
+ensure
+  {schema, mode}.each { |path| File.delete?(path) if path }
+end
+
 binaries = (ENV["BIN"]? || "#{ROOT}/bin/tremula").split(':').map { |path| File.expand_path(path) }
 puts "#{NODES} nodes with 2 workers each, #{ROUNDS} rounds of #{SECONDS.total_seconds} s"
 case mode = ARGV[0]?
 when "sale"     then sale(binaries.last)
 when "trivial"  then trivial(binaries.last)
 when "ordinary" then ordinary(binaries)
-else                 abort "Usage: objects sale|trivial|ordinary, not #{mode.inspect}"
+when "gates"    then gates(binaries)
+else                 abort "Usage: objects sale|trivial|ordinary|gates, not #{mode.inspect}"
 end

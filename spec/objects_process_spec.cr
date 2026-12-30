@@ -28,8 +28,15 @@ private class Program
     end
   end
 
+  ORDER = %({"type": "object", "required": ["state", "total", "lines"], "additionalProperties": false, "properties": {
+    "state": {"enum": ["new", "paid", "sent"]}, "total": {"type": "integer", "minimum": 0, "maximum": 50}, "note": {"type": "string", "maxLength": 10},
+    "lines": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "integer", "minimum": 1}}}})
+  SALE = %({"type": "object", "required": ["stock"], "properties": {"stock": {"type": "integer", "minimum": 0}, "holds": {"type": "object"}, "sold": {"type": "integer", "minimum": 0}}})
+
   def initialize(@directory : String)
     @port = Program.free_port
+    File.write("#{@directory}/order.json", ORDER)
+    File.write("#{@directory}/sale.json", SALE)
     start
   end
 
@@ -38,6 +45,7 @@ private class Program
     log = File.open("#{@directory}/#{@port}.log", "a")
     @process = Process.new(Program.path, [
       "--port=#{@port}", "--workers=2", "--store=file://#{@directory}/store", "--slots=32", "--lease-ttl=1000", "--flush-interval=20",
+      "--shard-depth=orders=2", "--schema=orders.*=#{@directory}/order.json", "--schema=sales.*=#{@directory}/sale.json",
       "--shard-depth=sales=2", "--object-class=sales.*=#{File.expand_path("../examples/objects/flash-sale/flash_sale.wasm", __DIR__)}",
     ], chdir: @directory, output: log, error: log)
     log.close
@@ -145,6 +153,72 @@ private def buy(client : Tremula::ClusterClient, name : String, rng : Random, to
   end
 end
 
+private ORDERS = 20
+
+private def fresh_order(rng : Random) : Tremula::Value
+  Tremula::ValueHelpers.coerce({"state" => "new", "total" => rng.rand(0..50), "lines" => {"a" => 1}})
+end
+
+# What is wrong with an order, by rules of its own.
+private def flaw(order : Tremula::Value) : String?
+  return nil if order.nil?
+  fields = order.as?(Fields) || return "no map"
+  lines = fields["lines"]?.as?(Fields)
+  return "fields #{fields.keys}" unless (fields.keys - ["note"]).sort! == ["lines", "state", "total"]
+  return "state" unless fields["state"].in?("new", "paid", "sent")
+  return "total" unless fields["total"].as?(Int64).try { |total| 0 <= total <= 50 }
+  return "note" unless fields["note"]?.nil? || fields["note"].as?(String).try { |note| note.size <= 10 }
+  "lines" unless lines && !lines.empty? && lines.each_value.all? { |count| count.as?(Int64).try(&.>=(1)) }
+end
+
+# Changes orders in all kinds of ways, half of which would break them.
+private def meddle(client : Tremula::ClusterClient, observers : Array(Tremula::ClusterClient), rng : Random, told : Told) : Nil
+  request = ->(op : String, path : String, value : Tremula::Value) { Tremula::Wire::Request.new(op, path, value) }
+  until told.over?
+    order = "orders.o#{rng.rand(ORDERS)}"
+    # Whether it can be right, depending on what is there.
+    possible = true
+    level = {"durable", "replicated", "eventual"}.sample(rng)
+    begin
+      case rng.rand(16)
+      when 0..1 then client.set(order, fresh_order(rng), consistency: level)
+      when 2..3 then client.incr("#{order}.total", rng.rand(-20..20).to_i64, consistency: level)
+      when 4    then client.set("#{order}.state", {"new", "paid", "sent"}.sample(rng), consistency: level)
+      when 5    then client.incr("#{order}.lines.#{%w[a b c].sample(rng)}", rng.rand(-2..2).to_i64, consistency: level)
+      when 6    then client.del("#{order}.lines.#{%w[a b c].sample(rng)}")
+      when 7    then client.batch([request.call("incr", "#{order}.total", 5_i64), request.call("set", "#{order}.lines.b", 1_i64)], consistency: level)
+      when 8    then client.del(order)
+      when 9    then client.batch([request.call("del", order, nil), request.call("set", order, fresh_order(rng))], consistency: level)
+      else
+        possible = false
+        case rng.rand(7)
+        when 0 then client.set("#{order}.total", 51_i64, consistency: level)
+        when 1 then client.set("#{order}.wrong", 1_i64, consistency: level)
+        when 2 then client.set(order, {"state" => "new"}, consistency: level)
+        when 3 then client.set("#{order}.state", "lost", consistency: level)
+        when 4 then client.incr("#{order}.total", 1_000_i64, consistency: level)
+        when 5 then client.batch([request.call("set", order, fresh_order(rng)), request.call("del", "#{order}.state", nil)], consistency: level)
+        else        client.set("#{order}.lines", {} of String => Int64, consistency: level)
+        end
+        raise "A write that breaks #{order} was accepted"
+      end
+      told.count("orders changed")
+    rescue ex : Tremula::ClientError
+      told.count("orders: #{ex.code}#{" (never possible)" unless possible}")
+    end
+    begin
+      problem = flaw(observers.sample(rng).get(order))
+      raise "#{order} is broken: #{problem}" if problem
+    rescue ex : Tremula::ClientError
+      told.count("orders not read: #{ex.code}")
+    rescue IO::Error
+      # None of the nodes is running.
+      told.count("orders not read")
+    end
+    sleep rng.rand(10).milliseconds
+  end
+end
+
 private def check(item : Int32, fields : Fields, told : Told) : Nil
   confirmed = fields["confirmed"]?.try(&.as(Fields)) || Fields.new
   sold = confirmed.each_value.sum(0_i64, &.as(Int64))
@@ -186,6 +260,16 @@ describe "Objects on machines that fail" do
         end
       end
 
+      16.times do |i|
+        choices = Random.new(rng.next_u)
+        spawn do
+          meddle(clients[i % clients.size], clients, choices, told)
+          done.send(nil)
+        rescue ex
+          done.send(ex)
+        end
+      end
+
       started, failures = Time.instant, 0
       while Time.instant - started < span
         sleep rng.rand(500..1_500).milliseconds
@@ -204,7 +288,7 @@ describe "Objects on machines that fail" do
         eventually(60.seconds) { in_sync?(observer, 3) }
       end
       told.over = true
-      buyers.times { done.receive.try { |ex| raise ex } }
+      (buyers + 16).times { done.receive.try { |ex| raise ex } }
       failures.should be > 0
 
       # Every hold is over after a while.
@@ -214,6 +298,8 @@ describe "Objects on machines that fail" do
       end
       puts told.counts.to_a.sort_by! { |_, count| -count }.map { |what, count| "#{what}: #{count}" }.join(", ")
       told.counts["confirmed"].should be > 0
+      told.counts["orders changed"].should be > 0
+      told.counts["orders: REFUSED (never possible)"].should be > 0
       ITEMS.times do |i|
         path = "sales.i#{i}"
         check(i, clients[0].get(path, consistency: "primary").as(Fields), told)
@@ -221,6 +307,15 @@ describe "Objects on machines that fail" do
         metas = programs.map { |program| program.client.get_meta(path).not_nil! }
         metas.map { |meta| {meta["version"], meta["value"]} }.uniq!.size.should eq 1
       end
+      ORDERS.times do |i|
+        path = "orders.o#{i}"
+        # Everything that is still on its way has to arrive first.
+        eventually(10.seconds) { programs.map(&.client.get_meta(path).try { |meta| {meta["version"], meta["value"]} }).uniq!.size == 1 }
+        programs.each { |program| flaw(program.client.get(path)).should be_nil }
+      end
+      result = clients[0].call("gate.check").as(Fields)
+      {result["refused"], result["failed"]}.should eq({0, 0})
+      result["checked"].as(Int64).should be >= ITEMS
 
       # What the object store has is enough.
       programs.each(&.kill)
@@ -229,6 +324,7 @@ describe "Objects on machines that fail" do
       client = programs[0].client
       ITEMS.times { |i| eventually(30.seconds) { !client.get("sales.i#{i}", consistency: "primary").nil? rescue false } }
       ITEMS.times { |i| check(i, client.get("sales.i#{i}", consistency: "primary").as(Fields), told) }
+      ORDERS.times { |i| flaw(client.get("orders.o#{i}", consistency: "primary")).should be_nil }
       passed = true
     ensure
       programs.each(&.kill)

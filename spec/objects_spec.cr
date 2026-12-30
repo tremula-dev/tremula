@@ -1,5 +1,6 @@
 require "spec"
 require "../src/tremula-server"
+require "./objects/slot_copy"
 
 private alias Request = Tremula::Wire::Request
 private alias WriteId = Tremula::Cluster::WriteId
@@ -11,98 +12,12 @@ private PROBE      = Objects::ObjectClass.new(Objects::Pattern.new("probe.*"), {
 private CLASSES    = Objects::Classes.new.tap { |classes| [FLASH_SALE, PROBE].each { |object_class| classes.add(object_class) } }
 
 private def map(**pairs) : Fields
-  hash = Fields.new
-  pairs.each { |key, value| hash[key.to_s] = value.as(Tremula::Value) }
-  hash
+  SlotCopy.map(**pairs)
 end
 
-# A copy of the only slot of an engine, without a node around it.
-private class Copy
-  getter slot : Tremula::Cluster::Slot
-  getter engine : Tremula::Engine
-  getter broker = Tremula::SubscriptionBroker.new
-  getter lost = Array(Tremula::Cluster::LostWrites).new
-  property now : Time = Time.utc(2030, 1, 1)
-
+private class Copy < SlotCopy
   def initialize(classes : Objects::Classes = CLASSES, eviction = Tremula::EvictionPolicy::NoEviction)
-    @engine = Tremula::Engine.new(shard_count: 1, eviction_policy: eviction, max_memory_bytes: eviction.no_eviction? ? 0_i64 : 1_i64 << 30)
-    dispatcher = Tremula::Commands::Dispatcher.new(@engine, @broker)
-    @slot = Tremula::Cluster::Slot.new(@engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
-    @slot.classes = classes
-    @slot.on_lost = ->(writes : Tremula::Cluster::LostWrites) { @lost << writes; nil }
-  end
-
-  def lead(term : Int64 = 1_i64, from : Copy? = nil, count : Int64 = Int64::MAX) : self
-    @slot.start_loading(term)
-    @slot.finish_loading(term) do
-      from.try(&.slot.log.after(0_i64).not_nil!.each { |entry| @slot.repeat(entry) if entry.seq <= count })
-      @slot.log.last_seq
-    end
-    @slot.replicas(Array(String).new, Array(String).new)
-    from.try { |copy| @now = copy.now }
-    self
-  end
-
-  def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil) : Tremula::Commands::Response
-    @slot.write(Request.new(op, path, value, opts.try { |pairs| map(**pairs) }), @now, id).response
-  end
-
-  def write(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil) : Tremula::Value
-    result = try(op, path, value, opts, id)
-    raise result if result.is_a?(Tremula::ClientError)
-    result
-  end
-
-  def call(method : String, **arguments) : Tremula::Value
-    write("call", method, map(**arguments))
-  end
-
-  def refusal(method : String, **arguments) : String
-    try("call", method, map(**arguments)).as(Tremula::ClientError).message.not_nil!
-  end
-
-  def get(path : String) : Tremula::Value
-    @engine.get(path, @now)
-  end
-
-  def sweep(max : Int32 = 500) : Bool
-    @slot.sweep(@now, max) { }
-  end
-
-  def after(span : Time::Span) : self
-    @now += span
-    self
-  end
-
-  # Everything there is, including versions and expiries, but not when that was. A write that fails
-  # moves the clock, too.
-  def state : Tremula::Value
-    version, _, tree = @slot.shard.dump.as(Array(Tremula::Value))
-    [version, tree] of Tremula::Value
-  end
-
-  def last_seq : Int64
-    @slot.log.last_seq
-  end
-
-  # Others that have been told the same, in all ways that there are.
-  def check_copies : Nil
-    replica = Copy.new(Objects::Classes::NONE)
-    @slot.log.after(0_i64).not_nil!.each { |entry| replica.slot.repeat(entry) }
-    replica.state.should eq state
-    replica.slot.shard.used_bytes.should eq @slot.shard.used_bytes
-
-    loaded, streamed = Copy.new, Copy.new
-    whole = @slot.dump[0]
-    loaded.slot.load(whole) { Array(String).new }
-    io = IO::Memory.new
-    @slot.dump_cbor(io)
-    io.to_slice.should eq Tremula::Wire::Codec.encode_value(whole)
-    streamed.slot.load_cbor(io.to_slice) { Array(String).new }
-    {loaded, streamed}.each do |copy|
-      copy.slot.dump[0].should eq whole
-      copy.slot.shard.used_bytes.should eq @slot.shard.used_bytes
-    end
+    super(classes, eviction)
   end
 
   def balance(item : String) : Int64
@@ -304,7 +219,7 @@ describe "Objects" do
     end
     {"", "a..b", "a.**", "a[0]"}.each { |pattern| expect_raises(ArgumentError) { Objects::Pattern.new(pattern) } }
     expect_raises(ArgumentError, "Can't use") { classes.add("x.*=#{__FILE__}", Objects::Limits.new) }
-    expect_raises(ArgumentError, "Can't use") { classes.add("x.*=nowhere", Objects::Limits.new) }
+    expect_raises(ArgumentError, "Can't read") { classes.add("x.*=nowhere", Objects::Limits.new) }
   end
 
   it "keep what they have in memory only as long as instances are reused" do
