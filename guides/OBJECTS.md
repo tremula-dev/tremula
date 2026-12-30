@@ -18,7 +18,8 @@ deciding on the client, and trying again if someone else was faster.
 
 A batch with a guard on a *value*, such as `stock >= 1`, needs no second try either and costs about the same.
 Methods are for what guards can't express: decisions that depend on several values, things that have to happen
-when something expires, and rules that no client may get around.
+when something expires, and rules that no client may get around. [Gates](GATES.md) are the other half of the last one: they decide
+which other writes and reads of an object are allowed, up to only by its methods.
 
 ## Writing a class
 
@@ -30,7 +31,8 @@ is an example in Rust, built with `cargo build --release --target wasm32-wasip2`
 - Paths are relative to the object. There is no way to reach anything outside of it.
 - State belongs in the tree. An instance is reused for other objects and calls, so what a class keeps in its own
   memory can turn up anywhere. `--object-isolation` prevents that, but is slow.
-- `context.now` is the time of the call, and `context.random-id` a random id. There are no files, no network, and
+- `context.now` is the time of the call, `context.random-id` a random id, and `context.caller` the name of the token of whoever
+  has called the method, on whatever node. There are no files, no network, and
   no environment.
 
 ## What is guaranteed
@@ -72,7 +74,7 @@ changes and the removal are one entry. The node is still there during the call.
 
 ## Missing
 
-- A new storage format. Older versions don't know the entries `object.apply` and `object.guard`, nor the fourth part of a
+- A new storage format. Older versions don't know the entries `object.apply`, `object.guard`, and `object.gates`, nor the fourth and fifth part of a
   slot's state. Don't mix them in a cluster.
 - Distributing classes, and changing them without a restart.
 - Handlers for conflicts, and moving objects to a new version of their class.

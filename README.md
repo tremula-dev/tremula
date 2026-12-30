@@ -22,6 +22,7 @@ Full product documentation lives in [guides/](guides/README.md):
 
 - [Data Model, Types & Queries](guides/DATA_MODEL_AND_TYPES.md) — tree hierarchy, ownership roots, all 15 node types, bitmaps, path/query syntax, cascading expiry, versioning, and eviction.
 - [Command Reference](guides/COMMANDS.md) — every operation, parameter, option, return shape, ACL requirement, batchability, and error code.
+- [Objects with Behaviour](guides/OBJECTS.md) and [Gates](guides/GATES.md) — prototypes: methods next to the data, schemas, and access rules that depend on the data.
 - [CLI, Configuration & Clients](guides/CLI_AND_CLIENTS.md) — server flags & YAML config, interactive `shell`, `backup`/`restore`, Crystal `Client` & `ClusterClient` APIs, admin HTTP endpoints, ACLs, and TLS.
 - [Architecture & Clustering](guides/ARCHITECTURE.md) — engine internals, sharding, Paxos elections, failover, replication, object-store durability, local journals, and partition salvage.
 - [Wire Protocol Specification](guides/PROTOCOL.md) — normative binary frame format, CBOR subset, schema tables, slot routing, and hex test vectors.
