@@ -18,13 +18,13 @@ deciding on the client, and trying again if someone else was faster.
 
 A batch with a guard on a *value*, such as `stock >= 1`, needs no second try either and costs about the same.
 Methods are for what guards can't express: decisions that depend on several values, things that have to happen
-when something expires, and rules that no client may get around. [Gates](GATES.md) are the other half of the last one: they decide
-which other writes and reads of an object are allowed, up to only by its methods.
+when something expires, and rules that no client may get around. [Gates](GATES.md) are the other half of the last one: plugins that
+validate whatever changes an object, in any way they like, and decide who may read and write it. One component can be both.
 
 ## Writing a class
 
 The interface is [object.wit](../src/tremula/objects/wit/object.wit). [flash-sale](../examples/objects/flash-sale/src/lib.rs)
-is an example in Rust, built with `cargo build --release --target wasm32-wasip2`.
+is an example in Rust, built with `cargo build --release --target wasm32-wasip2`. [order](../examples/objects/order/src/lib.rs) is one that only validates.
 
 - The pattern consists of keys and `*`. Its matches have to be ownership roots or below them. Two patterns
   must not match the same object.

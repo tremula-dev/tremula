@@ -71,8 +71,7 @@ All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.
 
 | Flag | YAML key | Default | Type | Description |
 |---|---|---|---|---|
-| `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component for the objects that match, e.g. `sales.*=flash_sale.wasm`. Can be followed by `,settings=FILE`, `,mode=report`, and `,name=NAME`. Repeatable. Needs `--store`. |
-| `--schema=PATTERN=FILE` | `schemas` | `[]` | list of text | JSON Schema that the objects have to match, e.g. `orders.*=order.json`. Can be followed by `,mode=report` and `,name=NAME`. Repeatable. Needs `--store`. |
+| `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component with methods, validation, or access rules for the objects that match, e.g. `sales.*=flash_sale.wasm`. Can be followed by `,settings=FILE` (content of any format for the component), `,mode=report`, and `,name=NAME`. Repeatable. Needs `--store`. |
 | `--methods-only=PATTERN` | `methods_only` | `[]` | list of text | Objects that only `call` can change. Repeatable. Needs `--store`. |
 | `--drop-gate=PATTERN=NAME` | `dropped_gates` | `[]` | list of text | A gate that is no longer configured and that slots shouldn't ask for any more. Repeatable. |
 | `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call, or one decision of a gate, may take. |
