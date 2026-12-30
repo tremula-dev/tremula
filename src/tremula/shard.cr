@@ -1158,7 +1158,7 @@ module Tremula
     # in-place when the new payload fits in the same size class (zero alloc/free!).
     private def replace_value_raw(node : Node, data : Bytes, is_string : Bool) : Nil
       len = data.bytesize
-      if (old = node.value.as?(SlabHandle)) && len > 0 && old.size_class != SlabAllocator::LARGE_CLASS
+      if (old = node.value.as?(SlabHandle)) && len > 0 && old.len > 0 && old.size_class != SlabAllocator::LARGE_CLASS
         new_sc = @slab.class_for_bytes(len)
         if new_sc == old.size_class
           data.copy_to(old.ptr, len)

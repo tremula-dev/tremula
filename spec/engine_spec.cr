@@ -249,4 +249,16 @@ describe "Shards that have been reset" do
     # Something that looks like the address of one can be anywhere on the stack.
     roots.count(&.value).should be <= 2
   end
+
+  it "replaces an empty text or byte string, which has no memory of its own" do
+    engine = Tremula::Engine.new(shard_count: 1)
+    {"text", "0123456789" * 1_000}.each do |text|
+      engine.set("a.x", "")
+      engine.set("a.x", text)
+      engine.get("a.x").should eq text
+      engine.set("a.x", Bytes.empty)
+      engine.bit_set("a.x", 0_i64, 1_i64)
+      engine.get("a.x").should eq Bytes[128]
+    end
+  end
 end
