@@ -212,19 +212,26 @@ module Tremula
 
       # Joins sections that continue each other.
       private def merge(sections : Array(Section)) : Array(Section)
-        merged = Array(Section).new
-        # Where the latest section of each slot is.
-        latest = Hash(Int32, Int32).new
+        runs = Array(Array(Section)).new
+        # Where the latest sections of each slot are.
+        latest = Hash(Int32, Array(Section)).new
         sections.each do |section|
-          before = latest[section.slot]?.try { |index| merged[index] }
-          if before && before.term == section.term && before.base == section.base && section.first == before.last + 1
-            before.entries.concat(section.entries)
+          run = latest[section.slot]?
+          before = run.try(&.last)
+          if run && before && before.term == section.term && before.base == section.base && section.first == before.last + 1
+            run << section
           else
-            latest[section.slot] = merged.size
-            merged << section
+            runs << (latest[section.slot] = [section])
           end
         end
-        merged
+        runs.map do |run|
+          first = run.first
+          next first if run.size == 1
+          # As large as necessary from the start, because this can be megabytes.
+          entries = Array(Cluster::Entry).new(run.sum(&.entries.size))
+          run.each { |section| entries.concat(section.entries) }
+          Section.new(first.slot, first.term, first.base, first.first, entries)
+        end
       end
 
       private def number_of(name : String) : Int64

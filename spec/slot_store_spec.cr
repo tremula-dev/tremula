@@ -337,4 +337,34 @@ describe Tremula::Cluster::SlotLog do
     log.append(3_i64, Time.utc, Bytes.empty).seq.should eq 10
     budget.used.should eq Entry::OVERHEAD
   end
+
+  it "keeps the right entries when there are very many" do
+    budget = Tremula::Cluster::LogBudget.new
+    log = Tremula::Cluster::SlotLog.new(budget)
+    seqs = ->(after : Int64) { log.after(after).not_nil!.map(&.seq) }
+    3000.times { |i| log.append((i // 1000 + 1).to_i64, Time.utc, i.to_s.to_slice) }
+    {511, 512, 513, 1024, 1500, 2999}.each do |seq|
+      log.trim(seq.to_i64)
+      log.start_seq.should eq seq
+      log.term_at(seq.to_i64 + 1).should eq seq // 1000 + 1
+      seqs.call(seq.to_i64).should eq (seq + 1..3000).to_a
+      String.new(log.after(seq.to_i64).not_nil!.first.payload).should eq seq.to_s
+    end
+    log.trim(3000_i64)
+    seqs.call(3000_i64).should be_empty
+    600.times { log.append(4_i64, Time.utc, Bytes.empty) }
+    seqs.call(3000_i64).should eq (3001..3600).to_a
+    budget.used.should eq 600 * Entry::OVERHEAD
+  end
+
+  it "gives back the memory of what is trimmed" do
+    used = -> { 3.times { GC.collect }; GC.stats.heap_size.to_i64 - GC.stats.free_bytes.to_i64 }
+    log = Tremula::Cluster::SlotLog.new
+    before = used.call
+    200_000.times { log.append(1_i64, Time.utc, Bytes.empty) }
+    (used.call - before).should be > 15_000_000
+    log.trim(199_990_i64)
+    (used.call - before).should be < 5_000_000
+    log.after(199_990_i64).not_nil!.size.should eq 10
+  end
 end

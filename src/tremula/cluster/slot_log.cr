@@ -38,13 +38,58 @@ module Tremula
       end
     end
 
+    # The entries of a log, in pieces, so that dropping them gives back the memory. A single buffer would stay as large
+    # as it was when the object store was slowest, and be copied while the slot is locked each time it grows.
+    private class EntryQueue
+      PIECE = 512
+
+      getter size = 0
+      # All but the last have `PIECE` entries, including those of the first that have been dropped.
+      @pieces = Deque(Array(Entry)).new
+      @dropped = 0
+
+      def <<(entry : Entry) : Nil
+        piece = @pieces.last?
+        # Most slots only have a few entries.
+        @pieces << (piece = Array(Entry).new(piece ? PIECE : 0)) if piece.nil? || piece.size == PIECE
+        piece << entry
+        @size += 1
+      end
+
+      def [](index : Int) : Entry
+        raise IndexError.new unless 0 <= index < @size
+        index += @dropped
+        @pieces[index // PIECE].unsafe_fetch(index % PIECE)
+      end
+
+      def first? : Entry?
+        self[0] if @size > 0
+      end
+
+      def shift : Nil
+        return if @size == 0
+        # Otherwise, what it refers to would stay until the whole piece is dropped.
+        (@pieces.first.to_unsafe + @dropped).clear
+        @size -= 1
+        @dropped += 1
+        return unless @dropped == PIECE || @size == 0
+        @pieces.shift
+        @dropped = 0
+      end
+
+      def clear : Nil
+        @pieces = Deque(Array(Entry)).new
+        @size = @dropped = 0
+      end
+    end
+
     # The latest writes of a slot, for replicas that are behind and for the object store.
     # Guarded by the lock of the shard.
     class SlotLog
       getter last_seq : Int64 = 0_i64
       getter last_term : Int64 = 0_i64
       getter bytes : Int64 = 0_i64
-      @entries = Deque(Entry).new
+      @entries = EntryQueue.new
       # What comes right before the first entry.
       getter start_seq : Int64 = 0_i64
       getter start_term : Int64 = 0_i64
@@ -80,15 +125,15 @@ module Tremula
       # aren't all there any more.
       def after(seq : Int64, last : Int64 = @last_seq, max_bytes : Int64 = Int64::MAX) : Array(Entry)?
         return nil if seq < @start_seq || seq > @last_seq
-        result = Array(Entry).new
+        from, to = (seq - @start_seq).to_i, (last - @start_seq).to_i
+        # Counted first, because there can be very many, and an array that grows leaves its smaller buffers behind.
+        count = 0
         size = 0_i64
-        (seq - @start_seq).to_i.upto((last - @start_seq).to_i - 1) do |index|
-          entry = @entries[index]
-          break if size >= max_bytes
-          result << entry
-          size += entry.bytes
+        while from + count < to && size < max_bytes
+          size += @entries[from + count].bytes
+          count += 1
         end
-        result
+        Array(Entry).new(count) { |index| @entries[from + index] }
       end
 
       # Forgets entries up to `seq`, but keeps the last `keep_bytes` of them.
