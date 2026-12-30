@@ -1,5 +1,63 @@
 version: 2.0
 shards:
+  awsm-asm:
+    git: https://github.com/awsm-cr/awsm-asm.git
+    version: 0.1.0
+
+  awsm-ast:
+    git: https://github.com/awsm-cr/awsm-ast.git
+    version: 0.1.0
+
+  awsm-component-ast:
+    git: https://github.com/awsm-cr/awsm-component-ast.git
+    version: 0.1.1
+
+  awsm-component-runtime:
+    git: https://github.com/awsm-cr/awsm-component-runtime.git
+    version: 0.1.2
+
+  awsm-component-validator:
+    git: https://github.com/awsm-cr/awsm-component-validator.git
+    version: 0.1.0
+
+  awsm-component-wasm:
+    git: https://github.com/awsm-cr/awsm-component-wasm.git
+    version: 0.1.0
+
+  awsm-jit:
+    git: https://github.com/awsm-cr/awsm-jit.git
+    version: 0.1.0
+
+  awsm-runtime:
+    git: https://github.com/awsm-cr/awsm-runtime.git
+    version: 0.1.2
+
+  awsm-validator:
+    git: https://github.com/awsm-cr/awsm-validator.git
+    version: 0.1.0
+
+  awsm-wasi:
+    git: https://github.com/awsm-cr/awsm-wasi.git
+    version: 0.1.0
+
+  awsm-wasm:
+    git: https://github.com/awsm-cr/awsm-wasm.git
+    version: 0.1.0
+
+  awsm-wat:
+    git: https://github.com/awsm-cr/awsm-wat.git
+    version: 0.1.0
+    path: ../../algo/bloom-filter
+    version: 1.1.0
+    path: ../../concurrent-tls
+    version: 1.0.0
+    path: ../../crystable
+    version: 1.0.0
+    path: ../../algo/hdr-histogram
+    version: 1.0.0
+    path: ../../algo/hyperloglog
+    version: 1.1.0
+
   bloom-filter:
     git: https://github.com/algo-cr/bloom-filter.git
     version: 1.1.0
@@ -19,6 +77,10 @@ shards:
   hyperloglog:
     git: https://github.com/algo-cr/hyperloglog.git
     version: 1.1.0
+
+  logit:
+    git: https://github.com/watzon/logit.git
+    version: 0.1.0+git.commit.27171b01f1b5d3e1c203327eaec7b82b9fbe3ab2
 
   object-store:
     git: https://github.com/object-store-cr/object-store.git
@@ -52,7 +114,16 @@ shards:
     git: https://github.com/tremula-dev/tremula-crystal.git
     version: 0.1.0+git.commit.fd3542c2e75ede9cb2ecd34f65668bad993bc4f2
 
+  vfs:
+    git: https://github.com/virtual-io-cr/vfs.git
+    version: 1.1.1
+
+  vsock:
+    git: https://github.com/virtual-io-cr/vsock.git
+    version: 1.1.1
+    path: ../../algo/xxhash
+    version: 1.0.0
+
   xxhash:
     git: https://github.com/algo-cr/xxhash.git
     version: 1.0.0
-
