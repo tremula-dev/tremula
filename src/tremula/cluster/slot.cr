@@ -3,6 +3,7 @@ require "./slot_log"
 require "./disk_log"
 require "./salvage"
 require "./manifest"
+require "./binary_path"
 require "./lease"
 require "./write_history"
 
@@ -796,7 +797,7 @@ module Tremula
         @lineage.note(entry.term, entry.seq, @shard.version)
         response = repeat_fast(entry)
         if response.nil?
-          request = Wire::Codec.decode_request(entry.payload)
+          request = BinaryPath.decode(entry.payload)
           response = @shard.record(entry.time) { |time| @dispatcher.execute(request, replaying: true, now: time) }
         end
         @log.push(entry)

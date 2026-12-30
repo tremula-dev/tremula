@@ -416,3 +416,36 @@ describe "Writes in a cluster" do
     end
   end
 end
+
+describe "Writes to binary paths" do
+  it "reach all copies and the object store" do
+    cluster = TestCluster.new(2)
+    begin
+      opts = Hash(String, Tremula::Value){"ttl_ms" => 100_000_i64}
+      clients = {cluster.primary("sales.a"), cluster.replica("sales.a")}.map { |server| cluster.client(server) }
+      clients.each_with_index do |client, i|
+        client.call("set", Pathological::Plan.compile("sales.k#{i}"), "v", opts: opts).should be_true
+        client.call("list.push", Pathological::Plan.compile("sales.list"), [i.to_i64] of Tremula::Value)
+        client.call("set", Pathological::Plan.compile("sales.$0"), "v", params: ["odd.key#{i}".as(Tremula::Value)], opts: opts).should be_true
+        client.call("merge", Pathological::Plan.compile("sales.$0"), {"x" => i}, params: ["odd.map".as(Tremula::Value)]).should be_true
+        # Not all operations can deal with such a key.
+        expect_raises(Tremula::ClientError, /INVALIDPATH/) do
+          client.call("list.push", Pathological::Plan.compile("sales.$0"), [1_i64] of Tremula::Value, params: ["odd.key".as(Tremula::Value)])
+        end
+      end
+      expected = Tremula::ValueHelpers.coerce({
+        "k0" => "v", "k1" => "v", "list" => [0, 1], "odd.key0" => "v", "odd.key1" => "v", "odd.map" => {"x" => 1},
+      })
+      cluster.check_copies
+      cluster.servers.each { |server| cluster.node(server).engine.get("sales").should eq expected }
+
+      clients[0].call("save")
+      clients[1].call("set", Pathological::Plan.compile("sales.late"), "v", opts: opts.merge(Hash(String, Tremula::Value){"consistency" => "durable"}))
+      cluster.servers.each(&.abort)
+      later = cluster.client(cluster.add)
+      later.get("sales").should eq expected.as(Hash(String, Tremula::Value)).merge({"late" => "v"})
+    ensure
+      cluster.close
+    end
+  end
+end

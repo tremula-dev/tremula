@@ -206,6 +206,8 @@ Keys with characters outside `[A-Za-z0-9_-]` can exist inside a stored map; text
 them directly, but pre-compiled binary plans (or `$N` key parameters) can address them safely. A
 client building text paths from untrusted text must still validate simple keys or use a
 parameterized binary plan instead.
+  In a cluster, only `get`, `exists`, `type`, `set`, `merge`, `del`, `incr`, and `decr` can write or read at
+  such a key. Other writes fail with `INVALIDPATH`.
 
 ## Errors
 

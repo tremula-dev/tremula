@@ -138,6 +138,11 @@ module Tremula
         opts = settle_times(request, time).reject("nx", "xx", "if_version")
         # What has come since must not have to go for these.
         opts = opts.reject("max_len", "max_age_ms") if ADDING.includes?(request.op)
+        if (exact = request.resolved_segments) && !BinaryPath.plain?(exact)
+          # What takes its place would need a path as text.
+          @complete = false
+          return
+        end
         segments = Paths.parse(path)
         changed = changed?(segments)
         value = request.value
@@ -259,7 +264,7 @@ module Tremula
 
       # Records something that has no effect, except that this write counts as dealt with.
       private def note_salvaged(entry : Entry, now : Time) : Nil
-        lost = Wire::Codec.decode_request(entry.payload)
+        lost = BinaryPath.decode(entry.payload)
         path : String? = nil
         Commands::Schema.each_path(lost) { |used| path ||= used }
         request = Wire::Request.new("touch", path || return)
@@ -301,7 +306,7 @@ module Tremula
         lost.map do |entry|
           # A client that got no answer may have sent it again, which isn't remembered forever.
           doubt = entry.seq > confirmed && entry.id.try { |id| @history.forgotten?(id, entry.time, now) } == true
-          requests = salvage.plan(Wire::Codec.decode_request(entry.payload), entry.time, doubt)
+          requests = salvage.plan(BinaryPath.decode(entry.payload), entry.time, doubt)
           Repair.new(entry, requests, salvage.complete?, salvage.doubtful?)
         end
       end
@@ -311,7 +316,7 @@ module Tremula
         result = Set(String).new
         @log.after(Math.max(seq, @log.start_seq)).try &.each do |entry|
           next if @salvaged.any?(&.seqs.includes?(entry.seq))
-          request = Wire::Codec.decode_request(entry.payload)
+          request = BinaryPath.decode(entry.payload)
           operations = request.op == "batch" ? Commands::Schema.batch_ops(request) : [request]
           operations.each { |operation| result << (operation.path || ".") unless Salvage::ADDING.includes?(operation.op) || operation.op == "sweep" }
         end

@@ -25,7 +25,7 @@ module Tremula
       # --- Single slots ---
 
       private def write_to_slot(request : Wire::Request, slot : Slot, forwarded : Bool, session : Session) : Commands::Response | Deferred
-        request, id = WriteId.extract(request)
+        request, id = WriteId.extract(BinaryPath.portable(request))
         consistency = consistency(request, true)
         return write_for_peer(request, slot, id, consistency) if forwarded
 
@@ -213,7 +213,7 @@ module Tremula
         writes = message.value.as(Array(Value)).map do |raw|
           parts = raw.as?(Array(Value))
           raise ClientError.new("BADREQUEST", "cluster.write takes pairs of a write and its id") unless parts && parts.size == 2
-          request = Wire::Request.from_value(parts[0])
+          request = BinaryPath.resolve(Wire::Request.from_value(parts[0]))
           Commands::Schema.validate!(request)
           raise ClientError.new("BADREQUEST", "#{request.op} is not a write") unless Commands::Schema.writes?(request)
           # The rules about slots may have changed.
