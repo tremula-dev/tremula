@@ -100,6 +100,47 @@ module Tremula
       yield live_node(segments, now)
     end
 
+    # Whether something is there, and when it expires, by itself or with what it is in.
+    def expiry_within(segments : Path, now : Time) : {Bool, Time?}
+      node = @root
+      expiry : Time? = nil
+      segments.each do |segment|
+        node = stored_child(node, segment)
+        return {false, nil} if node.nil? || node.expired?(now)
+        own = node.expires_at
+        expiry = own if own && (expiry.nil? || own < expiry)
+      end
+      {true, expiry}
+    end
+
+    # Yields the paths of what is there at a pattern, whose keys are nil if they can be any, and the
+    # version of each. Only looks at what `within` leads to, as far as that consists of keys.
+    def each_object(keys : Array(String?), within : Path, now : Time, & : Path, UInt64 ->) : Nil
+      # What comes after that can be at any depth.
+      depth = within.index(&.is_a?(Pathological::RecursiveSegment)) || within.size
+      stack = [{@root, Path.new}]
+      while entry = stack.pop?
+        node, path = entry
+        if path.size == keys.size
+          yield path, node.version
+          next
+        end
+        map = node.map? || next
+        wanted = keys[path.size] || (within[path.size].as?(Pathological::KeySegment).try(&.key) if path.size < depth)
+        if wanted
+          child = map[wanted]?
+          stack << {child, path + [Pathological::KeySegment.new(wanted).as(Pathological::PathSegment)]} if child && !child.expired?(now)
+        else
+          map.each { |key, item| stack << {item, path + [Pathological::KeySegment.new(key).as(Pathological::PathSegment)]} unless item.expired?(now) }
+        end
+      end
+    end
+
+    # The version of something, or nil if it isn't there.
+    def version_within(segments : Path, now : Time) : UInt64?
+      live_node(segments, now).try(&.version)
+    end
+
     # Like `trace`, for what is going to be changed.
     private def approach(undo : Undo, segments : Path, now : Time) : Bool
       current = @root

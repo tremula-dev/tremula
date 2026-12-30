@@ -183,7 +183,12 @@ module Tremula
         manifest = @manifest
         node = manifest.slots[slot.id].primary.try { |primary| manifest.nodes[primary]? }
         return nothing if node.nil? || node.id == @id
-        requests = writes.map { |write| ([write.request.to_value, write.id.to_value] of Value).as(Value) }.to_a
+        requests = writes.map do |write|
+          parts = [write.request.to_value, write.id.to_value] of Value
+          # They can be from different clients.
+          parts << write.request.caller.to_value unless @settings.classes.empty?
+          parts.as(Value)
+        end.to_a
         message = Wire::Request.new("cluster.write", value: requests, opts: Hash(String, Value){
           "slot" => slot.id.to_i64, "consistency" => consistency.to_s.downcase,
         })
@@ -212,8 +217,9 @@ module Tremula
         consistency = Consistency.for_write(opts["consistency"].as(String))
         writes = message.value.as(Array(Value)).map do |raw|
           parts = raw.as?(Array(Value))
-          raise ClientError.new("BADREQUEST", "cluster.write takes pairs of a write and its id") unless parts && parts.size == 2
-          request = BinaryPath.resolve(Wire::Request.from_value(parts[0]))
+          raise ClientError.new("BADREQUEST", "cluster.write takes pairs of a write and its id") unless parts && parts.size.in?(2, 3)
+          caller = parts[2]?.try { |raw_caller| Wire::Request::Caller.from_value(raw_caller) } || Wire::Request::Caller.new
+          request = BinaryPath.resolve(Wire::Request.from_value(parts[0]).by(caller))
           Commands::Schema.validate!(request)
           raise ClientError.new("BADREQUEST", "#{request.op} is not a write") unless Commands::Schema.writes?(request)
           # The rules about slots may have changed.
@@ -369,7 +375,7 @@ module Tremula
           slot.shard.victims(RELIEF_KEYS, now).each do |path|
             break if excess <= 0
             excess -= slot.shard.memory_usage(path, now) || 0_i64
-            writes << pending_write(slot, Wire::Request.new("del", Paths.join(path)), Consistency::Eventual, nil)
+            writes << pending_write(slot, Wire::Request.new("del", Paths.join(path)).by(Wire::Request::Caller::INTERNAL), Consistency::Eventual, nil)
           end
           next if writes.empty?
           asked = true
@@ -419,7 +425,7 @@ module Tremula
         collect_children(request.op, path, children, each, writes)
 
         replies = writes.map do |id, ops|
-          batch = Wire::Request.new("batch", nil, ops.map(&.to_value.as(Value)), whole)
+          batch = Wire::Request.new("batch", nil, ops.map(&.to_value.as(Value)), whole).by(request.caller)
           reply = begin
             write_to_slot(batch, @slots[id], false, session)
           rescue ex : ClientError
@@ -499,7 +505,7 @@ module Tremula
         node = @manifest.nodes[node_id]? || return nothing
         message = Wire::Request.new("cluster.scatter", value: request.to_value, opts: Hash(String, Value){
           "ids" => ids.map { |slot, id| ([slot.to_i64, id.to_value] of Value).as(Value) }, "epoch" => @epoch,
-        })
+        }).by(request.caller)
         reply = ask(node, message).as(Hash(String, Value))
         ids.each_key { |id| @slots[id].written_elsewhere }
         {reply["slots"].as(Array(Value)).map(&.as(Int64).to_i32), reply["value"].as(Commands::Response)}

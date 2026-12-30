@@ -25,6 +25,8 @@ Lint/SpecFilename:
   Excluded:
     - spec/cluster_helper.cr
     - spec/network_helper.cr
+    - spec/objects/random_writes.cr
+    - spec/objects/slot_copy.cr
 Style/VerboseBlock:
   Excluded:
     - spec/**/*.cr

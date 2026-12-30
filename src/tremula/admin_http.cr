@@ -133,9 +133,25 @@ module Tremula
       counter(io, "salvaged_writes_total", "Writes from nodes that were cut off which this primary has made up for.", cluster.salvaged_writes)
       counter(io, "conflicting_writes_total", "Those of them that lost to a newer change, in part or as a whole.", cluster.conflicting_writes)
       counter(io, "abandoned_writes_total", "Writes that came back so late that it is unknown whether they were repeated. They were left out.", cluster.abandoned_writes)
+      write_gate_metrics(io, cluster.gates)
       cluster.journal_healthy?.try do |healthy|
         gauge(io, "journal_healthy", "Whether writes can be kept on the local disk.", healthy ? 1 : 0)
         gauge(io, "journal_bytes", "Local disk space used by the journal.", cluster.journal_bytes)
+      end
+    end
+
+    private def write_gate_metrics(io : IO, gates : Array(Objects::Gate)) : Nil
+      return if gates.empty?
+      {
+        {"gate_asked_total", "How often gates were asked something.", gates.map(&.asked.get)},
+        {"gate_refused_total", "What gates have refused, or would have with mode=enforce.", gates.map(&.refused.get)},
+        {"gate_failed_total", "How often gates failed to decide, or weren't there.", gates.map(&.failed.get)},
+      }.each do |name, help, counts|
+        io << "# HELP tremula_" << name << ' ' << help << "\n# TYPE tremula_" << name << " counter\n"
+        gates.each_with_index do |gate, i|
+          io << "tremula_" << name << "{pattern=\"" << gate.pattern.text << "\",gate=\"" << gate.name.gsub(/["\\\n]/, '_') << "\",mode=\"" << (gate.report? ? "report" : "enforce")
+          io << "\",digest=\"" << gate.digest << "\"} " << counts[i] << '\n'
+        end
       end
     end
 

@@ -181,10 +181,10 @@ module Tremula
       end
 
       def repeat(change : Change) : Nil
-        if entry = change.added
-          @entries << entry
-          @last_id = entry.id
-          @approx_bytes += entry.approx_bytes
+        if added = change.added
+          @entries << added
+          @last_id = added.id
+          @approx_bytes += added.approx_bytes
         end
         change.removed.each do |entry|
           @entries.shift

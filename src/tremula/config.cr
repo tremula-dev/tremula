@@ -64,6 +64,12 @@ module Tremula
 
     # What objects can do, each as `PATTERN=FILE` with a component. Has to be the same for all nodes.
     property object_classes : Array(String) = Array(String).new
+    # JSON Schemas for objects, each as `PATTERN=FILE`.
+    property schemas : Array(String) = Array(String).new
+    # Patterns of objects that only methods can change.
+    property methods_only : Array(String) = Array(String).new
+    # Gates that slots no longer ask for although this node doesn't have them, each as `PATTERN=NAME`.
+    property dropped_gates : Array(String) = Array(String).new
     # How much each call may do.
     property object_instructions : Int64 = 10_000_000_i64
     property object_time_ms : Int64 = 50_i64
@@ -118,12 +124,14 @@ module Tremula
       raise ArgumentError.new("journal needs a store") if journal && !store
       raise ArgumentError.new("journal-sync needs a journal") if journal_sync && !(store && journal_enabled)
 
-      raise ArgumentError.new("object-class needs a store") if !object_classes.empty? && !store
+      {object_classes => "object-class", schemas => "schema", methods_only => "methods-only", dropped_gates => "drop-gate"}.each do |list, name|
+        raise ArgumentError.new("#{name} needs a store") unless list.empty? || store
+      end
       check(object_instructions, "object-instructions", 1_000..100_000_000_000)
       check(object_time_ms, "object-time", 1..10_000)
 
       settings = Cluster::Settings.new
-      settings.classes = load_classes unless object_classes.empty?
+      settings.classes = load_classes
       settings.journal = journal || default_journal if journal_enabled
       settings.recovery_wait = recovery_wait_s.seconds
       settings.store_timeout = store_timeout_ms.milliseconds
@@ -145,7 +153,11 @@ module Tremula
     private def load_classes : Objects::Classes
       limits = Objects::Limits.new(instructions: object_instructions.to_u64, time: object_time_ms.milliseconds, isolated: object_isolation)
       classes = Objects::Classes.new
+      # Gates are asked in this order, the fastest first.
+      methods_only.each { |pattern| classes.only_methods(Objects::Pattern.new(pattern)) }
+      schemas.each { |spec| classes.add_schema(spec, limits) }
       object_classes.each { |spec| classes.add(spec, limits) }
+      dropped_gates.each { |spec| classes.drop(spec) }
       classes
     end
 

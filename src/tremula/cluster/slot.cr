@@ -7,6 +7,7 @@ require "./binary_path"
 require "./lease"
 require "./write_history"
 require "./slot_objects"
+require "./slot_gates"
 
 module Tremula
   module Cluster
@@ -208,7 +209,10 @@ module Tremula
       def read(request : Wire::Request, now : Time, consistency : Consistency, since : Int64) : Outcome
         synchronize do
           return REFUSED unless readable?(consistency, since)
+          authorize_read(request, now)
           Outcome.new(true, @dispatcher.execute(request, now: now))
+        rescue ex : ClientError
+          Outcome.new(true, ex)
         end
       end
 
@@ -231,6 +235,7 @@ module Tremula
           end
           before = @log.last_seq
           response = begin
+            register_gates
             expire_before(request, now)
             request.op == "call" ? call(request, now, id, announce) : apply(request, now, id, announce)
           rescue ex : ClientError
@@ -241,6 +246,7 @@ module Tremula
       end
 
       private def apply(request : Wire::Request, now : Time, id : WriteId?, announce : Bool = true) : Commands::Response
+        return apply_gated(request, now, id, announce) if gated?(request)
         version = @shard.version
         response = @shard.record(now) { |time| @dispatcher.execute(request, replaying: !announce, now: time) }
         if @shard.dirty?
@@ -263,7 +269,7 @@ module Tremula
       ) : Outcome
         synchronize do
           # What has expired may be something for a class.
-          return REFUSED if !writable? || expiry_first?(now)
+          return REFUSED if !writable? || expiry_first?(now) || @registration_due || gated?(dp)
           version = @shard.version
           response : Commands::Response = @shard.record(now) do |time|
             case raw.op
@@ -311,6 +317,7 @@ module Tremula
       def sweep(now : Time, max : Int32, & : String ->) : Bool
         synchronize do
           return false unless writable?
+          register_gates
           guard_objects
           changed = expire_objects(now, max)
           version = @shard.version
@@ -818,6 +825,7 @@ module Tremula
           request = BinaryPath.decode(entry.payload)
           response = @shard.record(entry.time) do |time|
             next load_guard(request.value) if request.op == Objects::GUARD
+            next load_gates(request.value) if request.op == Objects::GATES
             @dispatcher.execute(request, replaying: true, now: time)
           end
         end
@@ -928,11 +936,19 @@ module Tremula
         end
       end
 
+      # What copies have to know about classes and gates, if there is anything.
+      private def rules : Array(Value)
+        return Array(Value).new if @guard.patterns.empty? && @registered.empty?
+        rules = [@guard.to_value] of Value
+        rules << @registered.map(&.to_value.as(Value)) unless @registered.empty?
+        rules
+      end
+
       # The complete state, with the sequence number and term it ends with.
       def dump : {Value, Int64, Int64}
         synchronize do
           state = [@shard.dump, @history.to_value, @lineage.to_value] of Value
-          state << @guard.to_value unless @guard.patterns.empty?
+          state.concat(rules)
           {state, @log.last_seq, @log.last_term}
         end
       end
@@ -941,12 +957,12 @@ module Tremula
       # directly to `io` without building an intermediate `Value` tree.
       def dump_cbor(io : IO) : {Int64, Int64}
         synchronize do
-          guarded = !@guard.patterns.empty?
-          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, guarded ? 4_u64 : 3_u64)
+          rules = rules()
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 3_u64 + rules.size)
           @shard.dump_cbor(io)
           Wire::Codec.encode_value(@history.to_value, io)
           Wire::Codec.encode_value(@lineage.to_value, io)
-          Wire::Codec.encode_value(@guard.to_value, io) if guarded
+          rules.each { |rule| Wire::Codec.encode_value(rule, io) }
           {@log.last_seq, @log.last_term}
         end
       end
@@ -958,6 +974,7 @@ module Tremula
         @history.load(history)
         @lineage.load(lineage)
         load_guard(parts[3]? || Array(Value).new)
+        load_gates(parts[4]? || Array(Value).new)
       end
 
       # Streams a CBOR slot snapshot directly into `@shard` without building an
@@ -972,7 +989,7 @@ module Tremula
       def load_cbor(r : Pointer(Wire::SliceReader), & : Tremula::Node -> Array(String)) : Nil
         initial = r.value.read_byte
         size = Wire::Codec.read_length_from(r, initial & 0x1f_u8) if (initial >> 5) == Wire::Codec::MAJOR_ARRAY
-        raise Error.new("Invalid slot snapshot") unless size && 3 <= size <= 4
+        raise Error.new("Invalid slot snapshot") unless size && 3 <= size <= 5
         r.value.reserve(size)
         r.value.unreserve(1)
         @shard.load_cbor(r) { |root| yield root }
@@ -980,8 +997,12 @@ module Tremula
         @history.load(Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH))
         r.value.unreserve(1)
         @lineage.load(Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH))
-        r.value.unreserve(1) if size == 4
-        load_guard(size == 4 ? Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH) : Array(Value).new)
+        rules = Array(Value).new(size - 3) do
+          r.value.unreserve(1)
+          Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH)
+        end
+        load_guard(rules[0]? || Array(Value).new)
+        load_gates(rules[1]? || Array(Value).new)
       end
 
       # --- The object store ---

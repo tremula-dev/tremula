@@ -338,6 +338,7 @@ module Tremula
                       end
         request = raw.to_request(raw_payload)
         reject_surplus(request, connection) if connection.surplus?
+        request = identify(request, frame, connection)
         Commands::Schema.validate!(request)
         if request.op != "path.prepare"
           request = resolve_plan_request(request, connection)
@@ -376,6 +377,17 @@ module Tremula
 
       # Earlier replies may have been held back for this frame to flush.
       connection.flush if flush && !reply
+    end
+
+    # Notes who has made the request. Other nodes say on whose behalf they send it, which nobody else can.
+    private def identify(request : Wire::Request, frame : Wire::Frame, connection : ClientConnection) : Wire::Request
+      token = connection.auth_token
+      return request.by(Wire::Request::Caller.new(token.name)) if token && !token.peer?
+      opts = request.opts
+      stated = opts.try(&.[Wire::Request::Caller::OPTION]?) if token && frame.flags.forwarded?
+      return request if opts.nil? || stated.nil?
+      opts = opts.reject(Wire::Request::Caller::OPTION)
+      Wire::Request.new(request.op, request.path, request.value, opts.empty? ? nil : opts, request.plan_bytes).by(Wire::Request::Caller.from_value(stated))
     end
 
     # Replies once the response is there, without holding up the requests that follow.
@@ -430,12 +442,12 @@ module Tremula
         if op == "get"
           slot, depth = cluster.local_route(dp) || return false
           return connection.write_encoded_get(frame.id, flush) do |io|
-            cluster.with_readable(slot) { slot.shard.get_dotted_encoded_unlocked(dp, depth, io, FastClock.now) }
+            cluster.with_readable(slot, dp) { slot.shard.get_dotted_encoded_unlocked(dp, depth, io, FastClock.now) }
           end
         elsif op == "exists"
           slot, depth = cluster.local_route(dp) || return false
           found = false
-          ok = cluster.with_readable(slot) { found = slot.shard.exists_dotted_unlocked?(dp, depth, FastClock.now) }
+          ok = cluster.with_readable(slot, dp) { found = slot.shard.exists_dotted_unlocked?(dp, depth, FastClock.now) }
           return false unless ok
           connection.write_value(frame.id, found, flush: flush)
           return true
@@ -521,7 +533,7 @@ module Tremula
           value: request.value,
           opts: request.opts,
           resolved_segments: segments,
-        )
+        ).by(request.caller)
       end
 
       canonical = Pathological::Plan.from_segments(segments).to_s
@@ -535,7 +547,7 @@ module Tremula
         opts: request.opts,
         plan_bytes: stateless_bytes,
         resolved_segments: segments,
-      )
+      ).by(request.caller)
     end
 
     private def decode_plan_or_handle(bytes : Bytes, connection : ClientConnection) : Pathological::Plan
@@ -625,6 +637,8 @@ module Tremula
           snap["journal_healthy"] = cluster.journal_healthy?
         end
         snap["path_cache"] = @engine.path_cache.stats
+        gates = @cluster.try(&.gates)
+        snap["gates"] = gates.map(&.to_value.as(Value)) unless gates.nil? || gates.empty?
         snap
       when "unsubscribe"
         id = request.value.as(Int64)
@@ -760,8 +774,8 @@ module Tremula
           others ||= Array(Cluster::NodeInfo).new
           case request.op
           when "stream.follow" then follow_stream(id, path, request, connection, gate)
-          when "live_query"    then follow_query(id, path, source, connection, gate, others)
-          else                      watch_subtree(id, path, connection, gate, others)
+          when "live_query"    then follow_query(id, path, source, connection, gate, others, request.caller)
+          else                      watch_subtree(id, path, connection, gate, others, request.caller)
           end
         end
       rescue ex
@@ -782,12 +796,19 @@ module Tremula
         if (last = replayed_to) && (entry_id = event.as(Hash(String, Value))["id"]?.as?(String))
           next if Data::StreamId.parse(entry_id) <= last
         end
+        if @cluster.try { |cluster| !cluster.visible?(path, "stream.follow", request.caller) }
+          # A stream with gaps would be worse than one that ends.
+          connection.write_push(id, SubscriptionBroker.closed_event("stream", path, "refused"))
+          connection.cancel_subscription(id)
+          next
+        end
         connection.write_push(id, event)
       end
       connection.on_cancel(id) { @broker.unsubscribe(sub_id) }
 
       history = after == "$" ? [] of Data::StreamEntry : @engine.stream_after(path, Data::StreamId.parse(after))
       replayed_to = history.last?.try(&.id)
+      @cluster.try(&.admit_follower(path, "stream.follow", request.caller))
 
       connection.write_value(id, Hash(String, Value){"path" => path})
       history.each do |entry|
@@ -801,24 +822,27 @@ module Tremula
       end
     end
 
-    private def watch_subtree(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo)) : Nil
-      watch_changes(id, path, connection, gate, others) { |event| connection.write_push(id, event) }
+    private def watch_subtree(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
+      @cluster.try(&.admit_follower(path, "watch", caller))
+      watch_changes(id, path, connection, gate, others, caller) { |event| connection.write_push(id, event) }
       connection.write_value(id, Hash(String, Value){"path" => path})
     end
 
     # Calls the block for each change on this node and `others`, one at a time.
-    private def watch_changes(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), &block : Value -> Nil) : Nil
+    private def watch_changes(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller, &block : Value -> Nil) : Nil
       mutex = Sync::Mutex.new
       sub_id = @broker.subscribe_watch(path, connection.id) do |event|
         gate.receive?
-        mutex.synchronize { block.call(event) }
+        cluster = @cluster
+        event = cluster ? cluster.visible_change(path, event, caller) : event
+        mutex.synchronize { block.call(event) } if event
       end
       connection.on_cancel(id) { @broker.unsubscribe(sub_id) }
-      others.each { |node| watch_node(node, id, path, connection, gate, mutex, block) }
+      others.each { |node| watch_node(node, id, path, connection, gate, mutex, caller, block) }
     end
 
-    private def watch_node(node : Cluster::NodeInfo, id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Sync::Mutex, block : Value -> Nil) : Nil
-      upstream, sub = @cluster.not_nil!.follow(node, Wire::Request.new("watch", path), SubscriptionBroker::Subscription::DEFAULT_QUEUE_CAPACITY)
+    private def watch_node(node : Cluster::NodeInfo, id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Sync::Mutex, caller : Wire::Request::Caller, block : Value -> Nil) : Nil
+      upstream, sub = @cluster.not_nil!.follow(node, Wire::Request.new("watch", path).by(caller), SubscriptionBroker::Subscription::DEFAULT_QUEUE_CAPACITY)
       connection.on_cancel(id) { upstream.close }
       spawn do
         gate.receive?
@@ -834,16 +858,16 @@ module Tremula
       end
     end
 
-    private def follow_query(id : UInt16, path : String, watch_prefix : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo)) : Nil
+    private def follow_query(id : UInt16, path : String, watch_prefix : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
       last_value : Value = nil
 
-      # The first event is only handled once `gate` opens.
-      watch_changes(id, watch_prefix, connection, gate, others) do |event|
+      # The first event is only handled once `gate` opens. The client doesn't get to see any of them.
+      watch_changes(id, watch_prefix, connection, gate, others, Wire::Request::Caller::INTERNAL) do |event|
         if event.as(Hash(String, Value))["event"]? == "closed"
           reason = event.as(Hash(String, Value))["reason"].as(String)
           connection.write_push(id, SubscriptionBroker.closed_event("live_query", path, reason))
         else
-          current = query(path)
+          current = query(path, caller)
           unless current == last_value
             last_value = current
             connection.write_push(id, query_event("update", path, current))
@@ -852,18 +876,18 @@ module Tremula
       rescue ex : Error
         # The client has to know that its last result may be outdated.
         Log.warn { "Can't repeat the live query #{path.inspect}: #{ex.message}" }
-        connection.write_push(id, SubscriptionBroker.closed_event("live_query", path, "failed"))
+        connection.write_push(id, SubscriptionBroker.closed_event("live_query", path, ex.is_a?(ClientError) && ex.code == "DENIED" ? "refused" : "failed"))
       end
 
-      last_value = query(path)
+      last_value = query(path, caller)
       connection.write_value(id, Hash(String, Value){"path" => path})
       connection.write_push(id, query_event("initial", path, last_value))
     end
 
-    private def query(path : String) : Value
+    private def query(path : String, caller : Wire::Request::Caller) : Value
       cluster = @cluster || return @engine.get(path)
       # Replicas may not have the change yet that this is about.
-      result = cluster.execute(Wire::Request.new("get", path, opts: Hash(String, Value){"consistency" => "primary"}))
+      result = cluster.execute(Wire::Request.new("get", path, opts: Hash(String, Value){"consistency" => "primary"}).by(caller))
       raise result if result.is_a?(ClientError)
       result.as(Value)
     end
@@ -875,7 +899,7 @@ module Tremula
     # Follows a path owned by another node over a dedicated connection to that node.
     private def relay_subscription(id : UInt16, owner : Cluster::NodeInfo, request : Wire::Request, connection : ClientConnection, forwarded : Bool) : Nil
       # Which node to follow has been decided.
-      request = Wire::Request.new(request.op, request.path, request.value, request.opts.try(&.reject("node")))
+      request = Wire::Request.new(request.op, request.path, request.value, request.opts.try(&.reject("node"))).by(request.caller)
       upstream, sub = @cluster.not_nil!.follow(owner, request, 64, forwarded)
       connection.on_cancel(id) { upstream.close }
       connection.write_value(id, sub.ack)
