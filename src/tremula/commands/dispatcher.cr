@@ -96,7 +96,11 @@ module Tremula
         when "batch"
           batch_events = Array(Proc(Nil)).new
           res = BatchExecutor.execute(self, request, now, batch_events)
-          batch_events.each(&.call) unless replaying
+          if events
+            events.concat(batch_events)
+          elsif !replaying
+            batch_events.each(&.call)
+          end
           res
         when "merge"
           path = require_path(request)
@@ -236,7 +240,12 @@ module Tremula
           owner = @engine.shards[route.slot || raise InvalidPathError.new("#{object} is above the ownership roots")]
           answer, changes, expired = Objects.apply(@engine, owner, request, now)
           owner.accessed(route.owner_key, now)
-          Objects.announce(@engine, replaying ? nil : @broker, object, changes, expired, now)
+          if events
+            Objects.announce(@engine, nil, object, changes, expired, now)
+            events << -> { Objects.publish(@broker, object, changes, expired) }
+          else
+            Objects.announce(@engine, replaying ? nil : @broker, object, changes, expired, now)
+          end
           answer
         when "call"
           raise ClientError.new("NOCLASS", "Objects need a server with --store and --object-class")

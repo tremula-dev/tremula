@@ -244,8 +244,8 @@ module Tremula
 
     private def take_back(undo : Undo, point : Undo::Point) : Nil
       (undo.steps.size - 1).downto(point.steps) { |i| undo.steps.unsafe_fetch(i).toggle }
-      undo.steps.each(within: point.steps..) { |step| step.release(@slab) }
-      undo.fresh.each(within: point.fresh..) { |node| node.release!(@slab) }
+      undo.steps.each(within: point.steps.., &.release(@slab))
+      undo.fresh.each(within: point.fresh.., &.release!(@slab))
       undo.steps.truncate(0, point.steps)
       undo.fresh.truncate(0, point.fresh)
       undo.dead.truncate(0, point.dead)

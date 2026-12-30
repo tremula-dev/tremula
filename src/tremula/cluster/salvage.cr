@@ -102,7 +102,7 @@ module Tremula
       # Making these twice isn't the same as making them once.
       COUNTING = Set{"incr", "decr", "incr_float", "toggle", "list.push", "stream.add", "zset.incr", Objects::APPLY}
       # These are about a moment that is over.
-      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release", Objects::GUARD}
+      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release", Objects::GUARD, Objects::GATES}
 
       # Whether all of a write could be made up for.
       getter? complete = true
@@ -344,7 +344,7 @@ module Tremula
           operations.each do |operation|
             case operation.op
             when Objects::APPLY then Objects.replaced_by(operation) { |path| result << path }
-            when Objects::GUARD, "sweep"
+            when Objects::GUARD, Objects::GATES, "sweep"
             else
               result << (operation.path || ".") unless Salvage::ADDING.includes?(operation.op)
             end
@@ -356,8 +356,10 @@ module Tremula
       # Returns false if that isn't possible any more.
       private def make_up(requests : Array(Wire::Request), id : WriteId, now : Time) : Bool
         return true if requests.empty?
+        # Gates may have changed their mind because of what has happened since. That is a conflict, then.
+        requests = requests.map(&.by(Wire::Request::Caller::REPAIR))
         return !apply(requests[0], now, id).is_a?(ClientError) if requests.size == 1
-        batch = Wire::Request.new("batch", value: requests.map(&.to_value.as(Value)))
+        batch = Wire::Request.new("batch", value: requests.map(&.to_value.as(Value))).by(Wire::Request::Caller::REPAIR)
         return true unless apply(batch, now, id).is_a?(ClientError)
         # At least those that still work.
         requests.map { |request| !apply(request, now, id).is_a?(ClientError) }.all?

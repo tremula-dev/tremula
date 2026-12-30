@@ -185,6 +185,22 @@ module Tremula
       end
     end
 
+    # The number of things in a collection, or the bytes of text and bytes.
+    def size(now : Time) : Int64
+      case v = @value
+      when MapData
+        count = 0_i64
+        v.each_value { |child| count += 1 unless child.expired?(now) }
+        count
+      when SlabHandle                                   then v.len.to_i64
+      when String, Bytes                                then v.bytesize.to_i64
+      when ListData, SetData, Data::StreamData          then v.size.to_i64
+      when Data::SortedSetData, Data::TimeSeriesData    then v.size.to_i64
+      when Data::BloomFilterData, Data::HyperLogLogData then v.approx_bytes
+      else                                                   0_i64
+      end
+    end
+
     # Materializes the node into a wire `Value`, without expired descendants.
     def to_value(now : Time = Time.utc) : Value
       return if expired?(now)

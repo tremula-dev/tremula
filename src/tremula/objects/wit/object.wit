@@ -1,8 +1,15 @@
 /// What Tremula and the classes of its objects offer each other.
 ///
-/// A class is a component that exports `object`, and `expiry` if something has to be done when
-/// parts of its objects expire. It is called with the slot of the object locked, so it has to be
-/// quick. It must not keep anything in its memory between calls: another instance, on another
+/// A class is a component that exports any of these:
+///
+/// - `object`: methods, which are the way to change something with rules of its own
+/// - `change-gate`: refuses changes that would make an object invalid, whoever makes them and how
+/// - `access-gate`: refuses operations, depending on who asks and on the object
+/// - `expiry`: does something when parts of an object expire
+/// - `setup`: gets the settings of the class
+///
+/// It is called with the slot of the object locked, so it has to be quick. It must not keep anything in
+/// its memory between calls, except for what it has read from its settings: another instance, on another
 /// node, may get the next one. All of the state is in the tree.
 package tremula:object@0.1.0;
 
@@ -35,14 +42,21 @@ interface types {
 /// The object. Paths are relative to it, and consist of keys only, such as `holds.42.quantity`.
 /// The empty path is the object itself.
 ///
-/// What a call has changed is undone if it returns an error or fails.
+/// What a call has changed is undone if it returns an error or fails. Gates can't change anything: all
+/// functions that would return the error `read-only`. In `check-change`, this is the object with the
+/// change, and in `authorize`, without it.
 interface tree {
   use types.{value, error};
 
   get: func(path: string) -> result<value, error>;
   exists: func(path: string) -> result<bool, error>;
   children: func(path: string) -> result<list<string>, error>;
-  /// Milliseconds until it expires: -1 if never, -2 if there is nothing.
+  /// `none` if there is nothing. Otherwise `map`, `list`, `set`, `string`, `bytes`, `integer`, `float`,
+  /// `boolean`, `timestamp`, `stream`, `zset`, `ts`, `bloom`, or `hll`.
+  kind: func(path: string) -> result<string, error>;
+  /// How many things are in it, or the bytes of text and bytes. Costs less than getting them.
+  size: func(path: string) -> result<u64, error>;
+  /// Milliseconds until it expires, or something that it is part of: -1 if never, -2 if there is nothing.
   ttl: func(path: string) -> result<s64, error>;
 
   /// Creates or replaces, along with the expiry. Creates the maps that lead there.
@@ -55,11 +69,29 @@ interface tree {
   expire: func(path: string, ttl-ms: option<s64>) -> result<bool, error>;
 }
 
+/// The object before the change. Only for `check-change`.
+interface before {
+  use types.{value, error};
+
+  get: func(path: string) -> result<value, error>;
+  exists: func(path: string) -> result<bool, error>;
+  children: func(path: string) -> result<list<string>, error>;
+  /// `none` if there is nothing. Otherwise `map`, `list`, `set`, `string`, `bytes`, `integer`, `float`,
+  /// `boolean`, `timestamp`, `stream`, `zset`, `ts`, `bloom`, or `hll`.
+  kind: func(path: string) -> result<string, error>;
+  /// How many things are in it, or the bytes of text and bytes. Costs less than getting them.
+  size: func(path: string) -> result<u64, error>;
+  ttl: func(path: string) -> result<s64, error>;
+}
+
 interface context {
   /// The time of this call in milliseconds since 1970. It stays the same during the call.
   now: func() -> s64;
   /// 32 random hexadecimal digits.
   random-id: func() -> string;
+  /// The name of the token that the client has authenticated with, on whatever node. None if it has none,
+  /// and when nobody has asked, as for an expiry.
+  caller: func() -> option<string>;
 }
 
 interface object {
@@ -81,6 +113,50 @@ interface expiry {
   expired: func(path: string) -> result<_, error>;
 }
 
+interface change-gate {
+  use types.{error};
+
+  record change {
+    /// The name of the object: what stands for the last `*` of the pattern, or its last key.
+    name: string,
+    /// Such as `set`, `batch`, or `call`. It is `inspect` if nothing changes, and somebody only wants to
+    /// know whether the object is valid.
+    operation: string,
+    /// What has been written to, relative to the object. Everything else is as it was. The empty path
+    /// stands for all of it. Not all of these need to be different from before.
+    paths: list<string>,
+  }
+
+  /// Decides about the result of a change, before anybody can see it. An error undoes all of it. What a
+  /// batch does is one change. If the object is gone, `exists("")` is false.
+  ///
+  /// Nobody is asked when something expires, or is evicted because the memory is full.
+  check-change: func(change: change) -> result<_, error>;
+}
+
+interface access-gate {
+  use types.{error};
+
+  record access {
+    name: string,
+    /// The operation of the client, such as `get` or `zset.add`. Reading that is part of something else,
+    /// such as a condition of a batch, is `get`.
+    operation: string,
+    writes: bool,
+    /// Relative to the object. The empty path stands for all of it.
+    path: string,
+  }
+
+  /// Decides whether the caller may do this, before it is done. Replicas ask this, too. They may have an
+  /// object that is a moment old.
+  authorize: func(access: access) -> result<_, error>;
+}
+
+interface setup {
+  /// Called once for each instance, before anything else. An error keeps the server from starting.
+  configure: func(settings: list<u8>) -> result<_, string>;
+}
+
 world imports {
   import tree;
   import context;
@@ -94,4 +170,31 @@ world class {
 world class-with-expiry {
   include class;
   export expiry;
+}
+
+/// These can be combined as needed.
+world gate {
+  include imports;
+  import before;
+  export change-gate;
+}
+
+world access {
+  include imports;
+  export access-gate;
+}
+
+world configured-gate {
+  include gate;
+  export setup;
+}
+
+world both-gates {
+  include configured-gate;
+  export access-gate;
+}
+
+world everything {
+  include class-with-expiry;
+  include both-gates;
 }

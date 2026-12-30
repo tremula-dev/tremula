@@ -167,7 +167,7 @@ private def run_command(client : Tremula::Client, line : String) : Bool
   path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
   case command
   when "help"
-    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | call <object>.<method> [json] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
+    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | call <object>.<method> [json] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | gates [path] | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
   when "ping"
     puts client.ping
   when "get"
@@ -209,6 +209,8 @@ private def run_command(client : Tremula::Client, line : String) : Bool
     puts format_value(client.metrics)
   when "top"
     puts format_value(client.memory_top)
+  when "gates"
+    puts format_value(client.gate_check(parts[1]? || "."))
   when "cluster"
     puts format_value(client.cluster_topology)
   when "drain"
@@ -319,7 +321,10 @@ configure do
       config.peer_tls_ca = v
     end
     parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
-    parser.on("--object-class=SPEC", "What objects can do: PATTERN=FILE, e.g. sales.*=flash_sale.wasm (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
+    parser.on("--object-class=SPEC", "What objects can do, or who may do what with them: PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
+    parser.on("--schema=SPEC", "JSON Schema that objects have to match: PATTERN=FILE, optionally followed by ,mode=report ,name=NAME (repeatable)") { |v| config.schemas << v }
+    parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
+    parser.on("--drop-gate=PATTERN=NAME", "Stop asking for a gate that is no longer configured (repeatable)") { |v| config.dropped_gates << v }
     parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
     parser.on("--object-time=MS", "Milliseconds that it may take (default: #{config.object_time_ms})") { |v| config.object_time_ms = v.to_i64 }
     parser.on("--object-isolation", "Give each call a memory of its own, which is a lot slower") { config.object_isolation = true }

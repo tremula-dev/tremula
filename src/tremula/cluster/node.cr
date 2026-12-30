@@ -966,7 +966,7 @@ module Tremula
         now = FastClock.now
         changed = false
         @slots.each do |slot|
-          next unless slot.role.primary? && (slot.shard.expiry_heap_size > 0 || slot.overdue?)
+          next unless slot.role.primary? && (slot.shard.expiry_heap_size > 0 || slot.overdue? || slot.registration_due?)
           freed = Array(String).new
           changed = true if slot.sweep(now, SWEEP_BATCH) { |path| freed << path }
           freed.each do |path|
@@ -986,7 +986,7 @@ module Tremula
 
         def touched(path : String, now : Time) : Nil
           if @slot.writable?
-            @slot.write(Wire::Request.new("touch", path), now, announce: false)
+            @slot.write(Wire::Request.new("touch", path).by(Wire::Request::Caller::INTERNAL), now, announce: false)
           elsif @slot.role.replica?
             @node.touch_later(path)
           end
@@ -1011,7 +1011,7 @@ module Tremula
         when @finished.receive?
           return
         when path = @touches.receive
-          touch = Wire::Request.new("touch", path, opts: Hash(String, Value){"consistency" => "eventual"})
+          touch = Wire::Request.new("touch", path, opts: Hash(String, Value){"consistency" => "eventual"}).by(Wire::Request::Caller::INTERNAL)
           # The others don't have to wait for this one.
           Deferred.blocking do
             response = execute(touch)
@@ -1032,7 +1032,7 @@ module Tremula
         end
 
         def evict(shard : Shard, path : Shard::Path) : Bool
-          @node.slots[shard.id].write(Wire::Request.new("del", Paths.join(path)), FastClock.now).changed
+          @node.slots[shard.id].write(Wire::Request.new("del", Paths.join(path)).by(Wire::Request::Caller::INTERNAL), FastClock.now).changed
         end
       end
 

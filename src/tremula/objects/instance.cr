@@ -9,8 +9,13 @@ module Tremula
     class Failure < Exception
     end
 
-    # What a method returned instead of an answer.
+    # What a method or a gate returned instead of an answer.
     record Refusal, code : String, message : String
+
+    # What a gate has to know about a change, and about something that somebody wants to do. See
+    # `wit/object.wit`.
+    record ChangeOf, name : String, operation : String, paths : Array(String)
+    record AccessTo, name : String, operation : String, writes : Bool, path : String
 
     # A running copy of a component, for one call at a time. It costs a lot more to make one than to call
     # it, so they are used again.
@@ -19,10 +24,14 @@ module Tremula
 
       # What host functions act on.
       @invocation : Invocation?
-      @call : Awsm::Component::DirectFunction
+      # These are nil if the component doesn't have them.
+      @call : Awsm::Component::DirectFunction?
       @expired : Awsm::Component::DirectFunction?
+      @check_change : Awsm::Component::DirectFunction?
+      @authorize : Awsm::Component::DirectFunction?
 
-      def initialize(component : Awsm::Component::CompiledComponent, limits : Limits)
+      # Raises `Failure` if the component doesn't like its `settings`.
+      def initialize(component : Awsm::Component::CompiledComponent, limits : Limits, settings : Bytes? = nil)
         @store = Awsm::Component::Store.new(Awsm::Runtime::ExecutionLimits.new(
           max_instructions: limits.instructions, max_memory_pages: limits.memory_pages, max_total_memory: limits.memory_pages * 65_536,
         ))
@@ -30,13 +39,51 @@ module Tremula
         # no environment.
         @store.attach(Awsm::WASI::Host.new(Awsm::WASI::Config.new))
         instance = linker.instantiate(@store, component)
-        @call = instance.direct("#{INTERFACE % "object"}#call")
-        name = "#{INTERFACE % "expiry"}#expired"
-        @expired = instance.direct(name) if instance.func?(name)
+        @call = function(instance, "object", "call")
+        @expired = function(instance, "expiry", "expired")
+        @check_change = function(instance, "change-gate", "check-change")
+        @authorize = function(instance, "access-gate", "authorize")
+        configure(function(instance, "setup", "configure"), settings)
+      end
+
+      private def function(instance : Awsm::Component::Instance, interface : String, name : String) : Awsm::Component::DirectFunction?
+        path = "#{INTERFACE % interface}##{name}"
+        instance.direct(path) if instance.func?(path)
+      end
+
+      private def configure(function : Awsm::Component::DirectFunction?, settings : Bytes?) : Nil
+        unless function
+          raise Failure.new("it takes no settings") if settings
+          return
+        end
+        problem = begin
+          function.call do |call|
+            call.push(settings || Bytes.empty)
+            call.run
+            call.result.payload.read(String) if call.result.case_index == 1
+          end
+        rescue ex
+          (ex.cause || ex).message
+        end
+        return unless problem
+        close
+        raise Failure.new("its settings are wrong: #{problem}")
+      end
+
+      def methods? : Bool
+        !@call.nil?
       end
 
       def expires? : Bool
         !@expired.nil?
+      end
+
+      def checks? : Bool
+        !@check_change.nil?
+      end
+
+      def authorizes? : Bool
+        !@authorize.nil?
       end
 
       def close : Nil
@@ -46,7 +93,7 @@ module Tremula
       # Runs a method. Raises `Failure` if the instance is of no more use, and `ClientError` if the
       # arguments or the answer can't be passed on.
       def call(invocation : Invocation, method : String, arguments : Hash(String, Value)) : Value | Refusal
-        run(invocation, @call) do |call|
+        run(invocation, @call.not_nil!) do |call|
           call.push(method)
           call.push { |fields| Values.write_fields(fields, arguments) }
           call.run
@@ -58,6 +105,35 @@ module Tremula
       def expired(invocation : Invocation, path : String) : Refusal?
         run(invocation, @expired.not_nil!) do |call|
           call.push(path)
+          call.run
+          refusal(call.result)
+        end
+      end
+
+      # Has a gate decide about a change.
+      def check(invocation : Invocation, change : ChangeOf) : Refusal?
+        run(invocation, @check_change.not_nil!) do |call|
+          call.push do |record|
+            record[0].write(change.name)
+            record[1].write(change.operation)
+            paths = record[2]
+            paths.allocate(change.paths.size)
+            change.paths.each_with_index { |path, i| paths[i].write(path) }
+          end
+          call.run
+          refusal(call.result)
+        end
+      end
+
+      # Has a gate decide whether somebody may do something.
+      def authorize(invocation : Invocation, access : AccessTo) : Refusal?
+        run(invocation, @authorize.not_nil!) do |call|
+          call.push do |record|
+            record[0].write(access.name)
+            record[1].write(access.operation)
+            record[2].write(access.writes)
+            record[3].write(access.path)
+          end
           call.run
           refusal(call.result)
         end
@@ -90,8 +166,16 @@ module Tremula
         linker.interface(INTERFACE % "context") do |context|
           context.direct_func("now") { |call| call.result.write(current.now.to_unix_ms) }
           context.direct_func("random-id") { |call| call.result.write(current.random_id) }
+          context.direct_func("caller") do |call|
+            if name = current.caller
+              call.result.write_case(1, name.scrub)
+            else
+              call.result.write_case(0)
+            end
+          end
         end
         linker.interface(INTERFACE % "tree") { |tree| define_tree(tree) }
+        linker.interface(INTERFACE % "before") { |before| define_before(before) }
         linker
       end
 
@@ -104,11 +188,16 @@ module Tremula
         end
       end
 
+      private def define_before(before : Awsm::Component::Linker::Interface) : Nil
+        {% for name in %w[get exists children kind size ttl] %}
+          define(before, {{ name }}) { |call, path| current.before { current.{{ name.id }}(path, call.result) } }
+        {% end %}
+      end
+
       private def define_tree(tree : Awsm::Component::Linker::Interface) : Nil
-        define(tree, "get") { |call, path| current.get(path, call.result) }
-        define(tree, "exists") { |call, path| current.exists(path, call.result) }
-        define(tree, "children") { |call, path| current.children(path, call.result) }
-        define(tree, "ttl") { |call, path| current.ttl(path, call.result) }
+        {% for name in %w[get exists children kind size ttl] %}
+          define(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
+        {% end %}
         define(tree, "set") do |call, path|
           value, ttl_ms = Values.read(call[1]), duration(call[2])
           current.set(path, value, ttl_ms, call.result)

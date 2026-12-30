@@ -148,7 +148,7 @@ module Tremula
 
       ADMIN_OPS = Set{
         "flush", "save", "shard.set_depth", "shard.del_depth",
-        "index.create", "index.drop",
+        "index.create", "index.drop", "gate.check",
       }
 
       # Operations that only nodes of the same cluster may send.

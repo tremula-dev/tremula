@@ -18,7 +18,7 @@ module Tremula
         return request if segments.nil? || request.plan_bytes.nil?
         if plain?(segments)
           opts = request.opts.try(&.reject("params"))
-          return Wire::Request.new(request.op, request.path, request.value, opts.try(&.empty?) ? nil : opts, resolved_segments: segments)
+          return Wire::Request.new(request.op, request.path, request.value, opts.try(&.empty?) ? nil : opts, resolved_segments: segments).by(request.caller)
         end
         return request if ANY_KEY.includes?(request.op) && segments.all?(Pathological::KeySegment | Pathological::IndexSegment)
         raise InvalidPathError.new("#{request.op} can't use a path whose keys have other characters than those of a text path")
@@ -31,7 +31,7 @@ module Tremula
         plan = Pathological::Plan.decode(bytes)
         params = request.opts.try(&.["params"]?).as?(Array(Value)) || Array(Value).new
         segments = plan.bind(params.map { |value| value.as?(Pathological::ParamValue) })
-        Wire::Request.new(request.op, Pathological::Plan.from_segments(segments).to_s, request.value, request.opts, bytes, segments)
+        Wire::Request.new(request.op, Pathological::Plan.from_segments(segments).to_s, request.value, request.opts, bytes, segments).by(request.caller)
       rescue ex : Pathological::Error
         raise InvalidPathError.new(ex.message || "Invalid binary path plan")
       end

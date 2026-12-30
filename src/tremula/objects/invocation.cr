@@ -19,9 +19,27 @@ module Tremula
 
       getter changes = Array(Change).new
       getter now : Time
+      # The name of the token of whoever asked for it.
+      getter caller : String?
 
-      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @deadline : Time::Instant)
+      # Who may look at what, and change it.
+      enum Access
+        # A method, or something that expires.
+        Change
+        # A gate that decides about a change, which it can compare with what was before.
+        Compare
+        # A gate that decides whether something may happen.
+        Read
+      end
+
+      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @deadline : Time::Instant, @caller : String? = nil, @access : Access = Access::Change)
         @bytes = 0
+      end
+
+      # Runs the block with the data as it was before the change that has to be judged.
+      def before(& : -> Nil) : Nil
+        raise ClientError.new("BADREQUEST", "Only check-change has something from before") unless @access.compare?
+        @shard.as_before { yield }
       end
 
       def check_time : Nil
@@ -56,16 +74,22 @@ module Tremula
         end
       end
 
+      def kind(path : String, result : Result) : Nil
+        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, node ? node.type_name : "none") }
+      end
+
+      def size(path : String, result : Result) : Nil
+        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, node ? node.size(@now).to_u64 : 0_u64) }
+      end
+
       def ttl(path : String, result : Result) : Nil
-        ms = @shard.inspect_within(resolve(path), @now) do |node|
-          next -2_i64 unless node
-          expires_at = node.expires_at
-          expires_at ? (expires_at - @now).total_milliseconds.ceil.to_i64 : -1_i64
-        end
+        there, expires_at = @shard.expiry_within(resolve(path), @now)
+        ms = !there ? -2_i64 : expires_at ? (expires_at - @now).total_milliseconds.ceil.to_i64 : -1_i64
         result.write_case(0, ms)
       end
 
       def set(path : String, value : Value, ttl_ms : Int64?, result : Result) : Nil
+        check_writable
         raise ClientError.new("BADREQUEST", "null can't be stored") if value.nil?
         expires_at = expiry(ttl_ms)
         segments = resolve(path)
@@ -75,6 +99,7 @@ module Tremula
       end
 
       def add(path : String, delta : Int64, result : Result) : Nil
+        check_writable
         segments = resolve(path)
         old = @shard.inspect_within(segments, @now) do |node|
           next 0_i64 unless node
@@ -88,12 +113,14 @@ module Tremula
       end
 
       def delete(path : String, result : Result) : Nil
+        check_writable
         there = @shard.remove_within(resolve(path), @now)
         note(Change.new(:remove, path)) if there
         result.write_case(0, there)
       end
 
       def expire(path : String, ttl_ms : Int64?, result : Result) : Nil
+        check_writable
         expires_at = expiry(ttl_ms)
         there = @shard.expire_within(resolve(path), expires_at, @now)
         note(Change.new(:expire, path, nil, expires_at)) if there
@@ -102,6 +129,10 @@ module Tremula
 
       def random_id : String
         Random::Secure.hex(16)
+      end
+
+      private def check_writable : Nil
+        raise ClientError.new("READ-ONLY", "Gates can't change anything") unless @access.change?
       end
 
       private def resolve(path : String) : Shard::Path

@@ -1,6 +1,7 @@
 require "./node"
 require "./scatter"
 require "./writing"
+require "./gate_check"
 
 module Tremula
   module Cluster
@@ -31,6 +32,7 @@ module Tremula
           Hash(String, Value){"node" => name || @name, "leaving" => true}
         when "cluster.upgrade"
           Deferred.blocking { Hash(String, Value){"format" => upgrade.to_i64} }
+        when "gate.check"      then Deferred.blocking { check_gates(request, forwarded) }
         when "save"            then Deferred.blocking { save(request, forwarded) }
         when "index.create"    then create_index(request)
         when "index.drop"      then drop_index(request)
@@ -38,7 +40,7 @@ module Tremula
         when "shard.del_depth" then set_depth(request.path.not_nil!, nil)
         when "dbsize"
           session.settle
-          scatter(Wire::Request.new("children", ".")).as(Array(Value)).size.to_i64
+          scatter(Wire::Request.new("children", ".").by(Wire::Request::Caller::INTERNAL)).as(Array(Value)).size.to_i64
         when "index.query", "memory.top", "flush"
           scatter(request, session)
         when "batch"
@@ -88,9 +90,9 @@ module Tremula
       end
 
       # Runs the block with the slot read-locked if this node may answer an ordinary read.
-      def with_readable(slot : Slot, &) : Bool
+      def with_readable(slot : Slot, path : DottedPath | Pathological::EncodedPath, &) : Bool
         slot.read_sync do
-          return false unless slot.readable?(Consistency::Eventual, freshness_limit)
+          return false if !slot.readable?(Consistency::Eventual, freshness_limit) || slot.guards_read?(path)
           yield
           true
         end
@@ -128,6 +130,7 @@ module Tremula
       # Sends a request to another node. If only this one can't reach it, a third one passes the
       # request on.
       private def ask(node : NodeInfo, request : Wire::Request, patience : Time::Span = @settings.request_timeout + 5.seconds) : Value
+        request = signed(request)
         if @council.unreachable?(node.id)
           # Trying anyway would only take until the connection fails.
           relay = relay_to(node) || raise IO::Error.new("Node #{node.id} doesn't respond")
@@ -135,6 +138,15 @@ module Tremula
           node = relay
         end
         @peers.get(node).call(request, forwarded: true, timeout: patience)
+      end
+
+      # Tells other nodes who is behind a request, if they have gates or methods that may want to know.
+      private def signed(request : Wire::Request) : Wire::Request
+        caller = request.caller
+        return request if (caller.client? && caller.name.nil?) || @settings.classes.empty?
+        opts = request.opts.try(&.dup) || Hash(String, Value).new
+        opts[Wire::Request::Caller::OPTION] = caller.to_value
+        Wire::Request.new(request.op, request.path, request.value, opts, request.plan_bytes, request.resolved_segments).by(caller)
       end
 
       private def relay_to(node : NodeInfo) : NodeInfo?
@@ -167,6 +179,7 @@ module Tremula
       end
 
       private def try_to_follow(node : NodeInfo, request : Wire::Request, capacity : Int32, forwarded : Bool) : {Client, ClientSubscription}
+        request = signed(request)
         if !forwarded && (relay = relay_to(node))
           opts = request.opts.try(&.dup) || Hash(String, Value).new
           opts["node"] = node.id
@@ -267,7 +280,7 @@ module Tremula
       private def outdated(request : Wire::Request) : Wire::Request
         opts = request.opts.try(&.dup) || Hash(String, Value).new
         opts["consistency"] = "outdated"
-        Wire::Request.new(request.op, request.path, request.value, opts)
+        Wire::Request.new(request.op, request.path, request.value, opts, request.plan_bytes, request.resolved_segments).by(request.caller)
       end
 
       # Sends the request to the primary of the slot. Returns whether that gave a definite
@@ -330,7 +343,7 @@ module Tremula
         started = Cluster.clock
         deadline = started + @settings.request_timeout.total_milliseconds.to_i64
         # The nodes return everything, so that it can be combined correctly.
-        part_request = request.op == "memory.top" ? Wire::Request.new("memory.top", opts: Hash(String, Value){"limit" => Int32::MAX.to_i64}) : request
+        part_request = request.op == "memory.top" ? Wire::Request.new("memory.top", opts: Hash(String, Value){"limit" => Int32::MAX.to_i64}).by(request.caller) : request
         remaining = (0...@slots.size).to_set
         parts = Array(Value).new
         attempt = 0
@@ -394,7 +407,7 @@ module Tremula
         node = @manifest.nodes[node_id]? || return nothing
         message = Wire::Request.new("cluster.scatter", value: request.to_value, opts: Hash(String, Value){
           "slots" => slots.map(&.to_i64.as(Value)), "epoch" => @epoch, "primary" => consistency.primary?,
-        })
+        }).by(request.caller)
         reply = ask(node, message).as(Hash(String, Value))
         {reply["slots"].as(Array(Value)).map(&.as(Int64).to_i32), reply["value"].as(Commands::Response)}
       rescue ex : ClientError
@@ -414,7 +427,7 @@ module Tremula
             raise ClientError.new("TRYAGAIN", "Can't get the current manifest: #{ex.message}")
           end
         end
-        request = Wire::Request.from_value(message.value)
+        request = Wire::Request.from_value(message.value).by(message.caller)
         if ids = opts["ids"]?.as?(Array(Value))
           parsed = ids.to_h do |raw|
             slot, id = raw.as(Array(Value))
@@ -435,10 +448,25 @@ module Tremula
         readable = slots.select { |id| @slots[id].readable?(consistency, limit) }
         return {readable, nil.as(Commands::Response)} if readable.empty?
         terms = readable.map { |id| @slots[id].term }
-        response = Commands::Dispatcher.new(@engine.only(readable), @broker, manage_memory: false).execute(request)
+        response = readable.any? { |id| @slots[id].watchful? } ? read_slots(request, readable) : reader_of(readable).execute(request)
         # The data may have been dropped in the meantime.
         stayed = readable.each_with_index.all? { |id, i| @slots[id].term == terms[i] && !@slots[id].role.none? }
         stayed ? {readable, response} : {Array(Int32).new, nil.as(Commands::Response)}
+      end
+
+      private def reader_of(slots : Array(Int32)) : Commands::Dispatcher
+        Commands::Dispatcher.new(@engine.only(slots), @broker, manage_memory: false)
+      end
+
+      # Each slot has to decide for itself what the caller may read.
+      private def read_slots(request : Wire::Request, slots : Array(Int32)) : Commands::Response
+        now = FastClock.now
+        parts = slots.map do |id|
+          response = @slots[id].read_part(reader_of([id]), request, now)
+          return response if response.is_a?(ClientError)
+          response.as(Value)
+        end
+        Scatter.combine(request, parts)
       end
 
       # --- Administration ---
@@ -508,7 +536,7 @@ module Tremula
         # Raises if the rule makes no sense.
         ShardRouter.new(1, @manifest.default_depth, rules)
 
-        probe = Wire::Request.new("exists", prefix, opts: Hash(String, Value){"consistency" => "primary"})
+        probe = Wire::Request.new("exists", prefix, opts: Hash(String, Value){"consistency" => "primary"}).by(Wire::Request::Caller::INTERNAL)
         response = execute(probe)
         raise response if response.is_a?(ClientError)
         if response == true

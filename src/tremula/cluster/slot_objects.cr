@@ -37,8 +37,6 @@ module Tremula
         property problem = ""
       end
 
-      # The classes that this node has.
-      property classes : Objects::Classes = Objects::Classes::NONE
       @guard = Guard.new
       # Only what the primary has found since it is that.
       @overdue = Hash(String, Overdue).new
@@ -49,12 +47,19 @@ module Tremula
         segments = path[0...-1]
         object_class = @classes.find(segments)
         raise ClientError.new("NOCLASS", "There is no class for #{Paths.join(segments)} on this node") unless object_class && method
+        raise ClientError.new("NOMETHOD", "The class of #{Paths.join(segments)} has no methods") unless object_class.methods?
+        unless @dispatcher.engine.router.route(segments).slot == @id
+          raise InvalidPathError.new("#{Paths.join(segments)} is above the ownership roots")
+        end
         route = @dispatcher.engine.route(segments)
-        raise InvalidPathError.new("#{Paths.join(segments)} is above the ownership roots") unless route.slot == @id
 
         object = Paths.join(segments)
         arguments = request.value.as?(Hash(String, Value)) || Hash(String, Value).new
-        result = record_call(segments, object, now, id, announce, route.owner_key) do |invocation|
+        if gated_object?(segments)
+          time = Math.max(now, @shard.clock)
+          allowed = authorize(@gates, [Place.new(path, "call", true)], request.caller, time, Effort.new)
+        end
+        result = record_call(segments, object, now, id, announce, route.owner_key, caller: request.caller, allowed: allowed) do |invocation|
           object_class.call(invocation, method, arguments)
         end
         return ClientError.new("REFUSED", "#{result.code}: #{result.message}") if result.is_a?(Objects::Refusal)
@@ -67,19 +72,20 @@ module Tremula
 
       # Runs something of a class and records it. The block returns the answer, or a refusal, which undoes
       # everything.
-      private def record_call(segments : Shard::Path, object : String, now : Time, id : WriteId?, announce : Bool, owner_key : String?, expired : String? = nil, & : Objects::Invocation -> Value | Objects::Refusal) : Value | Objects::Refusal
+      private def record_call(segments : Shard::Path, object : String, now : Time, id : WriteId?, announce : Bool, owner_key : String?, expired : String? = nil, caller : Wire::Request::Caller = Wire::Request::Caller::INTERNAL, allowed : Hash(Objects::Gate, Set(Shard::Path))? = nil, & : Objects::Invocation -> Value | Objects::Refusal) : Value | Objects::Refusal
         deadline = Time.instant + limits_of(segments).time
         version = @shard.version
         result : Value | Objects::Refusal = nil
         changes = Array(Objects::Change).new
         @shard.record(now) do |time|
-          invocation = Objects::Invocation.new(@shard, segments, time, deadline)
+          invocation = Objects::Invocation.new(@shard, segments, time, deadline, caller.name)
           @shard.transaction do
             gone = expired.try { |path| segments + Objects.relative(path) }
             gone.try { |leaving| @shard.revive_within(leaving) }
             result = yield invocation
             next false if result.is_a?(Objects::Refusal)
             gone.try { |leaving| @shard.remove_within(leaving, time) }
+            judge_call(segments, invocation.changes, gone, caller, time, allowed) if gated_object?(segments)
             true
           end
           @shard.accessed(owner_key, time)
@@ -110,7 +116,7 @@ module Tremula
       #
       # Raises if that isn't possible for an object that `request` is about, unless it removes all of it.
       private def expire_before(request : Wire::Request, now : Time) : Nil
-        return if @guard.patterns.empty? && @classes.empty?
+        return if @guard.patterns.empty? && @classes.expiring.empty?
         guard_objects
         now = Math.max(now, @shard.clock)
         find_overdue(now)
@@ -134,9 +140,7 @@ module Tremula
 
       # Makes sure that all copies know which nodes need a class before anything is swept.
       private def guard_objects : Nil
-        return if @classes.empty?
-        missing = unguarded
-        return if missing.empty?
+        missing = unguarded || return
         patterns = @guard.patterns + missing.map(&.pattern)
         version = @shard.version
         @shard.record(@shard.clock) { }
@@ -220,13 +224,14 @@ module Tremula
 
       # Whether there is something expired that has to be looked at before the next write.
       private def expiry_first?(now : Time) : Bool
-        return false if @guard.patterns.empty? && @classes.empty?
-        !@overdue.empty? || @shard.due?(Math.max(now, @shard.clock)) || !unguarded.empty?
+        return false if @guard.patterns.empty? && @classes.expiring.empty?
+        !@overdue.empty? || @shard.due?(Math.max(now, @shard.clock)) || !unguarded.nil?
       end
 
       # The classes that the copies don't know about yet.
-      private def unguarded : Array(Objects::ObjectClass)
-        @classes.all.select { |object_class| object_class.expires? && !@guard.patterns.includes?(object_class.pattern) }
+      private def unguarded : Array(Objects::ObjectClass)?
+        return if @classes.expiring.all? { |object_class| @guard.patterns.includes?(object_class.pattern) }
+        @classes.expiring.reject { |object_class| @guard.patterns.includes?(object_class.pattern) }
       end
 
       # Whether the sweep has something to do that isn't in the shard's own list.
@@ -237,6 +242,7 @@ module Tremula
       private def forget_objects : Nil
         self.guard = Array(Objects::Pattern).new
         @overdue.clear
+        forget_gates
       end
     end
   end

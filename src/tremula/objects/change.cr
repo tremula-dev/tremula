@@ -107,18 +107,18 @@ module Tremula
 
     # Brings everything up to date that depends on the data, once the changes are final.
     def self.announce(engine : Engine, broker : SubscriptionBroker?, object : String, changes : Array(Change), expired : String?, now : Time) : Nil
-      broker = nil if broker.try(&.subscription_count) == 0
-      return if engine.indexes.empty? && broker.nil?
-      changes.each do |change|
-        path = join(object, change.path)
-        engine.maintain_indexes_for(path, now)
-        broker.try(&.publish_mutation(path, change.op, change.value))
+      unless engine.indexes.empty?
+        changes.each { |change| engine.maintain_indexes_for(join(object, change.path), now) }
+        expired.try { |path| engine.maintain_indexes_for(join(object, path), now) }
       end
-      if expired
-        path = join(object, expired)
-        engine.maintain_indexes_for(path, now)
-        broker.try(&.publish_mutation(path, "expired"))
-      end
+      broker.try { |subscribers| publish(subscribers, object, changes, expired) }
+    end
+
+    # Tells subscribers.
+    def self.publish(broker : SubscriptionBroker, object : String, changes : Array(Change), expired : String?) : Nil
+      return if broker.subscription_count == 0
+      changes.each { |change| broker.publish_mutation(join(object, change.path), change.op, change.value) }
+      expired.try { |path| broker.publish_mutation(join(object, path), "expired") }
     end
   end
 end
