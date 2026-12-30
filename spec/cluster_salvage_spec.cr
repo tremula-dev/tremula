@@ -75,6 +75,25 @@ private def salvage(into : Copy, from : Copy) : {Int32, Int32}
   {result.applied, result.conflicts}
 end
 
+describe "Repeating the log" do
+  it "goes on after writes that have failed" do
+    primary = Copy.new.lead(1_i64)
+    primary.write("set", "a.text", "x")
+    primary.write("expire", "a", nil, {idle_ttl_ms: 5_000_i64})
+    # Reaching the text restarts the idle expiry of what it is in, which copies have to know.
+    expect_raises(Tremula::WrongTypeError) { primary.write("incr", "a.text") }
+    expect_raises(Tremula::WrongTypeError) { primary.write("set", "a.text.deeper", 1_i64) }
+    expect_raises(Tremula::WrongTypeError) { primary.write("stream.add", "a.text", 1_i64) }
+    primary.write("set", "b", 1_i64)
+
+    copy = Copy.new
+    primary.entries.each { |entry| copy.slot.repeat(entry) }
+    copy.slot.log.last_seq.should eq primary.slot.log.last_seq
+    copy.slot.shard.dump.should eq primary.slot.shard.dump
+    primary.entries.size.should be > 3
+  end
+end
+
 describe NumberSet do
   it "is a set, whatever the order" do
     20.times do |seed|

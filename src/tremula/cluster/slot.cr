@@ -795,7 +795,12 @@ module Tremula
       # Applies a recorded write again.
       def repeat(entry : Entry) : Nil
         @lineage.note(entry.term, entry.seq, @shard.version)
-        response = repeat_fast(entry)
+        response = begin
+          repeat_fast(entry)
+        rescue ex : ClientError
+          # It has failed on the primary, too, but restarted an idle expiry before that.
+          ex
+        end
         if response.nil?
           request = BinaryPath.decode(entry.payload)
           response = @shard.record(entry.time) { |time| @dispatcher.execute(request, replaying: true, now: time) }
