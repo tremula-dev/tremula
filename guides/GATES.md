@@ -319,15 +319,26 @@ Inside one slot, without network, log files, or replicas (release build, Apple s
 
 | Operation | No gates | Gates for other paths | A gate that accepts everything | The gate for orders |
 | --- | --- | --- | --- | --- |
-| `get` of a field | 0.05 | 0.06 | 0.59 (`authorize`) | 0.06 |
-| `set` of the note | 0.14 | 0.16 | 1.7 | 2.2 |
-| One more of a line and its total, as a batch, in an order with 2 lines | 1.3 | 1.0 | 3.5 | 5.6 |
-| `set` of an order with 2 lines | 1.1 | 1.0 | 2.5 | 4.3 |
-| `set` of the note of an order with 100 lines | 0.14 | 0.15 | 1.5 | 2.3 |
-| One more of a line and its total, in an order with 100 lines | 0.83 | 0.88 | 2.8 | 5.6 |
-| `set` of an order with 100 lines | 29 | 27 | 32 | 63 |
+| `get` of a field (*) | 0.05 | 0.06 | 0.59 (`authorize`) | 0.06 |
+| `set` of the note | 0.15 | 0.15 | 1.0 | 1.5 |
+| One more of a line and its total, as a batch, in an order with 2 lines | 0.69 | | 2.3 | 3.6 |
+| `set` of an order with 2 lines | 0.85 | | 1.8 | 3.1 |
+| `set` of the note of an order with 100 lines | 0.15 | | 1.0 | 1.7 |
+| One more of a line and its total, in an order with 100 lines | 0.65 | | 2.3 | 3.7 |
+| `set` of an order with 100 lines | 22 | | 24 | 48 |
 
-Three nodes with 2 workers each and 64 clients on the same machine, seven interleaved rounds. The gates are compared with none in the same round:
+(*) Measured before gates became faster.
+
+Components are compiled when the node starts, not with the first call. That takes about 10 ms for each. There is also an instance for each worker by then, and
+instances are used again (except with `--object-isolation`).
+
+One node with `--write-consistency=eventual`, so that nothing waits for the object store, and `set` of the note, six interleaved rounds:
+
+| No gates | A gate that accepts everything | The gate for orders |
+| --- | --- | --- |
+| 151k/s | 140k/s (−7%), +2.2 µs CPU | 129k/s (−15%), +3.3 µs CPU |
+
+Three nodes with 2 workers each and 64 clients on the same machine, seven interleaved rounds, before gates became faster. The gates are compared with none in the same round:
 
 | Operation | No gates | A gate that accepts everything | The gate for orders |
 | --- | --- | --- | --- |
