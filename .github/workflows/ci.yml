@@ -67,7 +67,15 @@ jobs:
       - name: Specs
         env:
           TREMULA_BIN: bin/tremula
-        run: crystal spec -Dexecution_context --error-trace
+        # Each server within the process of the specs leaves threads behind. With those of all specs, it becomes so slow that
+        # nodes seem to be dead.
+        run: |
+          find spec -name '*_spec.cr' | sort > /tmp/specs
+          failed=0
+          for part in 0 1 2 3; do
+            crystal spec -Dexecution_context --error-trace $(awk "NR % 4 == $part" /tmp/specs) || failed=1
+          done
+          exit $failed
 
   image:
     name: Image and chart
