@@ -79,6 +79,8 @@ module Tremula
       class Places
         getter root = Place.new
         getter depth : Int32
+        # Whether any place is.
+        @converted = false
         # When nodes expired before, if any of that has changed.
         @expiries : Hash(UInt64, Time?)?
         @size : {Int32, Int32, Int32}
@@ -120,7 +122,7 @@ module Tremula
               end
               next unless place
               case step
-              when ContentStep then place.at(step.depth).converted = true if step.map?
+              when ContentStep then @converted = place.at(step.depth).converted = true if step.map?
               when ChildStep   then place.at(step.depth)[step.key].replace(j, step.other)
               end
             end
@@ -171,6 +173,7 @@ module Tremula
 
         # Whether this object can be taken back by itself.
         def separate?(object : Path) : Bool
+          return true unless @converted
           place = @root
           object.each do |segment|
             return false if place.converted?
