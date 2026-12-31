@@ -95,6 +95,8 @@ jobs:
           image: tremula:ci
           severity-cutoff: high
           only-fixed: true
+          # Says in the log what it is.
+          output-format: table
       - name: Check the chart
         run: |
           docker run --rm --volume "$PWD/deploy/helm/tremula/files:/rules:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /rules/alerts.yaml

@@ -207,8 +207,8 @@ class SplitCluster < TestCluster
   end
 end
 
-def with_split_cluster(size : Int32, **options, &)
-  cluster = SplitCluster.new(size, **options)
+def with_split_cluster(size : Int32, failover_timeout : Time::Span? = nil, **options, &)
+  cluster = SplitCluster.new(size, **options) { |settings| failover_timeout.try { |timeout| settings.failover_timeout = timeout } }
   begin
     yield cluster
   ensure
