@@ -45,14 +45,16 @@ module Tremula
 
       # What a map has for a key.
       class ChildStep < Step
-        def initialize(@map : MapData, @key : String, @other : Node?)
+        # `first` tells whether what was removed was the first of a small map.
+        def initialize(@map : MapData, @key : String, @other : Node?, @first : Bool = false)
         end
 
         def toggle : Nil
           current = @map[@key]?
           if other = @other
-            @map[@key] = other
+            @first && current.nil? ? @map.put_first(@key, other) : (@map[@key] = other)
           else
+            @first = @map.first_of_two?(@key)
             @map.delete(@key)
           end
           @other = current
@@ -63,7 +65,7 @@ module Tremula
         end
       end
 
-      # What a node contains. If the other content is a copy that has the same children, it isn't `owned`.
+      # What a node contains. If the other content is a copy of it, it isn't `owned`.
       class ContentStep < Step
         def initialize(@node : Node, @owned : Bool)
           @other = @node.value
@@ -89,21 +91,6 @@ module Tremula
 
         def toggle : Nil
           @other = @shard.exchange_root(@other)
-        end
-      end
-
-      # Members of a set, all of which were added, or all of which were removed.
-      class MembersStep < Step
-        def initialize(@set : SetData, @members : Array(Value), @there : Bool)
-        end
-
-        def weight : Int32
-          @members.size
-        end
-
-        def toggle : Nil
-          @members.each { |member| @there ? @set.delete(member) : @set.add(member) }
-          @there = !@there
         end
       end
 
@@ -149,22 +136,14 @@ module Tremula
         end
       end
 
-      class GroupsStep < Step
-        def initialize(@stream : Data::StreamData, @other : Hash(String, Data::ConsumerGroup))
-        end
-
-        def toggle : Nil
-          @other, @stream.groups = @stream.groups, @other
-        end
-      end
-
       class SeriesStep < Step
         def initialize(@series : Data::TimeSeriesData, @change : Data::TimeSeriesData::Change)
           @after = true
         end
 
         def weight : Int32
-          1 + @change.removed.size
+          # A sample that isn't the last has to be put between others.
+          1 + @change.removed.size + Math.min(@change.index, @series.samples.size) // 1024
         end
 
         def toggle : Nil
@@ -202,6 +181,8 @@ module Tremula
         @dead.clear
         @fresh.clear
         @reminders.clear
+        @gaps.clear
+        @own.clear
         @version = 0_u64
         @changed = @flushed = @rewound = false
         self
@@ -248,6 +229,7 @@ module Tremula
         outer = @undo
         undo = outer || new_undo
         @undo = undo
+        undo.disown if outer
         point = point_of(undo)
         done = false
         begin
@@ -312,6 +294,7 @@ module Tremula
     end
 
     private def take_back(undo : Undo, point : Undo::Point) : Nil
+      undo.disown
       undo.toggle_states(from: point.states)
       undo.states.truncate(0, point.states)
       (undo.steps.size - 1).downto(point.steps) { |i| undo.steps.unsafe_fetch(i).toggle }
@@ -336,7 +319,11 @@ module Tremula
         undo.steps.each(&.release(@slab))
         undo.dead.each(&.release!(@slab))
       end
-      undo.reminders.each { |node, segments| schedule(node, segments) }
+      several = undo.reminders.size > 1
+      undo.reminders.each do |node, segments|
+        # It may have been replaced since.
+        schedule(node, segments) unless several && !stored_node(segments).same?(node)
+      end
     end
 
     protected def exchange_root(root : Node) : Node
@@ -344,39 +331,11 @@ module Tremula
       old
     end
 
-    # The list of a node, which is about to be changed.
-    private def writable_list(node : Node) : ListData
-      list = node.list?.not_nil!
-      undo = @undo || return list
-      undo.steps << Undo::ContentStep.new(node, owned: false)
-      copy = list.dup
-      node.value = copy
-      copy
-    end
-
     # Frees a node that was removed from a list, as soon as that is final. Returns its bytes.
     private def release_item(node : Node) : Int64
       undo = @undo || return node.release!(@slab)
       undo.dead << node
       node.total_bytes
-    end
-
-    # Collections that are changed in place, and add a step of their own.
-    private def writable(node : Node, content : T) : T forall T
-      content
-    end
-
-    private def writable(node : Node, content : ListData) : ListData
-      writable_list(node)
-    end
-
-    # These are small, or have to be copied anyway.
-    private def writable(node : Node, content : Data::BloomFilterData | Data::HyperLogLogData)
-      undo = @undo || return content
-      undo.steps << Undo::ContentStep.new(node, owned: false)
-      copy = content.class.from_snapshot(content.to_snapshot)
-      node.value = copy
-      copy
     end
   end
 end

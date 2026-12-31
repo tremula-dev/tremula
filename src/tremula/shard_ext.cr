@@ -15,7 +15,7 @@ module Tremula
         grown = nil.as(Int64?)
         if trace(segments, now)
           %node = @trail.last
-          {{ block.args.first }} = writable(%node, %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }}))
+          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
           %result = begin
             {{ block.body }}
           end
@@ -44,7 +44,7 @@ module Tremula
         validate_concrete_path!(segments)
         if trace(segments, now)
           %node = @trail.last
-          {{ block.args.first }} = writable(%node, %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }}))
+          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
           changed = true
           grown = nil.as(Int64?)
           %result = begin
@@ -74,18 +74,28 @@ module Tremula
       end
     end
 
+    # The collection's node, unless it is about to be created.
+    private def existing_target(segments : Path) : Node?
+      @trail.last if @trail.size > segments.size
+    end
+
     # --- Lists ---
 
     def list_push(segments : Path, values : Array(Value), left : Bool, owner_key : String? = nil, now : Time = Time.utc) : Int64
       raise ClientError.new("BADREQUEST", "null cannot be stored") if values.any?(Nil)
       change(ListData, "a list", ListData.new) do |list|
+        items = Array(Node).new(@undo ? values.size : 0)
         values.each do |value|
           item = Node.from_value(value, @slab, @version + 1)
           left ? list.unshift(item) : list.push(item)
           # The items of a new list are accounted for, and freed, together with it.
           next unless @trail.size > segments.size
           settle(item.total_bytes)
-          @undo.try(&.fresh.<<(item))
+          items << item if @undo
+        end
+        @undo.try do |undo|
+          undo.fresh.concat(items)
+          undo.steps << Undo::PushStep.new(list, items, left) unless items.empty?
         end
         list.size.to_i64
       end
@@ -94,6 +104,7 @@ module Tremula
     def list_pop(segments : Path, left : Bool, now : Time = Time.utc) : Value
       change_existing(ListData, "a list", nil) do |list|
         if item = left ? list.shift? : list.pop?
+          @undo.try { |undo| undo.steps << Undo::RemoveStep.new(list, left ? 0 : list.size, item) }
           value = item.to_value(now)
           settle(-release_item(item))
           value
@@ -123,8 +134,7 @@ module Tremula
 
     def set_add(segments : Path, members : Array(Value), owner_key : String? = nil, now : Time = Time.utc) : Int64
       change(SetData, "a set", SetData.new) do |set|
-        added = members.select { |member| set.add?(member) }
-        @undo.try { |undo| undo.steps << Undo::MembersStep.new(set, added, true) }
+        added = add_members(existing_target(segments), set, members)
         changed = !added.empty?
         grown = added.sum(0_i64) { |member| Node.member_bytes(member) }
         added.size.to_i64
@@ -133,8 +143,7 @@ module Tremula
 
     def set_rem(segments : Path, members : Array(Value), now : Time = Time.utc) : Int64
       change_existing(SetData, "a set", 0_i64) do |set|
-        removed = members.select { |member| set.delete(member) }
-        @undo.try { |undo| undo.steps << Undo::MembersStep.new(set, removed, false) }
+        removed = remove_members(set, members)
         changed = !removed.empty?
         grown = -removed.sum(0_i64) { |member| Node.member_bytes(member) }
         removed.size.to_i64
@@ -175,15 +184,6 @@ module Tremula
       entry = stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now, change: change)
       undo.steps << Undo::StreamStep.new(stream, change)
       entry
-    end
-
-    # Lets a consumer group be changed.
-    private def preserve_group(stream : Data::StreamData, name : String) : Nil
-      undo = @undo || return
-      undo.steps << Undo::GroupsStep.new(stream, stream.groups)
-      groups = stream.groups.dup
-      groups[name]?.try { |group| groups[name] = group.dup }
-      stream.groups = groups
     end
 
     # Zero-parse dotted fast path for `stream.add` when the stream node already exists.
@@ -248,16 +248,14 @@ module Tremula
     ) : Bool
       fresh = -> { mkstream ? Data::StreamData.new : raise ClientError.new("ERR", "Stream does not exist") }
       change(Data::StreamData, "a stream", fresh.call) do |stream|
-        preserve_group(stream, group)
-        stream.create_group(group, start_from)
+        create_group(stream, group, start_from)
         true
       end
     end
 
     def stream_group_read(segments : Path, group : String, consumer : String, count : Int32 = 10, now : Time = Time.utc) : Array(Data::StreamEntry)
       change_existing(Data::StreamData, "a stream", raise ClientError.new("NOGROUP", "Stream does not exist")) do |stream|
-        preserve_group(stream, group)
-        entries = stream.read_group(group, consumer, count, now)
+        entries = deliver(stream, group, consumer, count, now)
         changed = !entries.empty?
         entries
       end
@@ -265,8 +263,7 @@ module Tremula
 
     def stream_group_ack(segments : Path, group : String, ids : Array(Data::StreamId), now : Time = Time.utc) : Int64
       change_existing(Data::StreamData, "a stream", 0_i64) do |stream|
-        preserve_group(stream, group)
-        acked = stream.ack(group, ids)
+        acked = acknowledge(stream, group, ids)
         changed = acked > 0
         acked
       end
@@ -366,7 +363,7 @@ module Tremula
       now : Time = Time.utc,
     ) : Int64
       change(Data::BloomFilterData, "a Bloom filter", Data::BloomFilterData.create(capacity, error_rate)) do |filter|
-        added = items.count { |item| filter.add(item) }.to_i64
+        added = add_items(filter, items)
         changed = added > 0
         added
       end
@@ -384,8 +381,7 @@ module Tremula
 
     def hll_add(segments : Path, items : Array(Value), owner_key : String? = nil, now : Time = Time.utc) : Bool
       change(Data::HyperLogLogData, "a HyperLogLog", Data::HyperLogLogData.new) do |hll|
-        changed = items.count { |item| hll.add(item) } > 0
-        changed
+        changed = add_items(existing_target(segments), hll, items)
       end
     end
 
@@ -399,8 +395,9 @@ module Tremula
 
     def hll_merge_into(segments : Path, sources : Array(Data::HyperLogLogData), owner_key : String? = nil, now : Time = Time.utc) : Int64
       change(Data::HyperLogLogData, "a HyperLogLog", Data::HyperLogLogData.new) do |hll|
-        sources.each { |source| hll.merge!(source) }
-        hll.count
+        merged = writable_copy(existing_target(segments), hll)
+        sources.each { |source| merged.merge!(source) }
+        merged.count
       end
     end
 
@@ -456,16 +453,30 @@ module Tremula
       synchronize do
         validate_concrete_path!(segments)
         track_access(owner_key, now)
-        exists = trace(segments, now)
-        bytes, old_bit = Data::Bitmap.set_bit(exists ? bytes_of(@trail.last) : Bytes.empty, offset, value)
-        if exists
-          replace_value(@trail.last, bytes)
+        node = trace(segments, now) ? @trail.last : nil
+        if node && (handle = node.value.as?(SlabHandle)) && !handle.is_string? && 0 <= offset < handle.len.to_i64 * 8
+          old_bit = set_bit_in_place(node, handle, offset, value)
+          commit
+          return old_bit
+        end
+        bytes, old_bit = Data::Bitmap.set_bit(node ? bytes_of(node) : Bytes.empty, offset, value)
+        if node
+          replace_large(node, bytes)
           commit
         else
           put(segments, now) { |version| Node.from_value(bytes, @slab, version) }
+          @undo.try { |undo| stored_node(segments).try { |fresh| undo.own(fresh) } }
         end
         old_bit
       end
+    end
+
+    private def set_bit_in_place(node : Node, handle : SlabHandle, offset : Int64, value : Int64) : Int64
+      byte = handle.ptr + (offset >> 3)
+      old = byte.value
+      _, old_bit = Data::Bitmap.set_bit(Bytes.new(byte, 1), offset & 7, value)
+      @undo.try { |undo| undo.steps << Undo::ByteStep.new(byte, old) unless old == byte.value || undo.own?(node) }
+      old_bit
     end
 
     def bit_count(segments : Path, start_byte : Int64 = 0_i64, end_byte : Int64 = -1_i64, now : Time = Time.utc) : Int64

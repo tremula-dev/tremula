@@ -68,13 +68,9 @@ module Tremula
     class ConsumerGroup
       getter name : String
       property last_delivered_id : StreamId
-      getter pending : Hash(StreamId, PendingEntry)
+      property pending : Hash(StreamId, PendingEntry)
 
       def initialize(@name : String, @last_delivered_id : StreamId = StreamId::MIN, @pending = Hash(StreamId, PendingEntry).new)
-      end
-
-      def dup : ConsumerGroup
-        ConsumerGroup.new(@name, @last_delivered_id, @pending.dup)
       end
     end
 
@@ -85,7 +81,7 @@ module Tremula
       getter last_id : StreamId
       property max_len : Int64?
       property max_age_ms : Int64?
-      property groups : Hash(String, ConsumerGroup)
+      getter groups : Hash(String, ConsumerGroup)
       # What the entries take.
       @approx_bytes : Int64
       # What an entry that a consumer hasn't acknowledged takes.
@@ -293,8 +289,12 @@ module Tremula
         group
       end
 
+      def group(name : String) : ConsumerGroup
+        @groups[name]? || raise ClientError.new("NOGROUP", "Consumer group '#{name}' does not exist")
+      end
+
       def read_group(group_name : String, consumer : String, count : Int32 = 10, now : Time = Time.utc) : Array(StreamEntry)
-        group = @groups[group_name]? || raise ClientError.new("NOGROUP", "Consumer group '#{group_name}' does not exist")
+        group = group(group_name)
         entries = after(group.last_delivered_id, count: count)
         entries.each do |entry|
           group.last_delivered_id = entry.id
@@ -304,7 +304,7 @@ module Tremula
       end
 
       def ack(group_name : String, ids : Array(StreamId)) : Int64
-        group = @groups[group_name]? || raise ClientError.new("NOGROUP", "Consumer group '#{group_name}' does not exist")
+        group = group(group_name)
         acked = 0_i64
         ids.each do |id|
           acked += 1 if group.pending.delete(id)
@@ -313,7 +313,7 @@ module Tremula
       end
 
       def pending_entries(group_name : String, consumer : String? = nil) : Array(PendingEntry)
-        group = @groups[group_name]? || raise ClientError.new("NOGROUP", "Consumer group '#{group_name}' does not exist")
+        group = group(group_name)
         if consumer
           group.pending.values.select { |p| p.consumer == consumer }
         else
