@@ -156,9 +156,10 @@ class SplitCluster < TestCluster
     split([@servers])
   end
 
-  # Says what is still going on if that takes too long.
+  # Also waits for nodes that still carry out what they have planned with an earlier manifest: without
+  # the object store, that can't end. Says what is still going on if it takes too long.
   def settle(timeout : Time::Span = 20.seconds) : Nil
-    super
+    eventually(timeout) { settled? && alive.all? { |server| idle?(node(server)) } && settled? }
   rescue ex
     alive.each { |server| STDERR.puts describe(node(server)) }
     raise ex
