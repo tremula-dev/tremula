@@ -231,7 +231,7 @@ describe "The identity of a request" do
       other.set("items.b.n", 1_i64)
       other.set("items.a.n", 1_i64)
       all.receive?(3.seconds).as(Fields)["path"].should eq "items.a.n"
-      2.times.map { own.receive?(3.seconds).as(Fields)["path"].as(String) }.to_a.sort!.should eq ["items.a.n", "items.b.n"]
+      Array.new(2) { own.receive?(3.seconds).as(Fields)["path"].as(String) }.sort!.should eq ["items.a.n", "items.b.n"]
     ensure
       cluster.close
     end

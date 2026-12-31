@@ -824,18 +824,16 @@ module Tremula
       private def act(what : String, &block : ->) : Nil
         @busy.set(true)
         Background.start do
-          begin
-            block.call
-            @failures = 0
-            @suspected_at = nil
-          rescue ex
-            @control.note(ex)
-            Log.warn { "#{what}: #{ex.message}" } if @failures == 0
-            @failures += 1
-            @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
-          ensure
-            @busy.set(false)
-          end
+          block.call
+          @failures = 0
+          @suspected_at = nil
+        rescue ex
+          @control.note(ex)
+          Log.warn { "#{what}: #{ex.message}" } if @failures == 0
+          @failures += 1
+          @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
+        ensure
+          @busy.set(false)
         end
       end
 

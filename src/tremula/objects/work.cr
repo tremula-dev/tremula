@@ -58,7 +58,8 @@ module Tremula
 
       # For converting a collection, without what is in the nodes below it.
       def pay_for(node : Node) : Nil
-        pay(case content = node.value
+        content = node.value
+        pay(case content
         when MapData, ListData                            then NODE * content.size
         when Data::BloomFilterData, Data::HyperLogLogData then content.approx_bytes // BYTES
         when Data::StreamData, Data::TimeSeriesData       then NODE * 4 * content.size + content.approx_bytes // BYTES

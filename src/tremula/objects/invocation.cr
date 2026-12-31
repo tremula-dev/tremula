@@ -52,7 +52,8 @@ module Tremula
       # Runs the block with the data as it was before the change that has to be judged.
       def before(& : -> Nil) : Nil
         raise ClientError.new("BADREQUEST", "Only check-change has something from before") unless @access.compare?
-        pay(@going_back ||= Work::UNDO * 2 * @shard.undo_weight)
+        weight = @going_back ||= Work::UNDO * 2 * @shard.undo_weight
+        pay(weight)
         @shard.as_before { yield }
       end
 
@@ -231,7 +232,7 @@ module Tremula
       end
 
       private def expiry(ttl_ms : Int64?) : Time?
-        return nil unless ttl_ms
+        return unless ttl_ms
         raise ClientError.new("BADREQUEST", "ttl-ms must be between 1 and #{Shard::MAX_TTL_MS}") unless 1 <= ttl_ms <= Shard::MAX_TTL_MS
         # Not everything that has to be the same on all nodes can hold nanoseconds.
         Time.unix_ms(@now.to_unix_ms + ttl_ms)

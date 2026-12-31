@@ -118,7 +118,8 @@ describe Backup do
       target, into = memory, memory
       target.formats = into.formats = 1..2
       info = Backup.new(target).create(ObjectStorage.new(cluster.store))
-      Backup.new(target).restore(info, older = memory).format.should eq 1
+      older = memory
+      Backup.new(target).restore(info, older).format.should eq 1
       older.formats = 1..1
       Tremula::Cluster::Control.latest(older).not_nil!.format.should eq 1
       Backup.new(target).restore(info, into, newest_format: true).format.should eq 2
