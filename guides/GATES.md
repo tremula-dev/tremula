@@ -336,8 +336,10 @@ Three nodes with 2 workers each and 64 clients on the same machine, seven interl
 | A line and its total, 2 lines | 72k/s | −8%, +9 µs | −9%, +18 µs |
 | `set` of an order with 2 lines | 67k/s | +3%, +10 µs | −25%, +25 µs |
 | `set` of the note, 100 lines | 86k/s | −3%, +3 µs | −7%, +7 µs |
-| A line and its total, 100 lines | 69k/s | −14%, +14 µs | −76%, +309 µs |
+| A line and its total, 100 lines (*) | 54k/s | −38%, +16 µs | −38%, +37 µs |
 | `set` of an order with 100 lines | 7.7k/s | +1%, +52 µs | −33%, +396 µs |
+
+(*) Measured later than the rest, in eleven rounds on a busier machine, so only its CPU time is comparable. When the gate still read all lines, it was +309 µs.
 
 Other programs were using the machine, so differences of about 10% mean nothing, and an idle machine is two to three times as fast.
 
