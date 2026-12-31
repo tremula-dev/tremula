@@ -419,6 +419,16 @@ With an identity, a request takes the longer way, and has a few more bytes.
 
 Components are compiled before they are used, not with the first call, and there is an instance for each worker by then. Instances are used again (except with `isolated`).
 
+How long the commands take, with three nodes on one machine, a local directory as the object store, and no other load (single measurements):
+
+| | 100 orders | 20,000 orders |
+| --- | --- | --- |
+| `attach` of the gate for orders with `mode=report` | 80 ms | 110 ms |
+| The same with `mode=enforce`, which checks all orders | 105 ms | 320 ms |
+| `detach` | 15 ms | 20 ms |
+
+About 10 ms of each is the start of the shell. With S3, each manifest takes longer.
+
 One node with `--write-consistency=eventual`, so that nothing waits for the object store, and `set` of the note, six interleaved rounds:
 
 | No gates | A gate that accepts everything | The gate for orders |
