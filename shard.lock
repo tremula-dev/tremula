@@ -102,7 +102,7 @@ shards:
 
   tremula:
     git: https://github.com/tremula-dev/tremula-crystal.git
-    version: 0.1.0+git.commit.fd3542c2e75ede9cb2ecd34f65668bad993bc4f2
+    version: 0.1.0+git.commit.f8a176a41c967109b2cefe27dc611200f3e16a8e
 
   vfs:
     git: https://github.com/virtual-io-cr/vfs.git
