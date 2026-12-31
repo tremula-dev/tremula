@@ -29,6 +29,8 @@ module Tremula
       getter name : String
       # Of the component and its settings.
       getter digest : String
+      @component_hash : String
+      @settings_hash : String?
       # What it can do.
       getter? methods : Bool
       getter? expires : Bool
@@ -41,6 +43,8 @@ module Tremula
 
       # Raises if this isn't a class.
       def initialize(@pattern : Pattern, component : Bytes, @limits : Limits = Limits.new, name : String? = nil, @settings : Bytes? = nil)
+        @component_hash = Digest::SHA256.hexdigest(component)
+        @settings_hash = @settings.try { |bytes| Digest::SHA256.hexdigest(bytes) }
         @digest = Digest::SHA256.hexdigest(&.update(component).update(@settings || Bytes.empty))[0, 12]
         @name = name || @digest
         @component = Awsm::Component.load(component)
@@ -60,6 +64,15 @@ module Tremula
 
       def gate? : Bool
         @checks || @authorizes
+      end
+
+      # As the other nodes know it.
+      def plugin(report : Bool = false) : Plugin
+        interfaces = {"object" => @methods, "expiry" => @expires, "change-gate" => @checks, "access-gate" => @authorizes}.select { |_, there| there }.keys
+        Plugin.new(
+          @pattern.text, @name, @component_hash, @settings_hash, interfaces, report,
+          @limits.instructions.to_i64, @limits.time.total_milliseconds.to_i64, @limits.isolated
+        )
       end
 
       def call(invocation : Invocation, method : String, arguments : Hash(String, Value)) : Value | Refusal
@@ -97,14 +110,14 @@ module Tremula
       end
     end
 
-    # The classes and gates that a node knows. All nodes of a cluster should know the same.
+    # The classes and gates that a node has. All nodes of a cluster should have the same.
     class Classes
       NONE = new
 
       getter all = Array(ObjectClass).new
       # In the order in which they are asked.
       getter gates = Array(Gate).new
-      # Gates that slots should no longer ask for, by pattern and name.
+      # What the cluster should no longer ask for, by pattern and name.
       getter dropped = Set({String, String}).new
       # Those that have something to do when parts of their objects expire.
       getter expiring = Array(ObjectClass).new
@@ -115,19 +128,38 @@ module Tremula
           raise ArgumentError.new("Objects can't be of two classes: #{other.pattern.text} and #{object_class.pattern.text}")
         end
         raise ArgumentError.new("#{object_class.name} is no gate, so it can't have mode=report") if report && !object_class.gate?
-        add_gate(PluginGate.new(object_class, report)) if object_class.gate?
+        check_name(object_class.pattern, object_class.name)
+        @gates << PluginGate.new(object_class, report) if object_class.gate?
         @all << object_class
         @expiring << object_class if object_class.expires?
       end
 
       # Lets only methods change the objects.
       def only_methods(pattern : Pattern) : Nil
-        add_gate(MethodsGate.new(pattern))
+        check_name(pattern, MethodsGate::NAME)
+        @gates << MethodsGate.new(pattern)
       end
 
-      private def add_gate(gate : Gate) : Nil
-        raise ArgumentError.new("There are two gates called #{gate.name} for #{gate.pattern.text}") if @gates.any?(&.key.==(gate.key))
-        @gates << gate
+      private def check_name(pattern : Pattern, name : String) : Nil
+        raise ArgumentError.new("There are two plugins called #{name} for #{pattern.text}") if plugins.any?(&.key.==({pattern.text, name}))
+      end
+
+      # What this node has, as the others know it.
+      def plugins : Array(Plugin)
+        @gates.map(&.plugin) + @all.reject(&.gate?).map(&.plugin)
+      end
+
+      # What the cluster knows once this node has joined: what it has takes the place of what had the same name.
+      def update(known : Array(Plugin)) : Array(Plugin)
+        result = known.reject { |plugin| @dropped.includes?(plugin.key) }
+        plugins.each do |plugin|
+          if index = result.index { |other| other.key == plugin.key }
+            result[index] = plugin
+          else
+            result << plugin
+          end
+        end
+        result
       end
 
       # Adds a class from `PATTERN=FILE`, which can be followed by `,settings=FILE`, `,mode=report`, and
@@ -146,11 +178,11 @@ module Tremula
         raise ArgumentError.new("Can't use #{name} for #{pattern}: #{ex.message}")
       end
 
-      # Lets slots forget about a gate, from `PATTERN=NAME`.
+      # Lets the cluster forget about a plugin, from `PATTERN=NAME`.
       def drop(spec : String) : Nil
         pattern, _, name = spec.partition('=')
         raise ArgumentError.new("Invalid gate #{spec.inspect} (expected PATTERN=NAME)") if pattern.empty? || name.empty?
-        raise ArgumentError.new("#{spec} can't be dropped while it is configured") if @gates.any?(&.key.==({pattern, name}))
+        raise ArgumentError.new("#{spec} can't be dropped while it is configured") if plugins.any?(&.key.==({pattern, name}))
         @dropped << {pattern, name}
       end
 
@@ -180,7 +212,7 @@ module Tremula
       end
 
       def empty? : Bool
-        @all.empty? && @gates.empty? && @dropped.empty?
+        @all.empty? && @gates.empty?
       end
     end
   end

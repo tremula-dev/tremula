@@ -44,11 +44,12 @@ module Tremula
         storage.formats = settings.formats
         loop do
           if manifest = latest(storage)
-            Storage::Format.check(manifest.format, settings.formats, "The cluster")
+            settings.check_format(manifest.format)
             storage.format = manifest.format
             return new(storage, manifest)
           end
-          storage.format = settings.formats.end
+          storage.format = settings.initial_format
+          settings.check_format(storage.format)
           first = Manifest.new(
             slots: Array.new(settings.slots) { Assignment.new },
             replication_factor: settings.replication_factor || 2,
@@ -93,6 +94,14 @@ module Tremula
       property council : Council?
       # Called whenever there is a new manifest.
       property on_install : Proc(Nil)?
+
+      # Called if this node can't go on, because there is something that it doesn't understand.
+      property on_unknown : Proc(Storage::FormatError, Nil)?
+
+      # Has to be called with errors that would otherwise only be logged.
+      def note(ex : Exception) : Nil
+        @on_unknown.try(&.call(ex)) if ex.is_a?(Storage::FormatError)
+      end
 
       # A node that hasn't looked for longer than this could try to create a manifest that has
       # been deleted long ago.
@@ -238,10 +247,13 @@ module Tremula
         4.times do |attempt|
           sleep (50 << attempt).milliseconds if failure
           begin
-            return true if @storage.create(name, bytes)
+            # Nodes that don't know the format any more shouldn't be able to read it.
+            return true if @storage.create(name, bytes, format: draft.format)
             # It may be the same one, from an attempt that seemed to fail, or from another node.
             existing = @storage.get?(name) || return false
             return Manifest.decode(existing).author == draft.author
+          rescue ex : Storage::FormatError
+            raise ex
           rescue ex
             failure = ex
           end

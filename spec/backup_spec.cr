@@ -112,13 +112,16 @@ describe Backup do
     end
   end
 
-  it "brings the data into the latest format" do
+  it "keeps the data in its format, or brings it into the latest one" do
     with_cluster(1) do |cluster|
       cluster.client(cluster.servers[0]).set("k", 1_i64, consistency: "durable")
       target, into = memory, memory
       target.formats = into.formats = 1..2
       info = Backup.new(target).create(ObjectStorage.new(cluster.store))
-      Backup.new(target).restore(info, into).format.should eq 2
+      Backup.new(target).restore(info, older = memory).format.should eq 1
+      older.formats = 1..1
+      Tremula::Cluster::Control.latest(older).not_nil!.format.should eq 1
+      Backup.new(target).restore(info, into, newest_format: true).format.should eq 2
       into.formats = 2..2
       Tremula::Cluster::Control.latest(into).not_nil!.format.should eq 2
       Tremula::Storage::SlotStore.new(into).recover((0...16).to_set).size.should eq 16

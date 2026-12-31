@@ -315,8 +315,10 @@ module Tremula
       # What a segment has, and where that begins.
       protected def self.decode_segment(bytes : Bytes) : {Array(SectionHeader), Int32}
         size = head_size(bytes)
-        raw = Wire::Codec.decode_value(bytes[4...size]).as(Array(Value))[0]
-        headers = raw.as(Array(Value)).map do |item|
+        head = Wire::Codec.decode_value(bytes[4...size]).as(Array(Value))
+        Format.limit!("A segment in the object store", head.size, 3)
+        headers = head[0].as(Array(Value)).map do |item|
+          Format.limit!("A segment in the object store", item.as(Array(Value)).size, 5)
           slot, term, base, first, last = item.as(Array(Value)).map(&.as(Int64))
           SectionHeader.new(slot.to_i32, term, base, first, last)
         end
@@ -452,9 +454,9 @@ module Tremula
           reader = Wire::SliceReader.new(bytes)
           r = pointerof(reader)
           initial = r.value.read_byte
-          unless (initial >> 5) == Wire::Codec::MAJOR_ARRAY && Wire::Codec.read_length_from(r, initial & 0x1f_u8) == 2
-            raise DamagedError.new("Invalid snapshot envelope in #{best.name}")
-          end
+          size = Wire::Codec.read_length_from(r, initial & 0x1f_u8) if (initial >> 5) == Wire::Codec::MAJOR_ARRAY
+          raise DamagedError.new("Invalid snapshot envelope in #{best.name}") unless size && size >= 2
+          Format.limit!(best.name, size, 2)
           r.value.reserve(2)
           r.value.unreserve(1)
           last_term = Wire::Codec.read_value_from(r, Wire::Codec::MAX_DEPTH).as(Int64)

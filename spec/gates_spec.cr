@@ -694,7 +694,7 @@ describe "Gates" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
       copy.write("set", "orders.1.x", 1_i64)
-      copy.last_seq.should eq 2
+      copy.last_seq.should eq 1
       copy.check_copies
 
       # It has the data, and can become the primary, but can't be sure about anything.
@@ -728,15 +728,39 @@ describe "Gates" do
       SlotCopy.new(Objects::Classes::NONE).lead(3, from: reporting).write("set", "orders.1.x", 3_i64)
     end
 
-    it "only register once" do
-      copy = SlotCopy.new(classes(Watcher.new("orders.*"), Watcher.new("orders.*", "second"))).lead
-      copy.sweep.should be_false
-      copy.last_seq.should eq 1
-      3.times { copy.sweep }
-      copy.write("set", "a", 1_i64)
-      copy.last_seq.should eq 2
-      copy.check_copies
-      SlotCopy.new(classes(Watcher.new("orders.*", "second"), Watcher.new("orders.*"))).lead(2, from: copy).tap(&.sweep).last_seq.should eq 2
+    it "are the same for the cluster, whoever has them" do
+      first = classes(Watcher.new("orders.*"), Watcher.new("orders.*", "second"))
+      known = first.update(Array(Objects::Plugin).new)
+      known.map(&.key).should eq [{"orders.*", "watcher"}, {"orders.*", "second"}]
+      # Others with the same change nothing, in any order, and what differs takes the place of what was there.
+      classes(Watcher.new("orders.*", "second"), Watcher.new("orders.*")).update(known).should eq known
+      Objects::Classes::NONE.update(known).should eq known
+      changed = classes(Watcher.new("orders.*", "second", report: true)).update(known)
+      changed.map(&.report).should eq [false, true]
+      changed.map { |plugin| Objects::Plugin.from_value(plugin.to_value) }.should eq changed
+      # Nothing about them is written to the log.
+      SlotCopy.new(first).lead.tap { |copy| 3.times { copy.sweep } }.last_seq.should eq 0
+    end
+
+    it "say what exactly is attached" do
+      all = keeper("rules")
+      plugin = all.plugins[0]
+      plugin.component.not_nil!.should match /\A[0-9a-f]{64}\z/
+      plugin.settings.not_nil!.should match /\A[0-9a-f]{64}\z/
+      plugin.checks?.should be_true
+      keeper("accept").plugins[0].component.should eq plugin.component
+      keeper("accept").plugins[0].settings.should_not eq plugin.settings
+      methods = classes(Objects::MethodsGate.new(Objects::Pattern.new("orders.*"))).plugins[0]
+      {methods.component, methods.settings, methods.required?}.should eq({nil, nil, true})
+    end
+
+    it "can't be read if there is anything new about them" do
+      value = keeper("rules").plugins[0].to_value.as(Hash(String, Tremula::Value))
+      {
+        value.merge(SlotCopy.map(network: true)) => "network",
+        value.merge(SlotCopy.map(mode: "shadow")) => "shadow",
+        value.merge(Hash(String, Tremula::Value){"interfaces" => ["change-gate".as(Tremula::Value), "audit".as(Tremula::Value)]}) => "audit",
+      }.each { |raw, name| expect_raises(Tremula::Storage::FormatError, name) { Objects::Plugin.from_value(raw) } }
     end
   end
 
@@ -894,7 +918,7 @@ describe "Gates" do
         "a b=#{probe}"                       => "is not a pattern",
       }.each { |spec, message| expect_raises(ArgumentError, message) { classes.add(spec, LIMITS) } }
       classes.add("a.*=#{gate},#{settings}", LIMITS)
-      expect_raises(ArgumentError, "two gates called gatekeeper") { classes.add("a.*=#{gate},#{settings}", LIMITS) }
+      expect_raises(ArgumentError, "two plugins called gatekeeper") { classes.add("a.*=#{gate},#{settings}", LIMITS) }
       classes.add("a.*=#{gate},#{settings},name=again", LIMITS)
       expect_raises(ArgumentError, "can't be dropped") { classes.drop("a.*=again") }
       config = Tremula::Config.new

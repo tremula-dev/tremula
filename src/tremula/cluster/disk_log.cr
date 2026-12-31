@@ -5,6 +5,7 @@ require "file_utils"
 require "log"
 require "tremula/errors"
 require "../storage/directory"
+require "../storage/envelope"
 require "./slot_log"
 
 module Tremula
@@ -24,6 +25,7 @@ module Tremula
       class Error < Tremula::Error
       end
 
+      # How a file starts. The first format has no number there.
       FORMAT    = "tremula-journal"
       LOCK_NAME = "lock"
       # From this size on, a new file is started.
@@ -97,7 +99,8 @@ module Tremula
 
       # `cluster` is what the nodes of the cluster have in common. With `sync`, `sync` has to be
       # called for writes to be safe if the whole machine fails.
-      def initialize(@directory : String, cluster : String, @sync : Bool = false)
+      # `format` is that of the cluster, and `formats` are those that this version knows (`Storage::Format`).
+      def initialize(@directory : String, cluster : String, @sync : Bool = false, @format : Int32 = Storage::Format::OLDEST, @formats : Range(Int32, Int32) = Storage::Format::ALL)
         @cluster = Digest::SHA256.hexdigest("journal of #{cluster}")[0, 16]
         @lock = begin
           Storage.make_directory(@directory, 0o700)
@@ -148,13 +151,30 @@ module Tremula
         end
       end
 
+      # Uses another format from now on. That needs a new file, because a file has only one.
+      def format=(format : Int32) : Nil
+        return if format == @format
+        write_out
+        @writing.synchronize do
+          @format = format
+          return if @closed || @file.nil? || !@healthy
+          begin
+            open_file
+          rescue ex : IO::Error
+            fail(ex)
+          end
+        end
+      end
+
       private def open_file : Nil
         previous = @file
         next_number = Math.max(@number, names.last?.try(&.to_i64(strict: false)) || 0_i64) + 1
         path = File.join(@directory, "#{next_number.to_s.rjust(12, '0')}.log")
         file = File.open(path, "w", 0o600)
         header = IO::Memory.new
-        header << FORMAT << ' ' << @cluster << ' ' << @node << '\n'
+        header << FORMAT
+        header << '-' << @format if @format > 1
+        header << ' ' << @cluster << ' ' << @node << '\n'
         begin
           file.sync = true
           file.write(header.to_slice)
@@ -453,9 +473,9 @@ module Tremula
         # The process ended when it had just created the file.
         return unless line.ends_with?('\n')
         fields = line.chomp.split(' ', 3)
-        unless fields.size == 3 && fields[0] == FORMAT
-          raise Error.new("#{File.join(@directory, name)} isn't a journal")
-        end
+        format = fields[0] == FORMAT ? 1 : fields[0].lchop?("#{FORMAT}-").try(&.to_i?)
+        raise Error.new("#{File.join(@directory, name)} isn't a journal") unless fields.size == 3 && format
+        Storage::Format.check(format, @formats, "The journal #{File.join(@directory, name)}") if format > @formats.end
         unless fields[1] == @cluster
           raise Error.new("The journal in #{@directory} belongs to another cluster. Its writes would be lost here. Use another directory, or delete this one if they don't matter")
         end
@@ -539,8 +559,9 @@ module Tremula
             break damaged(path, file) if size < 5 || size > MAX_RECORD_BYTES || size > file.size - file.pos
             content = Bytes.new(size)
             file.read_fully(content)
-            kind = Kind.from_value?(content[0])
-            break damaged(path, file) if kind.nil? || Digest::CRC32.checksum(content) != checksum
+            break damaged(path, file) if Digest::CRC32.checksum(content) != checksum
+            # It is just as it was written, so it isn't damaged.
+            kind = Kind.from_value?(content[0]) || raise Storage::FormatError.new("The journal #{path} has a kind of record that this version doesn't know (#{content[0]}). Use a newer version of Tremula")
             io = IO::Memory.new(content[1..], writable: false)
             yield kind, io.read_bytes(Int32, IO::ByteFormat::LittleEndian), io
           end

@@ -102,7 +102,7 @@ module Tremula
       # Making these twice isn't the same as making them once.
       COUNTING = Set{"incr", "decr", "incr_float", "toggle", "list.push", "stream.add", "zset.incr", Objects::APPLY}
       # These are about a moment that is over.
-      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release", Objects::GUARD, Objects::GATES}
+      PASSING = Set{"sweep", "touch", "lease.acquire", "lease.renew", "lease.release", Objects::GUARD}
 
       # Whether all of a write could be made up for.
       getter? complete = true
@@ -344,7 +344,7 @@ module Tremula
           operations.each do |operation|
             case operation.op
             when Objects::APPLY then Objects.replaced_by(operation) { |path| result << path }
-            when Objects::GUARD, Objects::GATES, "sweep"
+            when Objects::GUARD, "sweep"
             else
               result << (operation.path || ".") unless Salvage::ADDING.includes?(operation.op)
             end

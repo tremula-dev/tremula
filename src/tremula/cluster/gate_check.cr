@@ -51,6 +51,7 @@ module Tremula
         only = slot_of(path)
         total = Hash(String, Value){"checked" => 0_i64, "refused" => 0_i64, "failed" => 0_i64, "problems" => Array(Value).new.as(Value)}
         problems = total["problems"].as(Array(Value))
+        return total if @manifest.plugins.empty?
         (only ? [@slots[only]] : @slots).each do |slot|
           after : String? = nil
           loop do

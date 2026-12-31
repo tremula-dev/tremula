@@ -39,7 +39,9 @@ describe "Upgrading a cluster" do
         count.call(fresh)
         next if cluster.alive.none? { |server| server.cluster.not_nil!.manifest.nodes.each_value.any?(&.formats.==(1..1)) }
         # There is still a node that would not understand it.
-        cluster.client(fresh).cluster_upgrade["format"].should eq 1
+        result = cluster.client(fresh).cluster_upgrade
+        result["format"].should eq 1
+        result["waiting_for"].as(Array(Tremula::Value)).size.should be > 0
       end
       new_formats(cluster, seen).should eq Set{1}
 
@@ -51,7 +53,7 @@ describe "Upgrading a cluster" do
       old.close
       cluster.settle
 
-      cluster.client(cluster.alive.first).cluster_upgrade["format"].should eq 2
+      cluster.client(cluster.alive.first).cluster_upgrade.should eq({"format" => 2})
       eventually { cluster.alive.all? { |server| cluster.node(server).manifest.format == 2 } }
       sleep 100.milliseconds
       new_formats(cluster, seen)
@@ -78,7 +80,7 @@ describe "Upgrading a cluster" do
   it "tells which version each node is" do
     with_cluster(2) do |cluster|
       topology = cluster.client(cluster.servers[0]).cluster_topology
-      topology["format"].should eq Tremula::Storage::Format::CURRENT
+      topology["format"].should eq Tremula::Storage::Format::INITIAL
       topology["nodes"].as(Hash(String, Tremula::Value)).each_value do |node|
         node.as(Hash(String, Tremula::Value))["version"].should eq Tremula::VERSION
       end

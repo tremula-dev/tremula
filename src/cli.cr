@@ -451,6 +451,8 @@ Signal::HUP.trap { spawn { server.secrets.try(&.reload(server, force: true)) } }
 Tremula::ProcessMemory.pace_collections
 begin
   server.start
+rescue ex : Tremula::Storage::FormatError
+  abort "tremula: #{ex.message}"
 rescue ex : Tremula::Error
   # It may have been stopped before it had joined the cluster.
   raise ex unless stopping.get
@@ -458,6 +460,8 @@ end
 # The accept loop ends before the server has left the cluster.
 if stopping.get
   stopped.receive?
+elsif failure = server.failure
+  abort "tremula: #{failure.message}"
 else
   Log.error { "Server stopped unexpectedly" }
   exit 1

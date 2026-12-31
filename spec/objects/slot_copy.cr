@@ -37,6 +37,7 @@ class SlotCopy
     dispatcher = Tremula::Commands::Dispatcher.new(@engine, @broker)
     @slot = Tremula::Cluster::Slot.new(@engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
     @slot.classes = classes
+    self.plugins = classes.plugins
     @slot.on_lost = ->(writes : Tremula::Cluster::LostWrites) { @lost << writes; nil }
   end
 
@@ -47,8 +48,19 @@ class SlotCopy
       @slot.log.last_seq
     end
     @slot.replicas(Array(String).new, Array(String).new)
-    from.try { |copy| @now = copy.now }
+    if from
+      @now = from.now
+      # What a node does when it joins a cluster.
+      self.plugins = @slot.classes.update(from.plugins)
+    end
     self
+  end
+
+  getter plugins = Array(Tremula::Objects::Plugin).new
+
+  # What the manifest of the cluster has.
+  def plugins=(@plugins : Array(Tremula::Objects::Plugin)) : Array(Tremula::Objects::Plugin)
+    @slot.plugins = @plugins
   end
 
   def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, admin = false) : Tremula::Commands::Response

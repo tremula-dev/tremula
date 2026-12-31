@@ -67,6 +67,21 @@ module Tremula
 
       def initialize
       end
+
+      # What a new cluster uses. As long as nothing else is needed, older versions can use it as well.
+      def initial_format : Int32
+        (@classes.empty? ? Storage::Format::INITIAL : Storage::Format::PLUGINS).clamp(@formats)
+      end
+
+      # Raises unless this node can take part in a cluster that uses `format`.
+      def check_format(format : Int32) : Nil
+        Storage::Format.check(format, @formats, "The cluster")
+        return if @classes.empty? || format >= Storage::Format::PLUGINS
+        raise Storage::FormatError.new(
+          "Objects and gates (--object-class, --methods-only) need format #{Storage::Format::PLUGINS}, but the cluster uses format #{format}, which older versions know as well. " \
+          "Once all nodes have this version, run `upgrade` in `tremula shell`, and then start this node again"
+        )
+      end
     end
   end
 end

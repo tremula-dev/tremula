@@ -152,7 +152,15 @@ module Tremula
       @metrics = MetricsCollector.new
       @dispatcher = Commands::Dispatcher.new(@engine, broker)
       @cluster = yield broker
+      @cluster.try(&.on_give_up = ->(ex : Storage::FormatError) do
+        @failure = ex
+        # This is called by a part of what is going to be stopped.
+        Cluster::Background.start("tremula stop") { abort }
+      end)
     end
+
+    # Why it has stopped by itself.
+    getter failure : Storage::FormatError?
 
     # The port this listens on, or nil for a Unix socket.
     def port : Int32?

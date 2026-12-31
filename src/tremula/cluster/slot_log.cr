@@ -1,5 +1,6 @@
 require "tremula/types"
 require "tremula/cluster/write_id"
+require "../storage/envelope"
 
 module Tremula
   module Cluster
@@ -21,6 +22,7 @@ module Tremula
 
       def self.from_value(seq : Int64, value : Value) : Entry
         term, time, payload = fields = value.as(Array(Value))
+        Storage::Format.limit!("Write #{seq}", fields.size, 4)
         new(seq, term.as(Int64), time.as(Time), payload.as(Bytes), fields[3]?.try { |id| WriteId.from_value(id) })
       end
     end
