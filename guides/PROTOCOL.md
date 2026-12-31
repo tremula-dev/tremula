@@ -469,9 +469,9 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 | `dbsize` | - | - | - | int: number of root keys |
 | `flush` | - | - | - | true. Removes everything |
 | `gate.check` | optional | - | `examples` int, `slot` int, `after` text, `plugins` array, `term` int, `since` int | `{checked, refused, failed, problems}`. Asks the gates whether they would accept the objects at or below the path as they are, and changes nothing. `problems` describes up to `examples` of them, by default 20, as `{path, gate, code, problem}`. All but `examples` are for nodes among each other. See [Gates](GATES.md) |
-| `plugin.put` | - | bytes or text | - | `{digest, bytes}`. Stores a component or settings, at most 16 MiB |
-| `plugin.attach` | - | - | `pattern` text, `name` text (both required), `component` text, `settings` text, `mode` text, `instructions` int, `isolated` bool, `former` bool, `force` bool | `{digest, changed, unconfirmed}`, and `before` and `late` if there was something to check. What isn't given stays as it is, and `former` takes the version before the last change. See [Gates](GATES.md#attaching-one) |
-| `plugin.detach` | - | - | `pattern` text, `name` text (both required) | `{changed, unconfirmed}` |
+| `plugin.put` | - | any | - | `{digest, bytes}`. Stores a component or settings: bytes or text, at most 16 MiB |
+| `plugin.attach` | - | - | `pattern` text (required), `name` text (required), `component` text, `settings` text, `mode` text, `instructions` int, `isolated` bool, `former` bool, `force` bool | `{digest, changed, unconfirmed}`, and `before` and `late` if there was something to check. What isn't given stays as it is, and `former` takes the version before the last change. See [Gates](GATES.md#attaching-one) |
+| `plugin.detach` | - | - | `pattern` text (required), `name` text (required) | `{changed, unconfirmed}` |
 | `plugin.list` | - | - | - | `{plugins, stored, pending}`. The last one is only there during a change |
 | `plugin.prune` | - | - | - | `{deleted}`: the hashes of what was neither attached, nor a former version, nor pending |
 | `save` | - | - | `all` bool | int: slots saved. Writes complete copies of the slots that have changed to the object store. This happens by itself from time to time. With `all`, it writes or checks all of them, and replaces what is damaged there |
