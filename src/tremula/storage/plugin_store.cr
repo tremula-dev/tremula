@@ -30,13 +30,22 @@ module Tremula
       end
 
       # Returns the name. That is `known`, which is written again if it is missing or damaged. Otherwise, it is one that is there
-      # already, or a new one, but none of `leaving`, which are about to be deleted.
+      # already, or a new one, but none of `leaving`, which are about to be deleted, and none that has just been deleted.
       def put(bytes : Bytes, known : String? = nil, leaving : Array(String)? = nil) : String
         raise ArgumentError.new("Components and settings can have at most #{MAX_BYTES} bytes, not #{bytes.size}") if bytes.size > MAX_BYTES
         digest = PluginStore.digest(bytes)
-        name = known || find(digest, leaving) || "#{digest}-#{Random::Secure.hex(8)}"
+        name = known || find(digest, leaving).try { |found| found if there?(found) } || "#{digest}-#{Random::Secure.hex(8)}"
         write(name, bytes)
         name
+      end
+
+      private def there?(name : String) : Bool
+        get(name)
+        true
+      rescue DamagedError
+        true
+      rescue MissingError
+        false
       end
 
       # Writes it unless it is there, and unharmed.

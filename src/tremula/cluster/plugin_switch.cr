@@ -45,7 +45,9 @@ module Tremula
         bytes = value.as?(Bytes) || value.as?(String).try(&.to_slice) || raise ClientError.new("BADREQUEST", "plugin.put needs bytes or text")
         digest = Storage::PluginStore.digest(bytes)
         manifest = refresh_manifest
-        @plugin_store.put(bytes, manifest.uploads[digest]?, manifest.cleanup.try(&.blobs))
+        # What only a pending change refers to may have been deleted before that began, so its name can't be used again.
+        known = manifest.uploads[digest]? if (manifest.plugins + manifest.former).any?(&.blobs.includes?(digest))
+        @plugin_store.put(bytes, known, manifest.cleanup.try(&.blobs))
         Hash(String, Value){"digest" => digest, "bytes" => bytes.size.to_i64}
       rescue ex : ArgumentError
         raise ClientError.new("TOOBIG", ex.message || "")

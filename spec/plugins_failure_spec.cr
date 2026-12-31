@@ -40,6 +40,12 @@ private def expect_all_there(cluster : TestCluster) : Nil
   (uploads.values - stored(cluster)).should be_empty
 end
 
+private def manifests_since(cluster : TestCluster, epoch : Int64) : Array(Tremula::Cluster::Manifest)
+  (epoch..cluster.manifest.epoch).compact_map do |number|
+    Storage::ObjectStorage.new(cluster.store).get?(Tremula::Cluster::Control.name(number)).try { |bytes| Tremula::Cluster::Manifest.decode(bytes) }
+  end
+end
+
 # Calls the block once a component is about to be read.
 private class SlowReader < FaultyStore
   def initialize(store : ObjectStore, &@before : String -> Nil)
@@ -191,17 +197,53 @@ describe "Plugins when something goes wrong" do
     end
   end
 
+  it "never get a name again that was deleted while somebody began to use it" do
+    with_nodes(2) do |cluster, client|
+      first, second = cluster.servers
+      other = cluster.client(second)
+      keeper, settings = client.plugin_put(KEEPER), client.plugin_put(NAME)
+      names = stored(cluster)
+      begun = false
+      # The attach knows the names, but nobody else knows about it, yet.
+      cluster.stores[first].before_create = ->(path : String) do
+        if path.starts_with?("manifest/") && !begun
+          begun = true
+          other.plugin_prune
+          cluster.stores.each_value(&.unreadable = "plugins/")
+        end
+        nil
+      end
+      cluster.node(first).on_switch = ->(phase : String) do
+        if phase == "pending"
+          cluster.stores.each_value(&.unreadable = nil)
+          other.plugin_put(KEEPER)
+          other.plugin_put(NAME)
+        end
+        nil
+      end
+      code { client.plugin_attach("users.*", "names", keeper, settings) }.should_not be_nil
+      begun.should be_true
+      (stored(cluster) & names).should be_empty
+      cluster.node(first).on_switch = nil
+      client.plugin_attach("users.*", "names", keeper, settings)["unconfirmed"].should eq [] of String
+      # A request of the first cleanup arrives late.
+      Storage::PluginStore.new(Storage::ObjectStorage.new(cluster.store)).delete(names)
+      expect_all_there(cluster)
+    end
+  end
+
   it "are only confirmed by nodes that were asked, also if a request is repeated" do
     with_nodes(3) do |cluster, client|
-      first, _, third = cluster.servers
+      first, second, third = cluster.servers
       keeper, settings = client.plugin_put(KEEPER), client.plugin_put(NAME)
       client.plugin_attach("users.*", "names", keeper, settings)
-      epoch = cluster.manifest.epoch
-      cluster.link(first, third).set(:dropping, replies_only: true)
+      epoch, id = cluster.manifest.epoch, cluster.node(third).id
+      # Otherwise, the second one would ask on behalf of the first.
+      {first, second}.each { |server| cluster.link(server, third).set(:dropping, replies_only: true) }
       answer = client.plugin_attach("users.*", "names", keeper, settings).as(Fields)
       {answer["changed"], answer["unconfirmed"]}.should eq({false, [] of String})
-      # It can't answer, so all that helps is that it was suspended meanwhile. Nothing else changes the manifest.
-      cluster.manifest.epoch.should be > epoch
+      # It can't answer, so all that helps is that it was suspended.
+      manifests_since(cluster, epoch).any?(&.nodes[id].suspended).should be_true
     end
   end
 
@@ -237,9 +279,11 @@ describe "Plugins when something goes wrong" do
       # Each object takes all of these.
       result = client.plugin_attach("users.*", "hog", client.plugin_put(KEEPER), client.plugin_put("hog".to_slice), instructions: 400_000_000_i64, force: true)
       {result["before"].as(Fields)["checked"], result["before"].as(Fields)["failed"]}.should eq({120, 120})
-      # Nobody was taken for dead: these are only the two for the change, and one for what each node has ready.
-      (cluster.manifest.epoch - epoch).should be <= 4
-      cluster.manifest.nodes.values.none?(&.suspended).should be_true
+      # Nobody was taken for dead in the meantime. A copy may have been too slow for a moment, though.
+      manifests = manifests_since(cluster, epoch)
+      manifests.size.should be >= 3
+      manifests.flat_map(&.nodes.values).none?(&.suspended).should be_true
+      manifests.map(&.slots.map(&.primary)).uniq!.size.should eq 1
     end
   end
 

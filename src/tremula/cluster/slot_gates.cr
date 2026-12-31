@@ -748,7 +748,8 @@ module Tremula
         work, done, started = 0_i64, 0, Time.instant
         yielded = started
         names.each do |name|
-          break if done >= max || work >= CHECK_WORK || started.elapsed >= CHECK_TIME
+          # There is always at least one, or else this would look like the end.
+          break if done > 0 && (done >= max || work >= CHECK_WORK || started.elapsed >= CHECK_TIME)
           done += 1
           object, group = found[name]
           synchronize do
