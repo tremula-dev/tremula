@@ -41,8 +41,16 @@ class RandomWrites
     Tremula::ValueHelpers.coerce(value)
   end
 
+  # Some are equal without being the same.
   private def member : Tremula::Value
-    @random.next_bool ? "m#{@random.rand(6)}" : @random.rand(6).to_i64
+    number = @random.rand(6)
+    case @random.rand(8)
+    when 0..3 then "m#{number}"
+    when 4    then number.to_i64
+    when 5    then number.to_f64
+    when 6    then any([@random.next_bool ? number.to_i64 : number.to_f64])
+    else           any(@random.next_bool ? {"a" => number, "b" => 1} : {"b" => 1.0, "a" => number})
+    end
   end
 
   # `fence` and `id` are for operations that continue something.

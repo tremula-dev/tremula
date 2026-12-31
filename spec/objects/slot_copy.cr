@@ -1,4 +1,5 @@
 require "../../src/tremula-server"
+require "./exact"
 
 # A copy of the only slot of an engine, without a node around it.
 class SlotCopy
@@ -129,7 +130,23 @@ class SlotCopy
   # moves the clock, too.
   def state : Tremula::Value
     version, _, tree = @slot.shard.dump.as(Array(Tremula::Value))
-    [version, tree] of Tremula::Value
+    [version, Exact.of(tree)] of Tremula::Value
+  end
+
+  # The members of all sets, which clients see in their order.
+  private def in_order(slot : Tremula::Cluster::Slot) : Hash(String, String)
+    found = Hash(String, String).new
+    tree = slot.shard.dump.as(Array(Tremula::Value))[2]
+    find_sets(tree, "", found)
+    found
+  end
+
+  private def find_sets(value : Tremula::Value, path : String, found : Hash(String, String)) : Nil
+    case value
+    when Set(Tremula::Value)          then found[path] = String.build { |io| value.each { |member| member.inspect(io); io << ',' } }
+    when Array(Tremula::Value)        then value.each_with_index { |item, i| find_sets(item, "#{path}.#{i}", found) }
+    when Hash(String, Tremula::Value) then value.each { |key, item| find_sets(item, "#{path}.#{key}", found) }
+    end
   end
 
   def last_seq : Int64
@@ -141,6 +158,7 @@ class SlotCopy
     replica = SlotCopy.new(Classes::NONE)
     @slot.log.after(0_i64).not_nil!.each { |entry| replica.slot.repeat(entry) }
     replica.state.should eq state
+    in_order(replica.slot).should eq in_order(@slot)
     replica.slot.shard.used_bytes.should eq @slot.shard.used_bytes
 
     loaded, streamed = SlotCopy.new(@slot.classes), SlotCopy.new(@slot.classes)
@@ -151,7 +169,8 @@ class SlotCopy
     io.to_slice.should eq Tremula::Wire::Codec.encode_value(whole)
     streamed.slot.load_cbor(io.to_slice) { Array(String).new }
     {loaded, streamed}.each do |copy|
-      copy.slot.dump[0].should eq whole
+      Exact.of(copy.slot.dump[0]).should eq Exact.of(whole)
+      in_order(copy.slot).should eq in_order(@slot)
       copy.slot.shard.used_bytes.should eq @slot.shard.used_bytes
     end
   end

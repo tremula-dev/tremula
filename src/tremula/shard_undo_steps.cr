@@ -245,7 +245,7 @@ module Tremula
         undo.steps << Undo::ContentStep.new(node, owned: false)
         node.value = set = copy
       end
-      added = members.select { |member| set.add?(member) }
+      added = members.select { |member| set.@hash.tremula_add?(member, nil) }
       undo.steps << Undo::AddedStep.new(set, added) if undo && !added.empty?
       added
     end
@@ -256,14 +256,14 @@ module Tremula
       hash = set.@hash
       undo.leave_gaps(hash)
       removed = Array(Undo::Placed).new
-      gone = members.select do |member|
-        place = hash.tremula_place?(member) || next false
+      members.each do |member|
+        place = hash.tremula_place?(member) || next
+        # What has to go back is what was there: 1, even if the request says 1.0.
+        removed << Undo::Placed.new(place, hash.tremula_key_at(place))
         hash.delete(member)
-        removed << Undo::Placed.new(place, member)
-        true
       end
       undo.steps << Undo::RemovedStep.new(set, removed) unless removed.empty?
-      gone
+      removed.map(&.member.as(Value))
     end
 
     # Returns how many weren't there, as far as a Bloom filter can tell.

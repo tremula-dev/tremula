@@ -1,5 +1,6 @@
 require "sorted-set"
 require "tremula/types"
+require "../keep_order"
 
 module Tremula
   module Data
@@ -50,6 +51,8 @@ module Tremula
         if a.is_a?(String) && b.is_a?(String)
           return a <=> b
         end
+        # The text of a time has no fractions of a second.
+        return a <=> b if a.is_a?(Time) && b.is_a?(Time)
         cmp = a.to_s <=> b.to_s
         return cmp if cmp != 0
         Item.type_rank(a) <=> Item.type_rank(b)
@@ -74,14 +77,24 @@ module Tremula
         @set.empty?
       end
 
+      # The member as it is stored. 1 and 1.0 are the same member, and so are maps in any order, but their texts
+      # differ, by which members with the same score are ordered. So nothing but this may be looked for there.
+      def stored(member : Value) : Value
+        # These are only equal if they are the same.
+        return member if member.is_a?((String | Bytes | Bool)?)
+        @set.@scores.tremula_stored(member)
+      end
+
       # Adds or updates a member's score. Returns true if the member was newly added.
       def add(member : Value, score : Float64) : Bool
+        member = stored(member)
         added = @set.add(member, score)
         @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member) if added
         added
       end
 
       def remove(member : Value) : Bool
+        member = stored(member)
         if @set.remove(member)
           @approx_bytes = Math.max(96_i64, @approx_bytes - (MEMBER_BYTES + ValueHelpers.estimate_bytes(member)))
           true
@@ -95,6 +108,7 @@ module Tremula
       end
 
       def incr_by(member : Value, delta : Float64) : Float64
+        member = stored(member)
         existed = @set.includes?(member)
         new_score = @set.incr_by(member, delta)
         @approx_bytes += MEMBER_BYTES + ValueHelpers.estimate_bytes(member) unless existed
@@ -102,7 +116,7 @@ module Tremula
       end
 
       def rank(member : Value, reverse : Bool = false) : Int64?
-        @set.rank(member, reverse: reverse).try(&.to_i64)
+        @set.rank(stored(member), reverse: reverse).try(&.to_i64)
       end
 
       def range(start_idx : Int64 = 0_i64, stop_idx : Int64 = -1_i64, reverse : Bool = false) : Array(Item)

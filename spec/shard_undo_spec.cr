@@ -1,4 +1,5 @@
 require "spec"
+require "./objects/exact"
 require "./objects/random_writes"
 
 private alias Request = Tremula::Wire::Request
@@ -27,12 +28,12 @@ private class Tree
   private def in_order(value : Tremula::Value) : Tremula::Value
     items = Array(Tremula::Value).new
     case value
-    when Set(Tremula::Value)   then value.each { |item| items << item }
+    when Set(Tremula::Value)   then value.each { |item| items << Exact.of(item) }
     when Array(Tremula::Value) then value.each { |item| items << in_order(item) }
     when Hash(String, Tremula::Value)
       return value.transform_values { |item| in_order(item) } if value.size > 2
       value.each { |key, item| items << key << in_order(item) }
-    else return value
+    else return Exact.of(value)
     end
     items
   end
@@ -90,7 +91,7 @@ private def any_write(name : String, random : Random, size : Int32) : Request
   case op = COLLECTIONS[name].sample(random)
   when "list.push"                                              then Request.new(op, path, values(0..random.rand(3), &.to_i64), options(left: random.next_bool))
   when "list.pop"                                               then Request.new(op, path, nil, options(left: random.next_bool))
-  when "set.add", "set.rem", "bloom.add", "hll.add", "zset.rem" then Request.new(op, path, values(0..random.rand(3)) { |i| number + i })
+  when "set.add", "set.rem", "bloom.add", "hll.add", "zset.rem" then Request.new(op, path, values(0..random.rand(3)) { |i| random.next_bool ? number + i : (number + i).to_f64 })
   when "zset.add"                                               then Request.new(op, path, values(0..random.rand(3)) { |i| [(number + i).as(Tremula::Value), 1_i64.as(Tremula::Value)] })
   when "zset.incr"                                              then Request.new(op, path, number, options(delta: 3.0))
   when "zset.pop_min"                                           then Request.new(op, path)
