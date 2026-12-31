@@ -4,6 +4,7 @@ require "tremula/wire/codec"
 require "tremula/version"
 require "tremula/cluster/node_info"
 require "../storage/envelope"
+require "../objects/plugin"
 
 module Tremula
   module Cluster
@@ -120,6 +121,8 @@ module Tremula
       getter indexes : Array(IndexDefinition)
       # What nodes store and tell each other has to be possible with this format. See `Storage::Format`.
       property format : Int32
+      # What decides about objects, and what they can do. In the order in which gates are asked.
+      property plugins : Array(Objects::Plugin)
 
       def initialize(
         @slots : Array(Assignment),
@@ -135,6 +138,7 @@ module Tremula
         @failover_ms : Int64 = DEFAULT_FAILOVER_MS,
         @proposer = "",
         @format : Int32 = Storage::Format::CURRENT,
+        @plugins = Array(Objects::Plugin).new,
       )
       end
 
@@ -150,7 +154,7 @@ module Tremula
       def copy : Manifest
         Manifest.new(
           @slots.map(&.dup), @replication_factor, @default_depth, @lease_ttl_ms, @rules.dup, @secret,
-          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format
+          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format, @plugins.dup
         )
       end
 
@@ -168,7 +172,7 @@ module Tremula
         @nodes.each { |id, node| nodes[id] = node.to_value }
         rules = Hash(String, Value).new
         @rules.each { |prefix, depth| rules[prefix] = depth.to_i64 }
-        Wire::Codec.encode_value(Hash(String, Value){
+        map = Hash(String, Value){
           "format"             => @format.to_i64,
           "epoch"              => @epoch,
           "author"             => @author,
@@ -184,8 +188,21 @@ module Tremula
           "slots"              => @slots.map do |slot|
             ([slot.term, slot.primary, texts(slot.in_sync), texts(slot.learners), slot.from_storage?, texts(slot.backups), slot.alone_since, slot.holders.map { |id| slot.held_since(id).as(Value) }, slot.backed_since] of Value).as(Value)
           end,
-        })
+        }
+        if @format >= Storage::Format::PLUGINS
+          map["plugins"] = @plugins.map(&.to_value.as(Value))
+        elsif !@plugins.empty?
+          raise Storage::FormatError.new("Format #{@format} has no place for plugins")
+        end
+        Wire::Codec.encode_value(map)
       end
+
+      # All that this version knows. Whatever else there may be would be lost with the next change.
+      FIELDS = {
+        "format", "epoch", "author", "proposer", "failover_ms", "replication_factor", "default_depth", "lease_ttl_ms", "secret", "rules", "indexes",
+        "nodes", "slots", "plugins",
+      }
+      NODE_FIELDS = NodeInfo.new("", "", "", 0).to_value.as(Hash(String, Value)).keys
 
       private def texts(strings : Array(String)) : Value
         strings.map(&.as(Value))
@@ -193,13 +210,18 @@ module Tremula
 
       def self.decode(bytes : Bytes) : Manifest
         map = Wire::Codec.decode_value(bytes).as(Hash(String, Value))
+        Storage::Format.unknown!("The cluster manifest", map.keys.reject { |key| FIELDS.includes?(key) })
         rules = Hash(String, Int32).new
         map["rules"].as(Hash(String, Value)).each { |prefix, depth| rules[prefix] = depth.as(Int64).to_i32 }
         nodes = Hash(String, NodeInfo).new
-        map["nodes"].as(Hash(String, Value)).each { |id, node| nodes[id] = NodeInfo.from_value(id, node) }
+        map["nodes"].as(Hash(String, Value)).each do |id, node|
+          Storage::Format.unknown!("Node #{id} in the cluster manifest", node.as(Hash(String, Value)).keys - NODE_FIELDS)
+          nodes[id] = NodeInfo.from_value(id, node)
+        end
         new(
           slots: map["slots"].as(Array(Value)).map do |raw|
-            term, primary, in_sync, learners, from_storage, backups, alone_since, held_since, backed_since = raw.as(Array(Value))
+            term, primary, in_sync, learners, from_storage, backups, alone_since, held_since, backed_since = parts = raw.as(Array(Value))
+            Storage::Format.limit!("A slot in the cluster manifest", parts.size, 9)
             assignment = Assignment.new(
               term.as(Int64), primary.as(String?), strings(in_sync), strings(learners), from_storage.as(Bool), strings(backups),
               alone_since.as(Int64), backed_since: backed_since.as(Int64)
@@ -214,7 +236,8 @@ module Tremula
           secret: map["secret"].as(String),
           nodes: nodes,
           indexes: map["indexes"].as(Array(Value)).map do |raw|
-            name, prefix, field = strings(raw)
+            name, prefix, field = parts = strings(raw)
+            Storage::Format.limit!("An index in the cluster manifest", parts.size, 3)
             IndexDefinition.new(name, prefix, field)
           end,
           epoch: map["epoch"].as(Int64),
@@ -222,6 +245,7 @@ module Tremula
           failover_ms: map["failover_ms"].as(Int64),
           proposer: map["proposer"].as(String),
           format: map["format"].as(Int64).to_i32,
+          plugins: map["plugins"]?.try(&.as(Array(Value)).map { |plugin| Objects::Plugin.from_value(plugin) }) || Array(Objects::Plugin).new,
         )
       end
 

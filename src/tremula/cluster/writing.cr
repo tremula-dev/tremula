@@ -186,7 +186,7 @@ module Tremula
         requests = writes.map do |write|
           parts = [write.request.to_value, write.id.to_value] of Value
           # They can be from different clients.
-          parts << write.request.caller.to_value unless @settings.classes.empty?
+          parts << write.request.caller.to_value unless manifest.plugins.empty?
           parts.as(Value)
         end.to_a
         message = Wire::Request.new("cluster.write", value: requests, opts: Hash(String, Value){

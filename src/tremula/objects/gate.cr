@@ -1,24 +1,9 @@
 require "./pattern"
 require "./instance"
+require "./plugin"
 
 module Tremula
   module Objects
-    # The entry of the log that tells copies which gates the objects of the slot need. Its value is a
-    # list of `Registration`s.
-    GATES = "object.gates"
-
-    # What copies know about a gate that they may not have. They refuse then what they can't check.
-    record Registration, pattern : String, name : String, checks : Bool, authorizes : Bool do
-      def to_value : Value
-        [@pattern, @name, @checks, @authorizes] of Value
-      end
-
-      def self.from_value(raw : Value) : Registration
-        pattern, name, checks, authorizes = raw.as(Array(Value))
-        new(pattern.as(String), name.as(String), checks.as(Bool), authorizes.as(Bool))
-      end
-    end
-
     # Decides about what others do to the objects at `pattern`: whether they may, and whether the result
     # is valid.
     abstract class Gate
@@ -88,8 +73,13 @@ module Tremula
         {@pattern.text, @name}
       end
 
-      def registration : Registration
-        Registration.new(@pattern.text, @name, checks?, authorizes?)
+      # As the other nodes know it.
+      def plugin : Plugin
+        Plugin.new(@pattern.text, @name, @digest, interfaces: interfaces, report: @report)
+      end
+
+      private def interfaces : Array(String)
+        {"change-gate" => checks?, "access-gate" => authorizes?}.select { |_, there| there }.keys
       end
 
       # Logs a refusal or failure, unless there was one just now.
@@ -142,6 +132,10 @@ module Tremula
         @object_class.limits.time
       end
 
+      def plugin : Plugin
+        @object_class.plugin(report?)
+      end
+
       def check(invocation : Invocation, change : ChangeOf) : Refusal?
         @object_class.check(invocation, change)
       end
@@ -157,6 +151,10 @@ module Tremula
 
       def initialize(pattern : Pattern)
         super(pattern, NAME)
+      end
+
+      def plugin : Plugin
+        Plugin.new(@pattern.text, NAME, interfaces: interfaces)
       end
 
       def checks? : Bool
@@ -180,10 +178,10 @@ module Tremula
       getter? checks : Bool
       getter? authorizes : Bool
 
-      def initialize(registration : Registration)
-        super(Pattern.new(registration.pattern), registration.name)
-        @checks = registration.checks
-        @authorizes = registration.authorizes
+      def initialize(plugin : Plugin)
+        super(Pattern.new(plugin.pattern), plugin.name)
+        @checks = plugin.checks?
+        @authorizes = plugin.authorizes?
       end
 
       def check(invocation : Invocation, change : ChangeOf) : Refusal?

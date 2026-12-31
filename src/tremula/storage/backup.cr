@@ -38,7 +38,8 @@ module Tremula
         end
 
         def self.from_value(name : String, value : Value) : Info
-          created_at, version, manifest, slots, skipped = value.as(Array(Value))
+          created_at, version, manifest, slots, skipped = parts = value.as(Array(Value))
+          Format.limit!("The index of backup #{name}", parts.size, 5)
           sizes = slots.as(Array(Value)).to_h do |item|
             id, size = item.as(Array(Value))
             {id.as(Int64).to_i32, size.as(Int64)}
@@ -90,7 +91,9 @@ module Tremula
           end
         end
         # The number of slots never changes, but the rules may have.
-        manifest = Cluster::Control.latest(source) || manifest
+        format, manifest = manifest.format, Cluster::Control.latest(source) || manifest
+        # Something new may be in what was just stored as something old.
+        raise ArgumentError.new("The cluster was upgraded to format #{manifest.format} in the meantime. Start the backup again") unless manifest.format == format
         info = Info.new(name, started, VERSION, portable(manifest), sizes, skipped)
         @target.create(index_name(name), Wire::Codec.encode_value(info.to_value))
         info
@@ -100,7 +103,7 @@ module Tremula
       private def portable(manifest : Cluster::Manifest) : Cluster::Manifest
         Cluster::Manifest.new(
           Array.new(manifest.slot_count) { Cluster::Assignment.new }, manifest.replication_factor, manifest.default_depth, manifest.lease_ttl_ms,
-          manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format
+          manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format, plugins: manifest.plugins
         )
       end
 
@@ -121,7 +124,8 @@ module Tremula
 
       private def read_slot(name : String, id : Int32) : SlotStore::Recovered
         bytes = @target.get?(slot_name(name, id)) || raise DamagedError.new("Slot #{id} of backup #{name} is missing")
-        state, seq, term, entries = Wire::Codec.decode_value(bytes).as(Array(Value))
+        state, seq, term, entries = parts = Wire::Codec.decode_value(bytes).as(Array(Value))
+        Format.limit!("Slot #{id} of backup #{name}", parts.size, 4)
         seq = seq.as(Int64)
         later = entries.as(Array(Value)).map_with_index(1) { |raw, i| Cluster::Entry.from_value(seq + i, raw) }
         SlotStore::Recovered.new(state, seq, term.as(Int64), later, seq + later.size)
@@ -193,14 +197,18 @@ module Tremula
       end
 
       # Makes a new cluster in `into`, which must be empty, with the data of a backup. The data can be divided
-      # into another number of slots, or in another way. Returns the manifest of the cluster.
-      def restore(info : Info, into : ObjectStorage, slots : Int32? = nil, default_depth : Int32? = nil, rules : Hash(String, Int32)? = nil) : Cluster::Manifest
+      # into another number of slots, or in another way. It stays in its format, unless `newest_format` is true.
+      # Returns the manifest of the cluster.
+      def restore(
+        info : Info, into : ObjectStorage, slots : Int32? = nil, default_depth : Int32? = nil, rules : Hash(String, Int32)? = nil,
+        newest_format : Bool = false,
+      ) : Cluster::Manifest
         raise ArgumentError.new("#{into.label} isn't empty. Restoring needs a new place") unless into.list("").empty?
         source = info.manifest
         count = slots || source.slot_count
         raise ArgumentError.new("slots must be from 1 to 65536, not #{count}") unless 1 <= count <= 65_536
-        # Only new nodes will use it, so nothing has to stay in the format of the source.
-        into.format = into.formats.end
+        # Until someone upgrades the cluster, it is still possible to use an older version.
+        into.format = newest_format ? into.formats.end : source.format.clamp(into.formats)
         router = ShardRouter.new(count, default_depth || source.default_depth, rules || source.rules)
         same_roots = router.default_depth == source.default_depth && router.rules == source.rules
         store = SlotStore.new(into)
@@ -222,7 +230,7 @@ module Tremula
         assignments = Array.new(count) { Cluster::Assignment.new(term: 1_i64) }
         manifest = Cluster::Manifest.new(
           assignments, source.replication_factor, router.default_depth, source.lease_ttl_ms, router.rules, indexes: source.indexes,
-          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format
+          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: source.plugins
         )
         # Before this, there is no cluster.
         raise ArgumentError.new("Someone else has made a cluster in #{into.label}") unless into.create(Cluster::Control.name(1_i64), manifest.encode)

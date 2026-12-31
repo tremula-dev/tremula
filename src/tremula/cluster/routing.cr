@@ -15,23 +15,28 @@ module Tremula
       # which see the effects of each other in the order they arrive.
       def execute(request : Wire::Request, forwarded : Bool = false, session : Session = Session.new) : Commands::Response | Deferred
         case request.op
-        when "replica.append"   then receive_append(request)
-        when "replica.load"     then receive_load(request)
-        when "replica.salvage"  then Deferred.blocking { receive_lost(request).as(Commands::Response) }
+        when "replica.append"   then understood { receive_append(request) }
+        when "replica.load"     then understood { receive_load(request) }
+        when "replica.salvage"  then Deferred.blocking { understood { receive_lost(request) }.as(Commands::Response) }
         when "cluster.topology" then topology
         when "cluster.scatter"  then Deferred.blocking { serve_scatter(request) }
         when "cluster.write"    then Deferred.blocking { serve_writes(request) }
         when "cluster.relay"    then Deferred.blocking { relay(request) }
         when "cluster.ping"     then @council.answer_ping(request)
         when "cluster.prepare", "cluster.accept"
-          @council.vote(request)
-        when "cluster.manifest" then receive_manifest(request)
+          understood { @council.vote(request) }
+        when "cluster.manifest" then understood { receive_manifest(request) }
         when "cluster.drain"
           name = request.value.as(String?)
           drain(name)
           Hash(String, Value){"node" => name || @name, "leaving" => true}
         when "cluster.upgrade"
-          Deferred.blocking { Hash(String, Value){"format" => upgrade.to_i64} }
+          Deferred.blocking do
+            result = Hash(String, Value){"format" => upgrade.to_i64}
+            waiting = outdated_nodes
+            result["waiting_for"] = waiting.map { |node| "#{node.name} (#{node.version}#{", down" if node.suspended})".as(Value) } unless waiting.empty?
+            result
+          end
         when "gate.check"      then Deferred.blocking { check_gates(request, forwarded) }
         when "save"            then Deferred.blocking { save(request, forwarded) }
         when "index.create"    then create_index(request)
@@ -52,8 +57,18 @@ module Tremula
         end
       end
 
+      # Runs the block with something from another node. If that has a newer version than it should, this one stops.
+      private def understood(& : -> T) : T forall T
+        yield
+      rescue ex : Storage::FormatError
+        give_up(ex)
+        raise ex
+      end
+
       private def execute_at_path(request : Wire::Request, forwarded : Bool, session : Session) : Commands::Response | Deferred
         path = request.path || "."
+        # Other nodes may not even know what that is.
+        raise ClientError.new("NOCLASS", "There are no classes in this cluster") if request.op == "call" && @manifest.plugins.empty?
         segs = request.resolved_segments || @engine.parse_path(path)
         if @engine.router.route(segs).slot
           # Other paths that take part have to be in the same slot.
@@ -143,7 +158,7 @@ module Tremula
       # Tells other nodes who is behind a request, if they have gates or methods that may want to know.
       private def signed(request : Wire::Request) : Wire::Request
         caller = request.caller
-        return request if (caller.client? && caller.name.nil?) || @settings.classes.empty?
+        return request if (caller.client? && caller.name.nil?) || @manifest.plugins.empty?
         opts = request.opts.try(&.dup) || Hash(String, Value).new
         opts[Wire::Request::Caller::OPTION] = caller.to_value
         Wire::Request.new(request.op, request.path, request.value, opts, request.plan_bytes, request.resolved_segments).by(caller)
@@ -424,6 +439,7 @@ module Tremula
             @control.refresh
             adopt
           rescue ex
+            @control.note(ex)
             raise ClientError.new("TRYAGAIN", "Can't get the current manifest: #{ex.message}")
           end
         end

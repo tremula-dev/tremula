@@ -16,12 +16,34 @@ module Tremula
     # A new one is needed for every change that an older version wouldn't understand. `CURRENT` is
     # increased then, and what is only possible with it depends on the format that the cluster uses.
     # That stays the same until all nodes have been replaced and someone runs `cluster.upgrade`, so until
-    # then it is possible to go back. `OLDEST` is the oldest one that this version can still use.
+    # then it is possible to go back. `OLDEST` is the oldest one that this version can still use, and
+    # `INITIAL` what a new cluster uses that needs nothing newer.
+    #
+    # 1. The first one.
+    # 2. Plugins: `Cluster::Manifest#plugins`, the operations `object.apply` and `object.guard` in the log, and a
+    #    fourth part of the state of a slot, with what `object.guard` said last.
     module Format
-      CURRENT = 1
+      CURRENT = 2
       OLDEST  = 1
+      INITIAL = 1
+
+      # The first one that has a place for objects and gates.
+      PLUGINS = 2
 
       ALL = OLDEST..CURRENT
+
+      # Raises if there is anything in something stored or sent that this version doesn't know. To go on without
+      # it could mean to lose it, or to do the wrong thing.
+      def self.unknown!(what : String, names : Array(String)) : Nil
+        return if names.empty?
+        raise FormatError.new("#{what} has something that this version doesn't know: #{names.join(", ")}. Use a newer version of Tremula")
+      end
+
+      # Raises if a list has more parts than this version knows. New ones are only ever added at the end.
+      def self.limit!(what : String, size : Int32, known : Int32) : Nil
+        return if size <= known
+        raise FormatError.new("#{what} has #{size} parts, but this version only knows #{known}. Use a newer version of Tremula")
+      end
 
       def self.check(format : Int32, supported : Range(Int32, Int32), what : String) : Nil
         return if supported.includes?(format)

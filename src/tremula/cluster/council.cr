@@ -348,6 +348,7 @@ module Tremula
             # Connecting again shows whether the node is still there.
             next line.client = nil if line.client
           rescue ex
+            @control.note(ex)
             Log.warn { "Pinging #{line.node.id}: #{ex.message}" } unless @closed || line.closed?
             line.client.try(&.close)
             line.client = nil
@@ -477,6 +478,7 @@ module Tremula
               @suspected_at = nil
             end
           rescue ex
+            @control.note(ex)
             Log.warn { "Cluster monitor: #{ex.message}" } unless @closed
           end
         end
@@ -614,6 +616,7 @@ module Tremula
         Background.start do
           look(silent)
         rescue ex
+          @control.note(ex)
           Log.debug { "Looking after silent nodes: #{ex.message}" }
         ensure
           @looking.set(false)
@@ -821,15 +824,18 @@ module Tremula
       private def act(what : String, &block : ->) : Nil
         @busy.set(true)
         Background.start do
-          block.call
-          @failures = 0
-          @suspected_at = nil
-        rescue ex
-          Log.warn { "#{what}: #{ex.message}" } if @failures == 0
-          @failures += 1
-          @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
-        ensure
-          @busy.set(false)
+          begin
+            block.call
+            @failures = 0
+            @suspected_at = nil
+          rescue ex
+            @control.note(ex)
+            Log.warn { "#{what}: #{ex.message}" } if @failures == 0
+            @failures += 1
+            @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
+          ensure
+            @busy.set(false)
+          end
         end
       end
 

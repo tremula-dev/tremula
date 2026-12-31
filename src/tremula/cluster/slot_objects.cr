@@ -243,7 +243,7 @@ module Tremula
       private def forget_objects : Nil
         self.guard = Array(Objects::Pattern).new
         @overdue.clear
-        forget_gates
+        @accepted.clear
       end
     end
   end

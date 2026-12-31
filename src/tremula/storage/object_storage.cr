@@ -99,8 +99,8 @@ module Tremula
 
       # Returns false if the object exists already. After an error it may or may not have
       # been created, and may even appear later. The first `head` bytes can be read on their own.
-      def create(name : String, data : Bytes, head : Int32 = 0) : Bool
-        create_object(name, Envelope.wrap(data, @format, head))
+      def create(name : String, data : Bytes, head : Int32 = 0, format : Int32 = @format) : Bool
+        create_object(name, Envelope.wrap(data, format, head))
       end
 
       # The same for what was written into an `Envelope.buffer`, which isn't copied.

@@ -40,10 +40,8 @@ module Tremula
       getter gates = Array(Objects::Gate).new
       # Whether any of them wants to know about reads.
       @watchful = false
-      # What copies know about the gates. Part of the slot's data.
-      @registered = Array(Objects::Registration).new
-      # Whether that is what it should be.
-      @registration_due = false
+      # What the cluster knows about plugins.
+      @plugins = Array(Objects::Plugin).new
       @gate_depth = 0
 
       # The version of objects that a gate has accepted, for gates that want to know. Only what this primary
@@ -58,54 +56,30 @@ module Tremula
         @classes
       end
 
+      # Which plugins the cluster has. What this node lacks can't be asked, so it refuses everything that is up
+      # to it.
+      def plugins=(@plugins : Array(Objects::Plugin)) : Array(Objects::Plugin)
+        synchronize { arrange_gates }
+        @plugins
+      end
+
       private def arrange_gates : Nil
-        missing = missing_gates
         # What is missing comes first, because nothing else matters then.
-        gates = missing.map { |entry| Objects::MissingGate.new(entry).as(Objects::Gate) }
+        gates = missing_gates
         gates.concat(@classes.gates)
-        @registration_due = @registered.to_set != gates_to_register(missing).to_set
         @gate_depth = gates.max_of?(&.pattern.size) || 0
         @gates = gates
         @accepted.clear
         @watchful = gates.any?(&.authorizes?)
       end
 
-      private def missing_gates : Array(Objects::Registration)
-        known = @classes.gates.map(&.key).to_set.concat(@classes.dropped)
-        @registered.reject { |entry| known.includes?({entry.pattern, entry.name}) }
-      end
-
-      # One that refuses nothing isn't missed by those that don't have it.
-      private def gates_to_register(missing : Array(Objects::Registration)) : Array(Objects::Registration)
-        missing + @classes.gates.reject(&.report?).map(&.registration)
-      end
-
-      # Makes sure that all copies know which gates there are.
-      private def register_gates : Nil
-        return unless @registration_due
-        registered = gates_to_register(missing_gates)
-        version = @shard.version
-        @shard.record(@shard.clock) { }
-        log_write(Wire::Request.new(Objects::GATES, value: registered.map(&.to_value.as(Value))), version)
-        @registered = registered
-        arrange_gates
-      end
-
-      # Whether the copies don't know about the gates of this primary yet.
-      def registration_due? : Bool
-        @registration_due
-      end
-
-      # From the log, or from a dump.
-      private def load_gates(value : Value) : Nil
-        @registered = value.as(Array(Value)).map { |raw| Objects::Registration.from_value(raw) }
-        arrange_gates
-      end
-
-      private def forget_gates : Nil
-        return if @registered.empty?
-        @registered = Array(Objects::Registration).new
-        arrange_gates
+      private def missing_gates : Array(Objects::Gate)
+        known = @classes.gates.map(&.key).to_set
+        @plugins.select { |plugin| plugin.required? && !known.includes?(plugin.key) }.map do |plugin|
+          # Every node can do what needs no component.
+          gate = plugin.component ? Objects::MissingGate.new(plugin) : Objects::MethodsGate.new(Objects::Pattern.new(plugin.pattern))
+          gate.as(Objects::Gate)
+        end
       end
 
       # --- What a request is about ---

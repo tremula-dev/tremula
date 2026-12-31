@@ -113,7 +113,7 @@ module Tremula
         @store = Storage::SlotStore.new(@storage)
         @peers = PeerPool.new(peer_secret || manifest.secret, tls)
         @council = Council.new(@id, @control, @lease, @peers, @lane)
-        @disk = @settings.journal.try { |directory| DiskLog.new(directory, manifest.secret, @settings.journal_sync?) }
+        @disk = @settings.journal.try { |directory| DiskLog.new(directory, manifest.secret, @settings.journal_sync?, manifest.format, @settings.formats) }
         run = Random::Secure.hex(8)
         @write_ids = Array(WriteIds).new(manifest.slot_count) { WriteIds.new(run) }
         @slots = Array(Slot).new
@@ -123,6 +123,7 @@ module Tremula
           slot = Slot.new(shard, pinned, @log_budget, -> { @council.certain? })
           shard.journal = Journal.new(self, slot)
           slot.classes = @settings.classes
+          slot.plugins = manifest.plugins
           slot.on_lost = ->(lost : LostWrites) { keep_lost(lost) }
           @disk.try { |disk| slot.record_in(disk) }
           @slots << slot
@@ -144,6 +145,7 @@ module Tremula
       # Joins the cluster. Slots arrive afterwards.
       def start : Nil
         @control.on_install = -> { adopt }
+        @control.on_unknown = ->(ex : Storage::FormatError) { give_up(ex) }
         @disk.try { |disk| recover_journal(disk) }
         persist("Joining the cluster") { join }
         spawn_loop("lease") { hold_lease }
@@ -167,7 +169,7 @@ module Tremula
         until @closed
           begin
             return yield
-          rescue ex : Lease::Revoked
+          rescue ex : Lease::Revoked | Storage::FormatError
             raise ex
           rescue ex
             raise ex if @closed
@@ -179,6 +181,18 @@ module Tremula
         raise Error.new("The node was closed before it could join the cluster")
       end
 
+      # Called once if the node can't go on.
+      property on_give_up : Proc(Storage::FormatError, Nil)?
+      @given_up = Atomic(Bool).new(false)
+
+      # There is something from a newer version. Going on could mean to leave out a write, or to write over what
+      # others need, so this node stops as if it had crashed. Others have what it had, or its journal does.
+      private def give_up(ex : Storage::FormatError) : Nil
+        return if @closed || @given_up.swap(true)
+        Log.fatal { "This node can't go on: #{ex.message}" }
+        @on_give_up.try(&.call(ex))
+      end
+
       # Repeats the block until the node is closed. The block has to wait for something.
       private def spawn_loop(name : String, &block : -> Nil) : Nil
         Background.start("tremula #{name}") do
@@ -187,6 +201,7 @@ module Tremula
               block.call
             rescue ex
               break if @closed
+              @control.note(ex)
               Log.warn { "Cluster #{name}: #{ex.message}" }
               pause(200.milliseconds)
             end
@@ -234,8 +249,9 @@ module Tremula
         info = NodeInfo.new(@id, @name, @host, @port, journal: !@disk.nil?, formats: @settings.formats, tls_name: @settings.tls_name)
         change = ->(draft : Manifest) do
           # It may have changed since this node was started.
-          Storage::Format.check(draft.format, @settings.formats, "The cluster")
+          @settings.check_format(draft.format)
           draft.nodes[@id] = info
+          draft.plugins = @settings.classes.update(draft.plugins)
           @settings.replication_factor.try { |factor| draft.replication_factor = factor }
           Planner.place(draft)
           true
@@ -290,6 +306,7 @@ module Tremula
           Log.error { "#{ex.message}. Joining again without the data in memory" }
           rejoin
         rescue ex
+          @control.note(ex)
           Log.warn { "Renewing the lease of #{@id}: #{ex.message}" }
         end
       end
@@ -318,6 +335,7 @@ module Tremula
             connect_council
             join
           rescue ex
+            @control.note(ex)
             Log.warn { "Joining the cluster again: #{ex.message}" }
             pause(1.second)
           end
@@ -368,10 +386,16 @@ module Tremula
           previous = @manifest
           @manifest = manifest
           @storage.format = manifest.format
+          @disk.try(&.format = manifest.format)
           @engine.router.rules = manifest.rules unless @engine.router.rules == manifest.rules
           @peers.keep_only(manifest.nodes.keys)
           @upstreams.select! { |id, _| manifest.nodes.has_key?(id) }
 
+          unless manifest.plugins == previous.plugins
+            # Before this node becomes the primary of anything because of the same manifest.
+            @slots.each(&.plugins = manifest.plugins)
+            compare_plugins(manifest.plugins)
+          end
           manifest.slots.each_with_index { |assignment, id| assign(@slots[id], assignment) }
           @engine.sync_indexes(manifest.indexes.map { |index| {index.name, index.prefix, index.field} })
           @epoch = manifest.epoch
@@ -387,6 +411,16 @@ module Tremula
           signal(@news)
           changed, @changed = @changed, Channel(Nil).new
           changed.close
+        end
+      end
+
+      # Two versions of a gate can disagree, and which one is asked depends on who the primary is.
+      private def compare_plugins(plugins : Array(Objects::Plugin)) : Nil
+        own = @settings.classes.plugins.to_h { |plugin| {plugin.key, plugin} }
+        plugins.each do |plugin|
+          mine = own[plugin.key]? || next
+          next if mine == plugin
+          Log.warn { "Another node has a different #{plugin.name} for #{plugin.pattern}: its component, settings, mode, or limits. All nodes should have the same" }
         end
       end
 
@@ -966,7 +1000,7 @@ module Tremula
         now = FastClock.now
         changed = false
         @slots.each do |slot|
-          next unless slot.role.primary? && (slot.shard.expiry_heap_size > 0 || slot.overdue? || slot.registration_due?)
+          next unless slot.role.primary? && (slot.shard.expiry_heap_size > 0 || slot.overdue?)
           freed = Array(String).new
           changed = true if slot.sweep(now, SWEEP_BATCH) { |path| freed << path }
           freed.each do |path|
@@ -1063,6 +1097,12 @@ module Tremula
           true
         end
         @manifest.format
+      end
+
+      # The nodes that keep the cluster from using a newer format: those with an older version, even if they are
+      # down at the moment.
+      def outdated_nodes : Array(NodeInfo)
+        @manifest.nodes.each_value.select { |node| node.formats.end < @settings.formats.end }.to_a
       end
 
       # Whether this node has given away all its slots, or nobody is left to take them, because all nodes are
