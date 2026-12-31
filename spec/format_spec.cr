@@ -192,6 +192,10 @@ describe "The format of what is stored" do
         cluster.settle
         # It isn't the only node, so its options don't matter any more.
         cluster.manifest.plugins.should be_empty
+        client.plugin_attach("orders.*", "methods-only")
+        cluster.alive.each do |server|
+          expect_raises(Tremula::ClientError, "methods-only") { cluster.client(server).set("orders.1.x", 2_i64) }
+        end
         cluster.check_copies
       ensure
         cluster.close

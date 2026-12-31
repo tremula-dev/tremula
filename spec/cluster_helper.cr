@@ -8,6 +8,8 @@ class FaultyStore
   property? unreachable = false
   # Objects with this prefix can be created even so.
   property writable : String?
+  # Objects with this prefix can't be read.
+  property unreadable : String?
   # How long everything takes.
   property delay : Time::Span? = nil
   # Called with the name of each object before it is created.
@@ -30,6 +32,7 @@ class FaultyStore
 
   def get_if_exists(path : String) : Bytes?
     check
+    raise ObjectStore::Error.new("#{path} can't be read") if @unreadable.try { |prefix| path.starts_with?(prefix) }
     @store.get_if_exists(path)
   end
 

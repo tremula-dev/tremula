@@ -37,12 +37,13 @@ module Tremula
             result["waiting_for"] = waiting.map { |node| "#{node.name} (#{node.version}#{", down" if node.suspended})".as(Value) } unless waiting.empty?
             result
           end
-        when "gate.check"      then Deferred.blocking { check_gates(request, forwarded) }
-        when "save"            then Deferred.blocking { save(request, forwarded) }
-        when "index.create"    then create_index(request)
-        when "index.drop"      then drop_index(request)
-        when "shard.set_depth" then set_depth(request.path.not_nil!, request.value.as(Int64).to_i32)
-        when "shard.del_depth" then set_depth(request.path.not_nil!, nil)
+        when .starts_with?("plugin.") then Deferred.blocking { execute_plugin(request) }
+        when "gate.check"             then Deferred.blocking { check_gates(request, forwarded) }
+        when "save"                   then Deferred.blocking { save(request, forwarded) }
+        when "index.create"           then create_index(request)
+        when "index.drop"             then drop_index(request)
+        when "shard.set_depth"        then set_depth(request.path.not_nil!, request.value.as(Int64).to_i32)
+        when "shard.del_depth"        then set_depth(request.path.not_nil!, nil)
         when "dbsize"
           session.settle
           scatter(Wire::Request.new("children", ".").by(Wire::Request::Caller::INTERNAL)).as(Array(Value)).size.to_i64
@@ -161,7 +162,7 @@ module Tremula
       private def signed(request : Wire::Request, lasting = false) : Wire::Request
         caller = request.caller
         # What goes on for longer has to be ready for gates that are added in the meantime.
-        return request if @manifest.plugins.empty? && !(lasting && @manifest.format >= Storage::Format::PLUGINS)
+        return request if !@manifest.asks_who? && !(lasting && @manifest.format >= Storage::Format::PLUGINS)
         opts = request.opts.try(&.dup) || Hash(String, Value).new
         opts[Wire::Request::Caller::OPTION] = caller.to_value
         Wire::Request.new(request.op, request.path, request.value, opts, request.plan_bytes, request.resolved_segments).by(caller)

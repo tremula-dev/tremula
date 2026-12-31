@@ -343,16 +343,12 @@ describe "Nodes of different versions" do
         programs[2].refused(true).should contain "format 2"
         writers.go_on
 
-        # Gates, one node after the other.
+        # Options don't attach anything here any more, but commands do.
         programs[2].start(false, Program::GATE)
         settle(programs)
-        programs[0..1].each do |program|
-          program.kill
-          writers.go_on
-          program.start(false, Program::GATE)
-          settle(programs)
-        end
         client = programs[0].client
+        client.plugin_list["plugins"].should eq [] of String
+        client.plugin_attach("orders.*", "order", client.plugin_put(File.read("#{ROOT}/examples/objects/order/order.wasm").to_slice))
         client.set("orders.o1", order)
         programs.each do |program|
           expect_raises(Tremula::ClientError, "REFUSED") { program.client.set("orders.o1.total", 1_i64) }
@@ -360,7 +356,7 @@ describe "Nodes of different versions" do
         programs[1].kill
         writers.go_on
         Program.new(directory).refused(true).should contain "format 2"
-        programs[1].start(false, Program::GATE)
+        programs[1].start(false)
         settle(programs)
         programs.each { |program| check(program.client, "first") }
         writers.finish
@@ -368,21 +364,15 @@ describe "Nodes of different versions" do
         # All at once, and from the object store alone.
         programs.each(&.kill)
         programs[0].refused(true).should contain "format 2"
-        programs.each(&.start(false, Program::GATE))
+        programs.each(&.start(false))
         settle(programs)
         check(programs[0].client, "first")
         programs[0].client.get("orders.o1").should eq order
         expect_raises(Tremula::ClientError, "REFUSED") { programs[1].client.set("orders.o1.total", 1_i64) }
 
         # A gate stays until someone says that it isn't needed any more.
-        programs.each(&.kill)
-        programs.each(&.start(false))
-        settle(programs)
-        expect_raises(Tremula::ClientError, "NOGATE") { programs[1].client.set("orders.o1.total", 1_i64) }
-        programs[2].kill
-        programs[2].start(false, ["--drop-gate=orders.*=order"])
-        settle(programs)
-        programs.each { |program| eventually { program.client.set("orders.o1.total", 1_i64) rescue false } }
+        programs[2].client.plugin_detach("orders.*", "order")
+        programs.each(&.client.set("orders.o1.total", 1_i64))
         puts "#{writers.count} writes confirmed, not: #{writers.codes}"
       end
     end

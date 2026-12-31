@@ -1289,7 +1289,9 @@ module Tremula
       private def receive_manifest(request : Wire::Request) : Value
         if bytes = request.value
           @control.install(Manifest.decode(bytes.as(Bytes)))
-          return @control.manifest.epoch
+          # Another fiber may still be putting it into effect.
+          adopt
+          return @epoch
         end
         @control.manifest.encode
       end
@@ -1340,3 +1342,4 @@ require "./routing"
 require "./recovery"
 require "./lost_writes"
 require "./plugins"
+require "./plugin_switch"
