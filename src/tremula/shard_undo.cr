@@ -8,17 +8,9 @@ module Tremula
   # back to how it was and forth again, as often as somebody wants to look at one of them.
   class Shard
     private class Undo
-      abstract class Step
-        # Exchanges what was there before the change with what came of it.
-        abstract def toggle : Nil
-
-        # Frees the state that isn't in use.
-        def release(slab : SlabAllocator) : Nil
-        end
-      end
-
-      # What a node has besides its content.
-      class NodeStep < Step
+      # What a node has besides its content. Every write notes this for each node on its way, so it doesn't get
+      # an object of its own. It has nothing to do with the steps, so either can be exchanged first.
+      struct NodeState
         def initialize(@node : Node)
           @version = @node.version
           @expires_at = @node.expires_at
@@ -26,13 +18,23 @@ module Tremula
           @own_bytes = @node.own_bytes
         end
 
-        def toggle : Nil
-          version, expires_at, idle_ttl_ms, own_bytes = @node.version, @node.expires_at, @node.idle_ttl_ms, @node.own_bytes
+        # Gives this to the node, and returns what that had.
+        def exchange : NodeState
+          current = NodeState.new(@node)
           @node.version = @version
           @node.expires_at = @expires_at
           @node.idle_ttl_ms = @idle_ttl_ms
           @node.own_bytes = @own_bytes
-          @version, @expires_at, @idle_ttl_ms, @own_bytes = version, expires_at, idle_ttl_ms, own_bytes
+          current
+        end
+      end
+
+      abstract class Step
+        # Exchanges what was there before the change with what came of it.
+        abstract def toggle : Nil
+
+        # Frees the state that isn't in use.
+        def release(slab : SlabAllocator) : Nil
         end
       end
 
@@ -150,9 +152,10 @@ module Tremula
       end
 
       # Where to go back to.
-      record Point, steps : Int32, reminders : Int32, dead : Int32, fresh : Int32, version : UInt64, used_bytes : Int64, dirty : Bool, flushed : Bool, clock : Time
+      record Point, states : Int32, steps : Int32, reminders : Int32, dead : Int32, fresh : Int32, version : UInt64, used_bytes : Int64, dirty : Bool, flushed : Bool, clock : Time
 
-      getter steps = Array(Step).new
+      getter states = Array(NodeState).new(8)
+      getter steps = Array(Step).new(4)
       # Nodes that were removed from or added to a list, which can only be freed at the end.
       getter dead = Array(Node).new
       getter fresh = Array(Node).new
@@ -169,31 +172,59 @@ module Tremula
       def initialize(@start : UInt64)
       end
 
+      # Makes this ready for the next write. What it still refers to, that keeps in memory.
+      def reuse(@start : UInt64) : self
+        # Something large may have been the last.
+        @states.size > MAX_KEPT ? (@states = Array(NodeState).new(8)) : @states.clear
+        @steps.size > MAX_KEPT ? (@steps = Array(Step).new(4)) : @steps.clear
+        @dead.clear
+        @fresh.clear
+        @reminders.clear
+        @version = 0_u64
+        @changed = @flushed = @rewound = false
+        self
+      end
+
+      private MAX_KEPT = 256
+
       def preserve(node : Node) : Nil
-        @steps << NodeStep.new(node)
+        @states << NodeState.new(node)
+      end
+
+      # A node can be there more than once, so going back begins with the last.
+      def toggle_states(from : Int32 = 0) : Nil
+        (@states.size - 1).downto(from) { |i| exchange_state(i) }
+      end
+
+      private def exchange_state(i : Int32) : Nil
+        @states.unsafe_put(i, @states.unsafe_fetch(i).exchange)
       end
 
       def rewind : Nil
         return if @rewound
+        toggle_states
         @steps.reverse_each(&.toggle)
         @rewound = true
       end
 
       def forward : Nil
         return unless @rewound
+        @states.size.times { |i| exchange_state(i) }
         @steps.each(&.toggle)
         @rewound = false
       end
     end
 
     @undo : Undo?
+    # Left by the last write for the next.
+    @spare_undo : Undo?
 
     # Runs a write that may turn out to be unwanted. It is undone if the block returns false or raises.
     # These can be nested.
     def attempt(& : -> Bool) : Bool
       synchronize do
         outer = @undo
-        undo = outer || Undo.new(@version)
+        undo = outer || new_undo
         @undo = undo
         point = point_of(undo)
         done = false
@@ -203,10 +234,20 @@ module Tremula
           undo.forward
           take_back(undo, point) unless done
           @undo = outer
-          keep(undo) if done && outer.nil?
+          if outer.nil?
+            keep(undo) if done
+            # Also so that it doesn't keep what it refers to in memory.
+            @spare_undo = undo.reuse(0_u64)
+          end
         end
         done
       end
+    end
+
+    private def new_undo : Undo
+      undo = @spare_undo.try(&.reuse(@version)) || Undo.new(@version)
+      @spare_undo = nil
+      undo
     end
 
     # Runs the block with the data as it was before the current `attempt`. It must not change anything.
@@ -239,10 +280,12 @@ module Tremula
     end
 
     private def point_of(undo : Undo) : Undo::Point
-      Undo::Point.new(undo.steps.size, undo.reminders.size, undo.dead.size, undo.fresh.size, @version, @used_bytes, @dirty, undo.flushed?, @clock)
+      Undo::Point.new(undo.states.size, undo.steps.size, undo.reminders.size, undo.dead.size, undo.fresh.size, @version, @used_bytes, @dirty, undo.flushed?, @clock)
     end
 
     private def take_back(undo : Undo, point : Undo::Point) : Nil
+      undo.toggle_states(from: point.states)
+      undo.states.truncate(0, point.states)
       (undo.steps.size - 1).downto(point.steps) { |i| undo.steps.unsafe_fetch(i).toggle }
       undo.steps.each(within: point.steps.., &.release(@slab))
       undo.fresh.each(within: point.fresh.., &.release!(@slab))
