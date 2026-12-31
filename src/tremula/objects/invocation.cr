@@ -52,9 +52,9 @@ module Tremula
       # Runs the block with the data as it was before the change that has to be judged.
       def before(& : -> Nil) : Nil
         raise ClientError.new("BADREQUEST", "Only check-change has something from before") unless @access.compare?
-        weight = @going_back ||= Work::UNDO * 2 * @shard.undo_weight
+        weight = @going_back ||= Work::UNDO * 2 * @shard.undo_weight(@object)
         pay(weight)
-        @shard.as_before { yield }
+        @shard.as_before(@object, @now) { yield }
       end
 
       def accepted_before? : Bool
@@ -117,7 +117,7 @@ module Tremula
       end
 
       def ttl(path : DottedPath?, result : Result) : Nil
-        there, expires_at = @shard.expiry_within(path ? @object + path.to_segments : @object, @now)
+        there, expires_at = @shard.expiry_within(@object, path, @now)
         ms = !there ? -2_i64 : expires_at ? milliseconds_until(expires_at) : -1_i64
         result.write_case(0, ms)
       end

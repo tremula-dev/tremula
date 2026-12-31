@@ -1,5 +1,6 @@
 require "./shard"
 require "./shard_undo"
+require "./shard_before"
 
 module Tremula
   # What objects with behaviour need of a shard (see `Objects`): several changes that can be undone
@@ -68,7 +69,7 @@ module Tremula
       return put_within(segments, number, nil, now) unless approach(undo, segments, now)
       node = @trail.last
       raise wrong_type(node, "an integer") unless node.value.is_a?(Int64)
-      undo.steps << Undo::ContentStep.new(node, owned: true)
+      add_step(undo, Undo::ContentStep.new(node, owned: true))
       node.value = number
       mark(undo)
     end
@@ -100,6 +101,7 @@ module Tremula
     def revive_within(segments : Path) : Nil
       undo = @undo.not_nil!
       node = stored_node(segments) || return
+      undo.mark(segments)
       preserve(undo, node)
       node.expires_at = nil
       node.idle_ttl_ms = nil
@@ -113,7 +115,7 @@ module Tremula
     # The same for something in an object, or for the object if there is no path. Classes and gates ask for a lot, so
     # this makes no garbage.
     def inspect_within(object : Path, path : DottedPath?, now : Time, & : Node? -> T) : T forall T
-      node = live_node(object, now)
+      node = object_node(object, now)
       path.try do |keys|
         keys.size.times do |i|
           node = node.try(&.map?).try(&.get_bytes?(keys.segment_bytes(i)))
@@ -132,6 +134,22 @@ module Tremula
         return {false, nil} if node.nil? || node.expired?(now)
         own = node.expires_at
         expiry = own if own && (expiry.nil? || own < expiry)
+      end
+      {true, expiry}
+    end
+
+    # The same for something in an object.
+    def expiry_within(object : Path, path : DottedPath?, now : Time) : {Bool, Time?}
+      former = @former || return expiry_within(path ? object + path.to_segments : object, now)
+      node = former.node || return {false, nil}
+      expiry = {former.expiry, node.expires_at}.each.compact_map(&.itself).min?
+      path.try do |keys|
+        keys.size.times do |i|
+          node = node.map?.try(&.get_bytes?(keys.segment_bytes(i)))
+          return {false, nil} if node.nil? || node.expired?(now)
+          own = node.expires_at
+          expiry = own if own && (expiry.nil? || own < expiry)
+        end
       end
       {true, expiry}
     end
@@ -173,6 +191,7 @@ module Tremula
     private def approach(undo : Undo, segments : Path, now : Time) : Bool
       current = @root
       @trail.clear
+      undo.mark(segments)
       preserve(undo, current)
       @trail << current
       segments.each do |segment|

@@ -242,11 +242,11 @@ module Tremula
         # This would close the gaps, so the old one stays as it is. That happens as rarely as growing.
         copy = SetData.new(initial_capacity: (set.size + members.size) * 2)
         set.each { |member| copy.add(member) }
-        undo.steps << Undo::ContentStep.new(node, owned: false)
+        add_step(undo, Undo::ContentStep.new(node, owned: false))
         node.value = set = copy
       end
       added = members.select { |member| set.@hash.tremula_add?(member, nil) }
-      undo.steps << Undo::AddedStep.new(set, added) if undo && !added.empty?
+      add_step(undo, Undo::AddedStep.new(set, added)) if undo && !added.empty?
       added
     end
 
@@ -262,7 +262,7 @@ module Tremula
         removed << Undo::Placed.new(place, hash.tremula_key_at(place))
         hash.delete(member)
       end
-      undo.steps << Undo::RemovedStep.new(set, removed) unless removed.empty?
+      add_step(undo, Undo::RemovedStep.new(set, removed)) unless removed.empty?
       removed.map(&.member.as(Value))
     end
 
@@ -271,7 +271,7 @@ module Tremula
       undo = @undo || return items.count { |item| filter.add(item) }.to_i64
       change = Data::BloomFilterData::Change.new(filter.filter)
       added = filter.add(items, change)
-      undo.steps << Undo::BloomStep.new(filter, change) if added > 0
+      add_step(undo, Undo::BloomStep.new(filter, change)) if added > 0
       added
     end
 
@@ -283,13 +283,13 @@ module Tremula
       end
       change = Data::HyperLogLogData::Change.new
       return false unless hll.add(items, change)
-      undo.steps << Undo::HyperLogLogStep.new(hll, change)
+      add_step(undo, Undo::HyperLogLogStep.new(hll, change))
       true
     end
 
     private def create_group(stream : Data::StreamData, name : String, start_from : String) : Nil
       group = stream.create_group(name, start_from)
-      @undo.try { |undo| undo.steps << Undo::GroupStep.new(stream, group) }
+      @undo.try { |undo| add_step(undo, Undo::GroupStep.new(stream, group)) }
     end
 
     private def deliver(stream : Data::StreamData, name : String, consumer : String, count : Int32, now : Time) : Array(Data::StreamEntry)
@@ -299,11 +299,11 @@ module Tremula
       if undo.gaps?(pending) && pending.tremula_room < count && pending.tremula_room < (more = stream.after(cursor, count).size)
         copy = Hash(Data::StreamId, Data::PendingEntry).new(initial_capacity: (pending.size + more) * 2)
         pending.each { |id, entry| copy[id] = entry }
-        undo.steps << Undo::PendingStep.new(group, pending)
+        add_step(undo, Undo::PendingStep.new(group, pending))
         group.pending = copy
       end
       entries = stream.read_group(name, consumer, count, now)
-      undo.steps << Undo::DeliveryStep.new(group, entries.map { |entry| group.pending[entry.id] }, cursor) unless entries.empty?
+      add_step(undo, Undo::DeliveryStep.new(group, entries.map { |entry| group.pending[entry.id] }, cursor)) unless entries.empty?
       entries
     end
 
@@ -316,7 +316,7 @@ module Tremula
         place = pending.tremula_place?(id) || next
         acknowledged << {place, pending.delete(id).not_nil!}
       end
-      undo.steps << Undo::AcknowledgedStep.new(stream.group(name), acknowledged) unless acknowledged.empty?
+      add_step(undo, Undo::AcknowledgedStep.new(stream.group(name), acknowledged)) unless acknowledged.empty?
       acknowledged.size.to_i64
     end
 
@@ -325,7 +325,7 @@ module Tremula
     private def writable_copy(node : Node?, content : Data::HyperLogLogData) : Data::HyperLogLogData
       undo = @undo
       return content if undo.nil? || node.nil? || undo.own?(node)
-      undo.steps << Undo::ContentStep.new(node, owned: false)
+      add_step(undo, Undo::ContentStep.new(node, owned: false))
       copy = content.dup
       node.value = copy
       undo.own(node)

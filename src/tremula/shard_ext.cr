@@ -95,7 +95,7 @@ module Tremula
         end
         @undo.try do |undo|
           undo.fresh.concat(items)
-          undo.steps << Undo::PushStep.new(list, items, left) unless items.empty?
+          add_step(undo, Undo::PushStep.new(list, items, left)) unless items.empty?
         end
         list.size.to_i64
       end
@@ -104,7 +104,7 @@ module Tremula
     def list_pop(segments : Path, left : Bool, now : Time = Time.utc) : Value
       change_existing(ListData, "a list", nil) do |list|
         if item = left ? list.shift? : list.pop?
-          @undo.try { |undo| undo.steps << Undo::RemoveStep.new(list, left ? 0 : list.size, item) }
+          @undo.try { |undo| add_step(undo, Undo::RemoveStep.new(list, left ? 0 : list.size, item)) }
           value = item.to_value(now)
           settle(-release_item(item))
           value
@@ -183,7 +183,7 @@ module Tremula
       undo = @undo || return stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now)
       change = Data::StreamData::Change.new(stream)
       entry = stream.append(payload, id: id, max_len: max_len, max_age_ms: max_age_ms, now: now, change: change)
-      undo.steps << Undo::StreamStep.new(stream, change)
+      add_step(undo, Undo::StreamStep.new(stream, change))
       entry
     end
 
@@ -233,7 +233,7 @@ module Tremula
       change_existing(Data::StreamData, "a stream", 0_i64) do |stream|
         change = Data::StreamData::Change.new(stream) if @undo
         removed = stream.trim!(max_len: max_len, max_age_ms: max_age_ms, now: now, change: change)
-        @undo.try { |undo| undo.steps << Undo::StreamStep.new(stream, change) if change }
+        @undo.try { |undo| add_step(undo, Undo::StreamStep.new(stream, change)) if change }
         changed = removed > 0
         removed
       end
@@ -299,7 +299,7 @@ module Tremula
       members = members.select { |member| seen.add?(member) }.map { |member| zset.stored(member) }
       before = members.map { |member| zset.score(member) }
       result = yield
-      undo.steps << Undo::ScoresStep.new(zset, members.map_with_index { |member, i| Undo::Score.new(member, before[i], zset.score(member)) })
+      add_step(undo, Undo::ScoresStep.new(zset, members.map_with_index { |member, i| Undo::Score.new(member, before[i], zset.score(member)) }))
       result
     end
 
@@ -322,7 +322,7 @@ module Tremula
     def zset_pop(segments : Path, max : Bool = false, count : Int32 = 1, now : Time = Time.utc) : Array(Data::SortedSetData::Item)
       change_existing(Data::SortedSetData, "a sorted set", Array(Data::SortedSetData::Item).new) do |zset|
         items = max ? zset.pop_max(count) : zset.pop_min(count)
-        @undo.try { |undo| undo.steps << Undo::ScoresStep.new(zset, items.map { |item| Undo::Score.new(item.member, item.score, nil) }) }
+        @undo.try { |undo| add_step(undo, Undo::ScoresStep.new(zset, items.map { |item| Undo::Score.new(item.member, item.score, nil) })) }
         changed = !items.empty?
         items
       end
@@ -424,7 +424,7 @@ module Tremula
       change(Data::TimeSeriesData, "a time series", Data::TimeSeriesData.new(max_age_ms: max_age_ms, max_len: max_len)) do |series|
         change = Data::TimeSeriesData::Change.new if @undo
         sample = series.add(value, timestamp_ms: timestamp_ms, max_age_ms: max_age_ms, max_len: max_len, now: now, change: change)
-        @undo.try { |undo| undo.steps << Undo::SeriesStep.new(series, change) if change }
+        @undo.try { |undo| add_step(undo, Undo::SeriesStep.new(series, change)) if change }
         sample
       end
     end
@@ -484,7 +484,7 @@ module Tremula
       byte = handle.ptr + (offset >> 3)
       old = byte.value
       _, old_bit = Data::Bitmap.set_bit(Bytes.new(byte, 1), offset & 7, value)
-      @undo.try { |undo| undo.steps << Undo::ByteStep.new(byte, old) unless old == byte.value || undo.own?(node) }
+      @undo.try { |undo| add_step(undo, Undo::ByteStep.new(byte, old)) unless old == byte.value || undo.own?(node) }
       old_bit
     end
 
