@@ -78,8 +78,8 @@ module Tremula
     end
 
     private def load_certificate : OpenSSL::SSL::Context::Server?
-      cert = @config.tls_cert || return nil
-      key = @config.tls_key || return nil
+      cert = @config.tls_cert || return
+      key = @config.tls_key || return
       context = OpenSSL::SSL::Context::Server.new
       context.certificate_chain = cert
       context.private_key = key

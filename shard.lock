@@ -50,7 +50,7 @@ shards:
 
   tremula:
     git: https://github.com/tremula-dev/tremula.git
-    version: 0.1.0+git.commit.3435f6dbb8758372beec8be317163aa65d43f1d6
+    version: 0.1.0+git.commit.698dbb7768d0f88bd98744a31c436876d1177aca
 
   xxhash:
     git: https://github.com/algo-cr/xxhash.git

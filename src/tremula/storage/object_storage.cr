@@ -75,7 +75,7 @@ module Tremula
       # Raises `DamagedError` if the object isn't what was stored.
       def get?(name : String) : Bytes?
         verified(name) do
-          bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return nil
+          bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return
           Envelope.unwrap(name, bytes, @formats)
         end
       end
@@ -89,9 +89,9 @@ module Tremula
           rescue ObjectStore::NotFoundError | File::NotFoundError
             nil
           end
-          return nil unless bytes
+          return unless bytes
           Envelope.head?(name, bytes, @formats) || begin
-            bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return nil
+            bytes = repeated(Operation::Get) { @store.get_if_exists("#{@prefix}#{name}") } || return
             Envelope.head?(name, bytes, @formats) || raise DamagedError.new("#{name} in the object store is damaged: it is too short")
           end
         end
@@ -206,12 +206,10 @@ module Tremula
       def probe : Nil
         return if @probing.swap(true)
         spawn do
-          begin
-            attempt(Operation::Get) { @store.get_if_exists("#{@prefix}probe") }
-          rescue
-          ensure
-            @probing.set(false)
-          end
+          attempt(Operation::Get) { @store.get_if_exists("#{@prefix}probe") }
+        rescue
+        ensure
+          @probing.set(false)
         end
       end
 

@@ -23,12 +23,12 @@ module Tremula
       end
 
       macro inherited
-        register_command {{@type.id.gsub(/\A.*:/, "").id}}
+        register_command {{ @type.id.gsub(/\A.*:/, "").id }}
       end
 
       macro register_command(command)
         def self.command_name
-          {{command.id.stringify.downcase}}
+          {{ command.id.stringify.downcase }}
         end
 
         ::Tremula::Commands::MAP[command_name] = self
@@ -123,9 +123,9 @@ module Tremula
 
     macro define(command, for type = Command, key_index = 1)
       module ::Tremula::Commands
-        struct {{command.id.upcase}} < {{type}}
+        struct {{ command.id.upcase }} < {{ type }}
           def call
-            {{yield}}
+            {{ yield }}
           end
         end
       end

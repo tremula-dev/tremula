@@ -57,7 +57,7 @@ module Tremula
 
     # Zero-allocation lookup by raw UTF-8 byte slice!
     def get_bytes?(key_bytes : Bytes) : V?
-      return nil if @size == 0
+      return if @size == 0
       h = hash_bytes(key_bytes)
       if slots = @slots
         ptr = slots.to_unsafe
@@ -66,7 +66,7 @@ module Tremula
           slot = ptr[idx]
           case slot.state
           when EMPTY
-            return nil
+            return
           when OCCUPIED
             if slot.hash == h && slot.key.to_slice == key_bytes
               return slot.value
@@ -138,7 +138,7 @@ module Tremula
     end
 
     def delete_bytes(key_bytes : Bytes) : V?
-      return nil if @size == 0
+      return if @size == 0
       h = hash_bytes(key_bytes)
 
       if slots = @slots
@@ -148,7 +148,7 @@ module Tremula
           slot = ptr[idx]
           case slot.state
           when EMPTY
-            return nil
+            return
           when OCCUPIED
             if slot.hash == h && slot.key.to_slice == key_bytes
               old = slot.value

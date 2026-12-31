@@ -79,7 +79,7 @@ module Tremula
 
       # The head of an object of which `bytes` is the beginning. Nil if that isn't enough.
       def self.head?(name : String, bytes : Bytes, supported : Range(Int32, Int32)) : Bytes?
-        return nil if bytes.size >= SIZE && bytes.size < SIZE + order.decode(UInt32, bytes[8, 4])
+        return if bytes.size >= SIZE && bytes.size < SIZE + order.decode(UInt32, bytes[8, 4])
         bytes[SIZE, check_head(name, bytes, supported)]
       end
 

@@ -36,13 +36,13 @@ describe Tremula::Wire do
       decoded["str"].should eq "hello"
       decoded["int"].should eq -999_i64
       decoded["float"].should eq 3.14159
-      decoded["bool"].should eq true
+      decoded["bool"].should be_true
       decoded["nil"].should be_nil
       decoded["bytes"].should eq token
       decoded["time"].should eq now
       decoded["tags"].should eq tags
       decoded["list"].should eq ["a", 1_i64, false]
-      decoded["nested"].as(Hash(String, Tremula::Value))["ok"].should eq true
+      decoded["nested"].as(Hash(String, Tremula::Value))["ok"].should be_true
     end
 
     it "round-trips Request envelopes" do
@@ -60,7 +60,7 @@ describe Tremula::Wire do
       decoded.path.should eq "sessions.abc.views"
       decoded.value.should eq 42_i64
       decoded.opts.not_nil!["ttl_ms"].should eq 5000_i64
-      decoded.opts.not_nil!["nx"].should eq true
+      decoded.opts.not_nil!["nx"].should be_true
     end
 
     it "rejects nested forged CBOR lengths without huge allocations" do

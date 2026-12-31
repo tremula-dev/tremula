@@ -371,22 +371,20 @@ class CrashWorkload
     write_id = [session, id, id] of Tremula::Value
     deadline = Time.instant + 40.seconds
     loop do
-      begin
-        # Mostly the same one, so that this doesn't use up the ports of the machine.
-        server = clients.first_key?
-        if server.nil? || server.closed? || clients[server].closed?
-          clients.each_value(&.close)
-          clients.clear
-          server = @cluster.alive.sample
-          clients[server] = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
-        end
-        clients[server].call(op, path, value, options(write_id: write_id))
-        return
-      rescue ex : IO::Error | Tremula::ClientError | IndexError | NilAssertionError
-        raise ex if ex.is_a?(Tremula::ClientError) && !ex.code.in?("TRYAGAIN", "CLOSED")
-        raise ex if Time.instant > deadline
-        sleep 10.milliseconds
+      # Mostly the same one, so that this doesn't use up the ports of the machine.
+      server = clients.first_key?
+      if server.nil? || server.closed? || clients[server].closed?
+        clients.each_value(&.close)
+        clients.clear
+        server = @cluster.alive.sample
+        clients[server] = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
       end
+      clients[server].call(op, path, value, options(write_id: write_id))
+      return
+    rescue ex : IO::Error | Tremula::ClientError | IndexError | NilAssertionError
+      raise ex if ex.is_a?(Tremula::ClientError) && !ex.code.in?("TRYAGAIN", "CLOSED")
+      raise ex if Time.instant > deadline
+      sleep 10.milliseconds
     end
   end
 

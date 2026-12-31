@@ -40,7 +40,7 @@ module Tremula
     end
 
     def pop? : ExpiryEntry?
-      return nil if @heap.empty?
+      return if @heap.empty?
       top = @heap[0]
       last = @heap.pop
       unless @heap.empty?

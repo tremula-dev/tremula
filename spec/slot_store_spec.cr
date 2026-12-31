@@ -254,7 +254,8 @@ describe Tremula::Storage::SlotStore do
         when 5, 6
           next if stored == history.size - 1
           list = (stored + 1...history.size).map { |seq| Entry.new(seq.to_i64, history[seq], Time.utc(2026, 1, 1), "#{history[seq]}/#{seq}".to_slice) }
-          store.write_segment("n", segment += 1, [section(0, term, base, list)])
+          segment += 1
+          store.write_segment("n", segment, [section(0, term, base, list)])
           stored = history.size - 1
           extra = false
         when 7
@@ -274,10 +275,12 @@ describe Tremula::Storage::SlotStore do
           short_base = short.size.to_i64 - 1
           rng.rand(3).times { short << term }
           list = (stored + 1...short.size).map { |seq| Entry.new(seq.to_i64, short[seq], Time.utc(2026, 1, 1), "#{short[seq]}/#{seq}".to_slice) }
-          store.write_segment("n", segment += 1, [section(0, term, short_base, list, stored + 1_i64)])
+          segment += 1
+          store.write_segment("n", segment, [section(0, term, short_base, list, stored + 1_i64)])
           term += 1
           base = history.size.to_i64 - 1
-          store.write_segment("n", segment += 1, [section(0, term, base, [] of Entry, stored + 1_i64)])
+          segment += 1
+          store.write_segment("n", segment, [section(0, term, base, [] of Entry, stored + 1_i64)])
           extra = true
         else
           # A new primary loads the slot, while the old one goes on for a while.
@@ -295,8 +298,12 @@ describe Tremula::Storage::SlotStore do
           history[0..stored].should eq certain
           base = history.size.to_i64 - 1
           stored = result.certain.to_i
-          store.write_segment("n", segment += 1, [section(0, term, base, [] of Entry, stored + 1_i64)])
-          late.each { |section| store.write_segment("n", segment += 1, [section]) }
+          segment += 1
+          store.write_segment("n", segment, [section(0, term, base, [] of Entry, stored + 1_i64)])
+          late.each do |section|
+            segment += 1
+            store.write_segment("n", segment, [section])
+          end
           late.clear
           extra = stored < base
         end

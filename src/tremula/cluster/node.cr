@@ -1268,7 +1268,7 @@ module Tremula
           current, buffer = @incoming[slot.id]? || return "retry"
           return "retry" unless current == transfer
           buffer.write(request.value.as(Bytes))
-          next nil if part < parts - 1
+          next if part < parts - 1
           @incoming.delete(slot.id)
           buffer
         end

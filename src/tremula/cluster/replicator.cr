@@ -365,7 +365,7 @@ module Tremula
       private def send_slot(connection : Client, slot : Slot, term : Int64, since : Int64) : Int64?
         io = IO::Memory.new(Math.max(1024, slot.snapshot_bytes))
         seq, last_term, stored, tail = slot.synchronize do
-          return nil unless slot.role.primary? && slot.term == term
+          return unless slot.role.primary? && slot.term == term
           slot.hold(@peer.id, slot.log.last_seq)
           Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, 2_u64)
           dumped_seq, dumped_term = slot.dump_cbor(io)
@@ -387,7 +387,7 @@ module Tremula
               "since" => since,
             }
           ), forwarded: true, timeout: LOAD_TIMEOUT)
-          return nil unless reply == "ok"
+          return unless reply == "ok"
         end
         seq
       end

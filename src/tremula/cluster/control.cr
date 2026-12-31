@@ -66,7 +66,7 @@ module Tremula
 
       def self.latest(storage : Storage::ObjectStorage) : Manifest?
         3.times do
-          newest = storage.list(PREFIX).last? || return nil
+          newest = storage.list(PREFIX).last? || return
           if bytes = storage.get?(newest)
             return Manifest.decode(bytes)
           end

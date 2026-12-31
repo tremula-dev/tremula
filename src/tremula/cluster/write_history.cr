@@ -87,7 +87,7 @@ module Tremula
       # The result of a write that has been applied already. Raises if it was answered so
       # long ago that the result is gone.
       def find(id : WriteId) : Result?
-        session = @sessions[id.session]? || return nil
+        session = @sessions[id.session]? || return
         if result = session.results[id.number]?
           return result
         end

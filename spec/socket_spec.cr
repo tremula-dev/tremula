@@ -38,7 +38,8 @@ describe "Sockets" do
       sleep 100.milliseconds
 
       far.read_timeout = 5.seconds
-      far.read_fully(data = Bytes.new(BYTES))
+      data = Bytes.new(BYTES)
+      far.read_fully(data)
       data.all?(1_u8).should be_true
       written.receive.should be_nil
       far.puts "done"

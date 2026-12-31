@@ -444,8 +444,8 @@ module Tremula
     # allocating a sub-navigator, `Array(PathSegment)`, or raising exceptions on misses.
     private def resolve_filter_node(item : Node, expr : Pathological::PathExpression, params : Indexable(Pathological::ParamValue)) : Node?
       if key = expr.single_key
-        map = item.map? || return nil
-        child = map[key]? || return nil
+        map = item.map? || return
+        child = map[key]? || return
         return child.expired?(@now) ? nil : child
       end
 
@@ -457,30 +457,30 @@ module Tremula
         seg = segs.unsafe_fetch(i)
         case seg
         when Pathological::KeySegment
-          map = cur.map? || return nil
-          child = map[seg.key]? || return nil
-          return nil if child.expired?(@now)
+          map = cur.map? || return
+          child = map[seg.key]? || return
+          return if child.expired?(@now)
           cur = child
         when Pathological::ParamKeySegment
-          map = cur.map? || return nil
-          key = params[seg.slot].as?(String) || return nil
-          child = map[key]? || return nil
-          return nil if child.expired?(@now)
+          map = cur.map? || return
+          key = params[seg.slot].as?(String) || return
+          child = map[key]? || return
+          return if child.expired?(@now)
           cur = child
         when Pathological::IndexSegment
-          list = cur.list? || return nil
+          list = cur.list? || return
           idx = seg.index < 0 ? list.size + seg.index : seg.index
-          return nil if idx < 0 || idx >= list.size
+          return if idx < 0 || idx >= list.size
           child = list.unsafe_fetch(idx)
-          return nil if child.expired?(@now)
+          return if child.expired?(@now)
           cur = child
         when Pathological::ParamIndexSegment
-          list = cur.list? || return nil
+          list = cur.list? || return
           pidx = Pathological::Plan.extract_index_param(params, seg.slot)
           idx = pidx < 0 ? list.size + pidx : pidx
-          return nil if idx < 0 || idx >= list.size
+          return if idx < 0 || idx >= list.size
           child = list.unsafe_fetch(idx)
-          return nil if child.expired?(@now)
+          return if child.expired?(@now)
           cur = child
         else
           sub = TreeNavigator.new(cur, @now, @budget)
@@ -488,7 +488,7 @@ module Tremula
             sub.navigate(Pathological::Plan.from_segments(segs[i..-1]), params)
             return sub.current
           rescue Pathological::Error
-            return nil
+            return
           end
         end
         i &+= 1
@@ -504,8 +504,6 @@ module Tremula
         param_to_value(params[expr.slot])
       when Pathological::PathExpression
         resolve_filter_node(item, expr, params).try(&.to_value(@now))
-      else
-        nil
       end
     end
 
@@ -552,7 +550,6 @@ module Tremula
       case val
       when Int64   then val.to_f64
       when Float64 then val
-      else              nil
       end
     end
 

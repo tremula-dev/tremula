@@ -16,14 +16,12 @@ end
 
 private def wait_for_server(port : Int32) : Nil
   50.times do
-    begin
-      c = Tremula::Client.new("127.0.0.1", port)
-      c.ping
-      c.close
-      return
-    rescue
-      sleep 20.milliseconds
-    end
+    c = Tremula::Client.new("127.0.0.1", port)
+    c.ping
+    c.close
+    return
+  rescue
+    sleep 20.milliseconds
   end
   raise "Server on port #{port} did not become ready"
 end

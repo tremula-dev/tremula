@@ -662,7 +662,7 @@ module Tremula
       end
 
       private def extract_expiry(opts : Hash(String, Value)?, now : Time) : Time?
-        return nil unless opts
+        return unless opts
         if exp = opts["expires_at"]?.as?(Time)
           return exp
         end
@@ -679,23 +679,23 @@ module Tremula
       end
 
       private def opt_int64(opts : Hash(String, Value)?, key : String) : Int64?
-        return nil unless opts
+        return unless opts
         ValueHelpers.as_int64(opts[key]?)
       end
 
       private def opt_float64(opts : Hash(String, Value)?, key : String) : Float64?
-        return nil unless opts
+        return unless opts
         ValueHelpers.as_float64(opts[key]?)
       end
 
       private def opt_string(opts : Hash(String, Value)?, key : String) : String?
-        return nil unless opts
+        return unless opts
         ValueHelpers.as_string(opts[key]?)
       end
 
       private def opt_string_array(opts : Hash(String, Value)?, key : String) : Array(String)?
-        return nil unless opts
-        arr = opts[key]?.as?(Array(Value)) || return nil
+        return unless opts
+        arr = opts[key]?.as?(Array(Value)) || return
         arr.map { |v| v.as?(String) || raise ClientError.new("ERR", "#{key} must contain strings") }
       end
 

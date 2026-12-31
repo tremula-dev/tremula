@@ -124,7 +124,7 @@ module Tremula
       # The entries after `seq`, up to `last` and to about `max_bytes`. Nil if they
       # aren't all there any more.
       def after(seq : Int64, last : Int64 = @last_seq, max_bytes : Int64 = Int64::MAX) : Array(Entry)?
-        return nil if seq < @start_seq || seq > @last_seq
+        return if seq < @start_seq || seq > @last_seq
         from, to = (seq - @start_seq).to_i, (last - @start_seq).to_i
         # Counted first, because there can be very many, and an array that grows leaves its smaller buffers behind.
         count = 0

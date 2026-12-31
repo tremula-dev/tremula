@@ -15,9 +15,9 @@ module Tremula
         grown = nil.as(Int64?)
         if trace(segments, now)
           %node = @trail.last
-          {{block.args.first}} = %node.value.as?({{type}}) || raise wrong_type(%node, {{label}})
+          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
           %result = begin
-            {{block.body}}
+            {{ block.body }}
           end
           if changed
             grown ? grow(%node, grown) : recount(%node)
@@ -28,11 +28,11 @@ module Tremula
           # The block runs before anything is created, because it may raise.
           @trail.pop if @trail.size > segments.size
           check_creatable!(segments)
-          {{block.args.first}} = {{fresh}}
+          {{ block.args.first }} = {{ fresh }}
           %result = begin
-            {{block.body}}
+            {{ block.body }}
           end
-          put(segments, now) { |version| Node.new({{block.args.first}}, version: version) }
+          put(segments, now) { |version| Node.new({{ block.args.first }}, version: version) }
           %result
         end
       end
@@ -44,11 +44,11 @@ module Tremula
         validate_concrete_path!(segments)
         if trace(segments, now)
           %node = @trail.last
-          {{block.args.first}} = %node.value.as?({{type}}) || raise wrong_type(%node, {{label}})
+          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
           changed = true
           grown = nil.as(Int64?)
           %result = begin
-            {{block.body}}
+            {{ block.body }}
           end
           if changed
             grown ? grow(%node, grown) : recount(%node)
@@ -56,7 +56,7 @@ module Tremula
           end
           %result
         else
-          {{absent}}
+          {{ absent }}
         end
       end
     end
@@ -66,10 +66,10 @@ module Tremula
       validate_concrete_path!(segments)
       read(segments, now) do |%node|
         if %node
-          {{block.args.first}} = %node.value.as?({{type}}) || raise wrong_type(%node, {{label}})
-          {{block.body}}
+          {{ block.args.first }} = %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }})
+          {{ block.body }}
         else
-          {{absent}}
+          {{ absent }}
         end
       end
     end

@@ -79,7 +79,7 @@ module Tremula
     end
 
     private def route_dotted(dp : DottedPath) : {Int32, Int32}?
-      result = @router.route_dotted(dp) || return nil
+      result = @router.route_dotted(dp) || return
       (shard = @pinned) ? {shard.id, result[1]} : result
     end
 
@@ -581,7 +581,7 @@ module Tremula
         end
       end
 
-      return nil unless found_any
+      return unless found_any
       return merged_map if merged_map
       return merged_list if merged_list
       scalar_hit

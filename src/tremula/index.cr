@@ -34,12 +34,12 @@ module Tremula
     end
 
     # What a change at `segments` affects: one entity, every entity (nil), or nothing.
-    def affected_by(segments : Array(Pathological::PathSegment)) : String | Nil | Bool
+    def affected_by(segments : Array(Pathological::PathSegment)) : String | Bool?
       @prefix_keys.each_with_index do |key, i|
-        return nil if i >= segments.size
+        return if i >= segments.size
         return false unless segments[i].as?(Pathological::KeySegment).try(&.key) == key
       end
-      return nil if segments.size == @prefix_keys.size
+      return if segments.size == @prefix_keys.size
       entity = segments[@prefix_keys.size].as?(Pathological::KeySegment) || return false
       "#{@prefix}.#{entity.key}"
     end

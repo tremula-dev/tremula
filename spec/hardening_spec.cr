@@ -130,7 +130,7 @@ describe Tremula::Config do
       drain_on_shutdown: true
       acls:
         - "secret123:app:*=rwsa"
-    YAML
+      YAML
 
     config.host.should eq "0.0.0.0"
     config.port.should eq 7500

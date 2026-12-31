@@ -91,7 +91,7 @@ module Tremula
         max_requests_per_second: max_requests_per_second,
         max_request_bytes: max_request_bytes
       ) do |broker|
-        next nil unless storage && control
+        next unless storage && control
         auth.peer_secrets = secrets = Server.resolve(peer_secrets, control.manifest)
         address = advertise_host || (host.in?("0.0.0.0", "::") ? System.hostname : host)
         Cluster::Node.new(
@@ -416,7 +416,6 @@ module Tremula
       dp = case raw.path_kind
            when .text?   then DottedPath.try_parse(path)
            when .binary? then Pathological::EncodedPath.try_parse(path)
-           else               nil
            end
       return false unless dp
 
@@ -993,7 +992,7 @@ module Tremula
     end
 
     def lookup_plan(handle : Bytes) : Pathological::Plan?
-      return nil unless ClientConnection.handle_bytes?(handle)
+      return unless ClientConnection.handle_bytes?(handle)
       id = IO::ByteFormat::BigEndian.decode(UInt32, handle[2, 4])
       @prepared_plans[id]?
     end

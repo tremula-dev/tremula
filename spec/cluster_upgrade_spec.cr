@@ -23,7 +23,10 @@ describe "Upgrading a cluster" do
       seen = Set(String).new
       counts = Hash(String, Int64).new(0_i64)
       count = ->(server : Tremula::Server) do
-        20.times { |i| cluster.client(server).incr("k#{i}", consistency: "durable").should eq(counts["k#{i}"] += 1) }
+        20.times do |i|
+          expected = counts["k#{i}"] += 1
+          cluster.client(server).incr("k#{i}", consistency: "durable").should eq(expected)
+        end
       end
 
       cluster.formats = 1..2

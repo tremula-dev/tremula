@@ -40,7 +40,7 @@ describe "Tremula Server & Client (Binary CBOR Wire Protocol)" do
 
       # Verify routing metadata
       route = client.shard_route("sessions.s100.views")
-      route["single_shard"].should eq true
+      route["single_shard"].should be_true
       route["owner_key"].should eq "sessions.s100"
 
       # Verify pipelining preserves request ordering

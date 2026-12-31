@@ -187,7 +187,7 @@ private class FlakyStore
   end
 
   def get_if_exists(path : String) : Bytes?
-    bytes = @store.get_if_exists(path).try(&.dup) || return nil
+    bytes = @store.get_if_exists(path).try(&.dup) || return
     bytes[-1] ^= 1 if @wrong > 0
     @wrong -= 1
     bytes

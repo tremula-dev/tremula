@@ -607,7 +607,7 @@ module Tremula
       # Stops all writes, and returns the last one that has been made.
       def block : Int64?
         synchronize do
-          return nil unless @role.primary?
+          return unless @role.primary?
           @blocked = true
           @log.last_seq
         end
@@ -812,31 +812,30 @@ module Tremula
       end
 
       private def repeat_fast(entry : Entry) : Commands::Response?
-        return nil unless @dispatcher.engine.indexes.empty?
+        return unless @dispatcher.engine.indexes.empty?
         raw = Wire::Codec.decode_raw_request(entry.payload)
-        return nil if raw.opts
+        return if raw.opts
         op = raw.op
-        return nil unless op == "incr" || op == "set" || op == "del" || op == "stream.add"
-        return nil if raw.has_stream_opts? && op != "stream.add"
+        return unless op == "incr" || op == "set" || op == "del" || op == "stream.add"
+        return if raw.has_stream_opts? && op != "stream.add"
 
         if op == "del"
-          return nil if raw.has_value?
+          return if raw.has_value?
         elsif op == "incr"
-          return nil unless raw.raw_value_bytes.nil? && raw.raw_cbor_value.nil? && (raw.value.nil? || raw.value.is_a?(Int64))
+          return unless raw.raw_value_bytes.nil? && raw.raw_cbor_value.nil? && (raw.value.nil? || raw.value.is_a?(Int64))
         elsif op == "stream.add"
-          return nil if raw.value.nil?
+          return if raw.value.nil?
         else # set
-          return nil unless raw.raw_value_bytes || raw.raw_cbor_value || raw.value.is_a?(Int64 | Float64 | Bool | Time)
+          return unless raw.raw_value_bytes || raw.raw_cbor_value || raw.value.is_a?(Int64 | Float64 | Bool | Time)
         end
 
-        path = raw.path_bytes || return nil
+        path = raw.path_bytes || return
         dp = case raw.path_kind
              when .text?   then DottedPath.try_parse(path)
              when .binary? then Pathological::EncodedPath.try_parse(path)
-             else               nil
              end
-        return nil unless dp
-        _, depth = @dispatcher.engine.router.route_dotted(dp) || return nil
+        return unless dp
+        _, depth = @dispatcher.engine.router.route_dotted(dp) || return
 
         @shard.record(entry.time) do |time|
           case op

@@ -88,7 +88,7 @@ end
 # The state without what has expired, and without the order that maps are stored in.
 private def visible(raw : Tremula::Value, now : Time) : Tremula::Value
   tag, version, expires_at, idle, payload = raw.as(Array(Tremula::Value))
-  return nil if expires_at.is_a?(Time) && expires_at <= now
+  return if expires_at.is_a?(Time) && expires_at <= now
   shown = [] of Tremula::Value
   case tag
   when "map"

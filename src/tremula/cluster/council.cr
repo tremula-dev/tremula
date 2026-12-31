@@ -821,17 +821,15 @@ module Tremula
       private def act(what : String, &block : ->) : Nil
         @busy.set(true)
         Background.start do
-          begin
-            block.call
-            @failures = 0
-            @suspected_at = nil
-          rescue ex
-            Log.warn { "#{what}: #{ex.message}" } if @failures == 0
-            @failures += 1
-            @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
-          ensure
-            @busy.set(false)
-          end
+          block.call
+          @failures = 0
+          @suspected_at = nil
+        rescue ex
+          Log.warn { "#{what}: #{ex.message}" } if @failures == 0
+          @failures += 1
+          @retry_at = Cluster.clock + Math.min(250, 10 << Math.min(@failures, 7))
+        ensure
+          @busy.set(false)
         end
       end
 
@@ -884,7 +882,7 @@ module Tremula
       end
 
       private def accepted(reply : Hash(String, Value)) : Vote::Accepted?
-        ballot = reply["accepted"]? || return nil
+        ballot = reply["accepted"]? || return
         Vote::Accepted.new(Ballot.from_value(ballot), Manifest.decode(reply["manifest"].as(Bytes)))
       end
 
@@ -934,11 +932,11 @@ module Tremula
       # Returns nil if the node can't be reached.
       private def consult(id : String, base : Manifest, request : Wire::Request) : Hash(String, Value)?
         return vote(request) if id == @id
-        line = @lines[id]? || return nil
+        line = @lines[id]? || return
         deadline = Cluster.clock + @timeout_ms
         client = line.client
         while client.nil? || client.closed?
-          return nil if line.crashed? || Cluster.clock > deadline
+          return if line.crashed? || Cluster.clock > deadline
           sleep 1.millisecond
           client = line.client
         end
@@ -1064,7 +1062,7 @@ module Tremula
           break if near.size < needed
           ballot = Ballot.new(@round.add(1) + 1, @id)
           poll = ask(near, near.size, base) { |id| prepare_request(id, base.epoch + 1, ballot, seal: true) }
-          return nil if @control.manifest.epoch > base.epoch
+          return if @control.manifest.epoch > base.epoch
           if poll.agreed.size >= needed
             sleep (@permit_ms + 1).milliseconds
             return (accepted + poll.agreed.compact_map { |reply| accepted(reply) }).max_by?(&.ballot).try(&.manifest)

@@ -81,7 +81,7 @@ module Tremula
 
       # The slot and depth of a path if this node may answer an ordinary read of it.
       def local_route(dp : DottedPath | Pathological::EncodedPath) : {Slot, Int32}?
-        id, depth = @engine.router.route_dotted(dp) || return nil
+        id, depth = @engine.router.route_dotted(dp) || return
         slot = @slots[id]
         {slot, depth} if slot.readable?(Consistency::Eventual, freshness_limit)
       end
@@ -137,7 +137,7 @@ module Tremula
       end
 
       private def relay_to(node : NodeInfo) : NodeInfo?
-        return nil unless @council.unreachable?(node.id)
+        return unless @council.unreachable?(node.id)
         relays = @council.relays(node.id)
         @manifest.nodes[relays.sample]? unless relays.empty?
       end
@@ -184,7 +184,7 @@ module Tremula
       # The other node whose changes a request from a node is about, if any.
       def followed_node(request : Wire::Request) : NodeInfo?
         id = request.opts.try(&.["node"]?).as?(String)
-        return nil if id.nil? || id == @id
+        return if id.nil? || id == @id
         @manifest.nodes[id]? || raise ClientError.new("TRYAGAIN", "Node #{id} is unknown here")
       end
 
@@ -292,10 +292,10 @@ module Tremula
 
       # The node to follow the changes of a path on, if it isn't this one.
       def remote_primary(path : String) : NodeInfo?
-        id = slot_of(path) || return nil
+        id = slot_of(path) || return
         deadline = Cluster.clock + @settings.request_timeout.total_milliseconds.to_i64
         loop do
-          return nil if @slots[id].writable?
+          return if @slots[id].writable?
           manifest = @manifest
           node = manifest.slots[id].primary.try { |primary| manifest.nodes[primary]? }
           return node if node && node.id != @id

@@ -320,7 +320,7 @@ module Tremula
             files.each { |file| flush_to_disk(file) }
           rescue ex : IO::Error
             @writing.synchronize { fail(ex) unless @closed }
-            next nil
+            next
           ensure
             files[...-1].each(&.close)
           end
@@ -451,7 +451,7 @@ module Tremula
       private def check_header(name : String) : Array(String)?
         line = File.open(File.join(@directory, name), &.gets('\n', 1024, chomp: false)) || ""
         # The process ended when it had just created the file.
-        return nil unless line.ends_with?('\n')
+        return unless line.ends_with?('\n')
         fields = line.chomp.split(' ', 3)
         unless fields.size == 3 && fields[0] == FORMAT
           raise Error.new("#{File.join(@directory, name)} isn't a journal")

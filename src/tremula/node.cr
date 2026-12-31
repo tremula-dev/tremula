@@ -187,7 +187,7 @@ module Tremula
 
     # Materializes the node into a wire `Value`, without expired descendants.
     def to_value(now : Time = Time.utc) : Value
-      return nil if expired?(now)
+      return if expired?(now)
 
       case v = @value
       when MapData
@@ -220,8 +220,6 @@ module Tremula
         v.to_value
       when String, Bytes, Int64, Float64, Bool, Time
         v
-      else
-        nil
       end
     end
 

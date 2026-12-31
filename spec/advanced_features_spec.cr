@@ -49,7 +49,7 @@ describe "Tremula Advanced Features & Optimizations" do
       t0 = Time.utc(2026, 12, 24, 12, 0, 0)
 
       acq1 = engine.lease_acquire("leases.job_1", ttl_ms: 5000_i64, owner: "worker-a", now: t0)
-      acq1["acquired"].should eq true
+      acq1["acquired"].should be_true
       fence1 = acq1["fence"].as(Int64).to_u64
 
       # Attach owned scratch state under the lease
@@ -57,13 +57,13 @@ describe "Tremula Advanced Features & Optimizations" do
 
       # Competing worker cannot acquire while active
       acq2 = engine.lease_acquire("leases.job_1", ttl_ms: 5000_i64, owner: "worker-b", now: t0 + 1.second)
-      acq2["acquired"].should eq false
+      acq2["acquired"].should be_false
       acq2["owner"].should eq "worker-a"
 
       # Renew with wrong fence fails; right fence succeeds and advances fence token
-      engine.lease_renew("leases.job_1", fence1 + 999_u64, 5000_i64, now: t0 + 2.seconds)["renewed"].should eq false
+      engine.lease_renew("leases.job_1", fence1 + 999_u64, 5000_i64, now: t0 + 2.seconds)["renewed"].should be_false
       renewed = engine.lease_renew("leases.job_1", fence1, 5000_i64, now: t0 + 2.seconds)
-      renewed["renewed"].should eq true
+      renewed["renewed"].should be_true
       fence2 = renewed["fence"].as(Int64).to_u64
       (fence2 > fence1).should be_true
 
@@ -94,7 +94,7 @@ describe "Tremula Advanced Features & Optimizations" do
         ] of Tremula::Value,
       })
       res1 = disp.execute(ok_batch).as(Hash(String, Tremula::Value))
-      res1["committed"].should eq true
+      res1["committed"].should be_true
       engine.get("accounts.a1.credits").should eq 15_i64
       engine.list_len("accounts.a1.items").should eq 1_i64
       engine.stream_len("accounts.a1.events").should eq 1_i64
@@ -108,7 +108,7 @@ describe "Tremula Advanced Features & Optimizations" do
         ] of Tremula::Value,
       })
       res2 = disp.execute(fail_batch).as(Hash(String, Tremula::Value))
-      res2["committed"].should eq false
+      res2["committed"].should be_false
       res2["failed_guard"].should eq 0_i64
       engine.get("accounts.a1.credits").should eq 15_i64
     end

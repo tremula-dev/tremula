@@ -15,7 +15,7 @@ module Tremula
     # The memory that the process has, without files that the system keeps in memory. Nil if the
     # system doesn't tell, which is so everywhere but on Linux.
     def self.used(path : String = "/proc/self/status") : Int64?
-      line = File.read_lines(path).find(&.starts_with?("RssAnon:")) || return nil
+      line = File.read_lines(path).find(&.starts_with?("RssAnon:")) || return
       line.split[1]?.try(&.to_i64?).try(&.*(1024))
     rescue File::Error | IO::Error
       nil
@@ -64,7 +64,7 @@ module Tremula
         limit = File.read(path).strip.to_i64?
         # The older interface has a very large number instead of none.
         return limit if limit && limit < 1_i64 << 60
-        return nil
+        return
       end
       nil
     rescue File::Error | IO::Error

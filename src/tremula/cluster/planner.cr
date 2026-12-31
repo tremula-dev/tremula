@@ -344,7 +344,8 @@ module Tremula
           if heir = slot.in_sync.min_by? { |id| load.primaries[id] }
             slot.promote(heir, keep_old: false)
           else
-            slot.reload(heir = backup)
+            heir = backup
+            slot.reload(heir)
           end
           next if heir.nil?
           load.primaries[heir] += 1

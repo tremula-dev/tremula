@@ -153,11 +153,9 @@ describe "Wire protocol" do
         "trailing bytes"   => "01 01",
         "deep nesting"     => "81" * 5000 + "01",
       }.each do |name, bytes|
-        begin
-          Tremula::Wire::Codec.decode_value(hex(bytes))
-          fail "accepted #{name}"
-        rescue Tremula::Wire::DecodeError
-        end
+        Tremula::Wire::Codec.decode_value(hex(bytes))
+        fail "accepted #{name}"
+      rescue Tremula::Wire::DecodeError
       end
     end
   end

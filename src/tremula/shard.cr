@@ -890,7 +890,7 @@ module Tremula
 
     private def stored_node(segments : Path) : Node?
       node = @root
-      segments.each { |segment| node = stored_child(node, segment) || return nil }
+      segments.each { |segment| node = stored_child(node, segment) || return }
       node
     end
 
@@ -898,8 +898,8 @@ module Tremula
     private def live_node(segments : Path, now : Time) : Node?
       node = @root
       segments.each do |segment|
-        node = stored_child(node, segment) || return nil
-        return nil if node.expired?(now)
+        node = stored_child(node, segment) || return
+        return if node.expired?(now)
       end
       node
     end
@@ -912,7 +912,7 @@ module Tremula
     # The child if it hasn't expired. Counts as an access to it.
     @[AlwaysInline]
     private def visit(child : Node?, now : Time) : Node?
-      return nil if child.nil? || child.expired?(now)
+      return if child.nil? || child.expired?(now)
       if idle = child.idle_ttl_ms
         restart_idle(child, idle, now)
       end
@@ -943,14 +943,14 @@ module Tremula
       current = @root
       dp.size.times do |i|
         map = current.map? || raise wrong_type(current, "a map")
-        current = visit(map.get_bytes?(dp.segment_bytes(i)), now) || return nil
+        current = visit(map.get_bytes?(dp.segment_bytes(i)), now) || return
       end
       current
     end
 
     private def find(segments : Path, now : Time) : Node?
       current = @root
-      segments.each { |segment| current = visit(stored_child(current, segment), now) || return nil }
+      segments.each { |segment| current = visit(stored_child(current, segment), now) || return }
       current
     end
 
@@ -982,7 +982,7 @@ module Tremula
     private def query(segments : Path, now : Time, & : Node, Time? -> T) : T? forall T
       concrete = segments.index { |segment| !concrete?(segment) }
       if concrete.nil?
-        node, expiry = find_strict(segments, now) || return nil
+        node, expiry = find_strict(segments, now) || return
         return yield node, expiry
       end
 
@@ -992,7 +992,7 @@ module Tremula
       begin
         nav.navigate(segments)
       rescue Pathological::PathNotFoundError | Pathological::IndexOutOfBoundsError
-        return nil
+        return
       rescue ex : Pathological::WrongTypeError
         raise WrongTypeError.new(ex.message || "Wrong type")
       end
@@ -1011,7 +1011,7 @@ module Tremula
         else
           raise wrong_type(current, "a list") unless current.list?
         end
-        current = visit(stored_child(current, segment), now) || return nil
+        current = visit(stored_child(current, segment), now) || return
         if (own = current.expires_at) && (expiry.nil? || own < expiry)
           expiry = own
         end

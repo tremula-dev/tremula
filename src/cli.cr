@@ -402,40 +402,39 @@ Process.on_terminate do
     next
   end
   spawn do
-    begin
-      if config.drain_on_shutdown && (cluster = server.cluster)
-        begin
-          cluster.drain
-          deadline = Time.instant + DRAIN_TIMEOUT
-          until cluster.drained? || abort_drain.get
-            if Time.instant >= deadline
-              Log.warn { "Drain on shutdown timed out after #{DRAIN_TIMEOUT.total_seconds.to_i}s" }
-              break
-            end
-            sleep 100.milliseconds
+    if config.drain_on_shutdown && (cluster = server.cluster)
+      begin
+        cluster.drain
+        deadline = Time.instant + DRAIN_TIMEOUT
+        until cluster.drained? || abort_drain.get
+          if Time.instant >= deadline
+            Log.warn { "Drain on shutdown timed out after #{DRAIN_TIMEOUT.total_seconds.to_i}s" }
+            break
           end
-        rescue ex
-          # This may be the only node, or the store/cluster may be unreachable.
-          Log.warn { "Drain on shutdown failed: #{ex.message}" }
+          sleep 100.milliseconds
         end
-      end
-    ensure
-      begin
-        admin_http.try &.close
       rescue ex
-        Log.warn { "Closing admin server: #{ex.message}" }
+        # This may be the only node, or the store/cluster may be unreachable.
+        Log.warn { "Drain on shutdown failed: #{ex.message}" }
       end
-      begin
-        server.close
-      rescue ex
-        Log.warn { "Closing server: #{ex.message}" }
-      end
-      stopped.close
     end
+  ensure
+    begin
+      admin_http.try &.close
+    rescue ex
+      Log.warn { "Closing admin server: #{ex.message}" }
+    end
+    begin
+      server.close
+    rescue ex
+      Log.warn { "Closing server: #{ex.message}" }
+    end
+    stopped.close
   end
 end
 
 # After `on_terminate`, which would take this signal as a reason to stop.
+# ameba:disable Lint/SignalTrap
 Signal::HUP.trap { spawn { server.secrets.try(&.reload(server, force: true)) } }
 
 Tremula::ProcessMemory.pace_collections

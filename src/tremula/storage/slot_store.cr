@@ -43,7 +43,7 @@ module Tremula
 
         def self.parse(name : String) : Snapshot?
           parts = name.lchop(SNAPSHOTS).split(/[\/-]/).map(&.to_i64?)
-          return nil unless parts.size == 4 && parts.none?(Nil)
+          return unless parts.size == 4 && parts.none?(Nil)
           slot, term, seq, base = parts.compact
           new(name, slot.to_i32, term, seq, base)
         end
@@ -259,16 +259,16 @@ module Tremula
             @storage.get?(segment_name(node, number))
           rescue ex : DamagedError
             Log.warn { "Ignoring damaged withdrawal segment for #{node}: #{ex.message}" }
-            return nil
-          end || return nil
+            return
+          end || return
           begin
             sections, fence, statement = Wire::Codec.decode_value(bytes[4...SlotStore.head_size(bytes)]).as(Array(Value))
           rescue ex : Wire::DecodeError
             Log.warn { "Ignoring unreadable withdrawal segment for #{node}: #{ex.message}" }
-            return nil
+            return
           end
           return statement if statement
-          return nil unless fence == true && sections.as(Array(Value)).empty?
+          return unless fence == true && sections.as(Array(Value)).empty?
           number -= 1
         end
       end
