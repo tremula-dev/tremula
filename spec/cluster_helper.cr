@@ -173,8 +173,18 @@ class TestCluster
   end
 
   # Waits until every slot has all its copies, evenly spread, and every node knows.
+  # Also waits for nodes that still carry out what they have planned with an earlier manifest.
   def settle(timeout : Time::Span = 20.seconds) : Nil
-    eventually(timeout) { settled? }
+    eventually(timeout) { settled? && alive.all? { |server| idle?(node(server)) } && settled? }
+  end
+
+  protected def idle?(node : Tremula::Cluster::Node) : Bool
+    free = Channel(Nil).new(1)
+    spawn { node.@managing.synchronize { free.send(nil) } }
+    select
+    when free.receive then true
+    when timeout(1.second) then false
+    end
   end
 
   def settled? : Bool
