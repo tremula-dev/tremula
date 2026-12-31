@@ -71,8 +71,13 @@ module Tremula
     # The segments of a path within an object.
     def self.relative(path : String) : Shard::Path
       return Shard::Path.new if path.empty?
-      dotted = DottedPath.try_parse(path.to_slice) || raise InvalidPathError.new("#{path.inspect} isn't a path of simple keys")
-      dotted.to_segments
+      path_within(path.to_slice).not_nil!.to_segments
+    end
+
+    # Nil for the object itself. Refers to the bytes.
+    def self.path_within(path : Bytes) : DottedPath?
+      return if path.empty?
+      DottedPath.try_parse(path) || raise InvalidPathError.new("#{String.new(path).inspect} isn't a path of simple keys")
     end
 
     # Whether a recorded call is about something whose time was over.

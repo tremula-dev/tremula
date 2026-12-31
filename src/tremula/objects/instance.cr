@@ -22,6 +22,10 @@ module Tremula
     class Instance
       INTERFACE = "tremula:object/%s@0.1.0"
 
+      # Larger ones aren't kept for the next call.
+      MAX_KEPT_BUFFER = 256 * 1024
+      @buffer = IO::Memory.new
+
       # What host functions act on.
       @invocation : Invocation?
       # These are nil if the component doesn't have them.
@@ -147,6 +151,7 @@ module Tremula
 
       private def run(invocation : Invocation, function : Awsm::Component::DirectFunction, & : Awsm::Component::DirectCall -> T) : T forall T
         @invocation = invocation
+        invocation.buffer = @buffer
         function.call { |call| yield call }
       rescue ex : ClientError
         raise ex
@@ -154,6 +159,7 @@ module Tremula
         raise Failure.new((ex.cause || ex).message || ex.class.name, ex)
       ensure
         @invocation = nil
+        @buffer = IO::Memory.new if @buffer.bytesize > MAX_KEPT_BUFFER
       end
 
       # --- Host functions ---
@@ -191,13 +197,13 @@ module Tremula
       private def define_before(before : Awsm::Component::Linker::Interface) : Nil
         before.direct_func("accepted") { |call| call.result.write(current.accepted_before?) }
         {% for name in %w[get exists children kind size ttl details] %}
-          define(before, {{ name }}) { |call, path| current.before { current.{{ name.id }}(path, call.result) } }
+          define_reading(before, {{ name }}) { |call, path| current.before { current.{{ name.id }}(path, call.result) } }
         {% end %}
       end
 
       private def define_tree(tree : Awsm::Component::Linker::Interface) : Nil
         {% for name in %w[get exists children kind size ttl details] %}
-          define(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
+          define_reading(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
         {% end %}
         define(tree, "set") do |call, path|
           value, ttl_ms = Values.read(call[1]), duration(call[2])
@@ -214,17 +220,30 @@ module Tremula
         end
       end
 
+      # The same for one that only reads. It gets nil for the object itself.
+      private def define_reading(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, DottedPath? ->) : Nil
+        tree.direct_func(name) do |call|
+          answering(call) do
+            # This refers to the guest's memory, but is used before the guest gets anything.
+            path = call[0].read_text { |text| Objects.path_within(text) }
+            block.call(call, path)
+          end
+        end
+      end
+
       # Defines a function whose first parameter is a path. What the guest did wrong becomes the result.
       private def define(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, String ->) : Nil
-        tree.direct_func(name) do |call|
-          current.check_time
-          block.call(call, call[0].read(String))
-        rescue ex : ClientError
-          call.result.write_case(1)
-          error = call.result.payload
-          error[0].write(ex.code.downcase)
-          error[1].write(ex.detail)
-        end
+        tree.direct_func(name) { |call| answering(call) { block.call(call, call[0].read(String)) } }
+      end
+
+      private def answering(call : Awsm::Component::DirectHostCall, & : ->) : Nil
+        current.check_time
+        yield
+      rescue ex : ClientError
+        call.result.write_case(1)
+        error = call.result.payload
+        error[0].write(ex.code.downcase)
+        error[1].write(ex.detail)
       end
 
       private def duration(value : Awsm::Component::DirectValue) : Int64?
