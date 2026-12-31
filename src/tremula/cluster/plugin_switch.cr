@@ -68,7 +68,10 @@ module Tremula
         manifest = refresh_manifest
         plugin = describe_plugin(opts, manifest)
         force = opts["force"]? == true
-        return result_of(plugin, false) if @manifest.plugins.includes?(plugin) && @manifest.pending.nil?
+        if @manifest.plugins.includes?(plugin) && @manifest.pending.nil?
+          # Perhaps this repeats a request whose answer got lost, so other nodes may not know it, yet.
+          return result_of(plugin, false, unconfirmed: await_effect(@manifest.epoch))
+        end
 
         @on_switch.try(&.call("described"))
         switch(plugin, manifest.versions(plugin.key)) do |id|

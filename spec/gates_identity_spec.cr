@@ -268,14 +268,33 @@ describe "A request from another node" do
         # Even if it was only forgotten that it is forwarded.
         code { peer.get("orders.1.secret") }.should eq "TRYAGAIN"
         read = Request.new("get", "orders").to_value
-        code { peer.call(Request.new("cluster.scatter", value: read, opts: text.call(nil)), forwarded: true) }.should eq "TRYAGAIN"
-        code { peer.call(Request.new("cluster.scatter", value: read, opts: text.call(Caller.user("bob"))), forwarded: true) }.should eq "DENIED"
-        peer.call(Request.new("cluster.scatter", value: read, opts: text.call(Caller.application)), forwarded: true).as(Fields)["value"].as(Fields).has_key?("1").should be_true
+        scatter = ->(caller : Caller?) do
+          answer = Fields.new
+          # A node that isn't sure to be in charge at the moment answers for no slots, and says nothing about them.
+          eventually do
+            answer = peer.call(Request.new("cluster.scatter", value: read, opts: text.call(caller)), forwarded: true).as(Fields)
+            answer["value"].should be_nil if answer["slots"] == [] of Tremula::Value
+            answer["slots"] != [] of Tremula::Value
+          end
+          answer
+        end
+        code { scatter.call(nil) }.should eq "TRYAGAIN"
+        code { scatter.call(Caller.user("bob")) }.should eq "DENIED"
+        scatter.call(Caller.application)["value"].as(Fields).has_key?("1").should be_true
 
         write = Request.new("set", "orders.1.note", "x").to_value
         send = ->(caller : Array(Tremula::Value)) do
           group = [[write, ["s", 1_i64, 1_i64] of Tremula::Value] of Tremula::Value + caller] of Tremula::Value
-          peer.call(Request.new("cluster.write", value: value_of([group[0]]), opts: Fields{"slot" => slot, "consistency" => "eventual"}), forwarded: true).as(Array(Tremula::Value))[0].as(Array(Tremula::Value))[1]
+          answer = nil.as(Tremula::Value)
+          eventually do
+            answer = peer.call(Request.new("cluster.write", value: value_of([group[0]]), opts: Fields{"slot" => slot, "consistency" => "eventual"}), forwarded: true).as(Array(Tremula::Value))[0].as(Array(Tremula::Value))[1]
+            true
+          rescue ex : Tremula::ClientError
+            # It isn't sure to be in charge at the moment, so it hasn't even looked at this.
+            raise ex unless ex.message.to_s.includes?("no reachable primary")
+            false
+          end
+          answer
         end
         send.call([] of Tremula::Value).should eq "TRYAGAIN"
         send.call([Caller.user("bob").to_value] of Tremula::Value).should eq "DENIED"
