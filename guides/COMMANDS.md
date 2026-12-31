@@ -709,7 +709,7 @@ Marks a node as leaving so the cluster hands off all of its primary and replica 
 ### `cluster.upgrade`
 Advances the cluster's active storage/wire format to the highest format supported by all current nodes after a rolling upgrade.
 - **Path:** forbidden | **Value:** none | **Options:** none | **ACL:** `a` on `*` | **Batchable:** no
-- **Returns:** `{"format" => Int64}`.
+- **Returns:** `{"format" => Int64}`, and `"waiting_for" => Array(String)` if there are nodes with an older version, even if they are down. Until they have been replaced or given up, nothing changes.
 
 ---
 

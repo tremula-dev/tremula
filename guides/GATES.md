@@ -216,7 +216,7 @@ the write is undone, including versions, expiries, and indexes, and nobody gets 
 | Something expires, or is evicted | not checked |
 | What an expiry handler of a class does | only counted and logged |
 | `touch`, and reads that restart an idle expiry | not checked |
-| `tremula restore` | not checked. Use `gate.check` afterwards |
+| `tremula restore` | restored in any case, and [checked afterwards](#restoring) |
 
 - **Required fields can expire** if a gate has let somebody give them an expiry, or if that was before the gate.
 - `del` of a path above many ownership roots, and `flush`, aren't one write but one for each slot. If gates refuse some of
@@ -266,18 +266,22 @@ Gates fail closed:
 
 - **Replicas and recovery don't ask gates** about writes that were accepted once, so a broken gate can't stop them. Failover works
   as usual.
-- **Nodes know which gates the data needs**, because it is part of each slot. If a node without one becomes the primary, reads and
-  writes that it is about fail with `NOGATE`, instead of being let through. Everything else works. To get rid of a gate for good, remove it from
-  all nodes and start them with `--drop-gate=PATTERN=NAME` once.
+- **Nodes know which gates there are**, because the [manifest](PROTOCOL.md#what-the-manifest-knows-about-plugins) of the cluster has a list of them. If a node without one
+  becomes the primary, reads and writes that it is about fail with `NOGATE`, instead of being let through. Everything else works. To get rid of a gate
+  for good, remove it from all nodes and start them with `--drop-gate=PATTERN=NAME` once.
 - **After a network split**, writes that only the old primary had are checked again before they are added. What is no
   longer valid counts as `conflicting_writes`. Whether their callers were allowed to do that isn't asked again, because it was
   decided when they were made.
-- A new version of a component can have the same name, so there is no way to tell that nodes have different versions other than the `digest` in the metrics.
-  During a restart of one node after the other, each write is checked by the version of the primary.
+- If a node has another component, other settings, or another mode than the list says, it logs a warning, and the `digest` in the metrics differs. During a
+  restart of one node after the other, each write is checked by the version of the primary.
 
 ## Starting to use one
 
-1. Add the gate with `mode=report`. It refuses nothing, but counts what it would refuse in `tremula_gate_refused_total`, and logs
+The cluster needs storage format 2. If it was created by an older version or without gates, replace all nodes with the new version first, and then run
+[`upgrade`](OPERATIONS.md#upgrades). Before that, nodes with gates refuse to start.
+
+1. Add the gate with `mode=report` to one node after the other. An enforced gate applies to the whole cluster as soon as the first node has it, so
+   objects on the others couldn't be changed in the meantime. In this mode, it refuses nothing, but counts what it would refuse in `tremula_gate_refused_total`, and logs
    examples, at most one per second for each gate.
 2. Check what is there already. This changes nothing, and holds up each slot only for one object at a time. It needs
    admin permission:
@@ -290,6 +294,24 @@ Gates fail closed:
 3. Remove `mode=report`.
 
 The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, `tremula_gate_failed_total`, and `tremula_gate_bypassed_total`, with the labels `pattern`, `gate`, `mode`, and `digest`.
+
+## Restoring
+
+`tremula restore` restores everything, whatever gates say. Then it asks them about each object, like `gates` does:
+
+```text
+$ tremula restore --from=s3://backups/shop --store=s3://bucket/shop-2 --config=server.yml
+Restored 20260131T235959Z ... into 256 slots. Start nodes with --store=s3://bucket/shop-2 to use it
+  orders.17: REFUSED invalid: missing field `total` (gate order)
+gates checked=12034 refused=1 failed=0 complete=true
+```
+
+- It needs the components, from `--config` or `--object-class`. The backup knows which gates there were, but doesn't have them. Each object of an
+  enforced gate that isn't given counts as `failed` (`NOGATE`).
+- Problems don't undo anything, and the exit status is still 0. With `--strict`, it is 3 if there was any problem. 1 means that there is no new cluster.
+- The last line always looks like this, so scripts can use it. `complete=false` means that a gate with `mode=report` wasn't given, or that the check was
+  interrupted. If there are no gates, the line is missing.
+- `--drop-gate=PATTERN=NAME` leaves a gate out of the new cluster.
 
 ## What it costs
 
@@ -327,6 +349,5 @@ Other programs were using the machine, so differences of about 10% mean nothing,
 
 ## Missing
 
-- A new storage format. Older versions don't know the entry `object.gates`.
 - Changing gates without a restart, and distributing them.
 - Rules about several objects at once. A gate only sees its own object.

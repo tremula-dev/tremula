@@ -21,6 +21,9 @@ Methods are for what guards can't express: decisions that depend on several valu
 when something expires, and rules that no client may get around. [Gates](GATES.md) are the other half of the last one: plugins that
 validate whatever changes an object, in any way they like, and decide who may read and write it. One component can be both.
 
+They need [storage format 2](PROTOCOL.md#versions). A new cluster that is started with them has it. In others, run
+[`upgrade`](OPERATIONS.md#upgrades) once all nodes have this version.
+
 ## Writing a class
 
 The interface is [object.wit](../src/tremula/objects/wit/object.wit). [flash-sale](../examples/objects/flash-sale/src/lib.rs)
@@ -74,8 +77,6 @@ changes and the removal are one entry. The node is still there during the call.
 
 ## Missing
 
-- A new storage format. Older versions don't know the entries `object.apply`, `object.guard`, and `object.gates`, nor the fourth and fifth part of a
-  slot's state. Don't mix them in a cluster.
 - Distributing classes, and changing them without a restart.
 - Handlers for conflicts, and moving objects to a new version of their class.
 - `call` in a batch.

@@ -172,6 +172,7 @@ tremula backup --to=URI --verify=NAME
 
 ```shell
 tremula restore --from=URI --store=URI [--name=NAME | --at=TIME] [--slots=N] [--default-depth=N] [--shard-depth=PREFIX=N ...]
+                [--newest-format] [--config=FILE] [--object-class=PATTERN=FILE ...] [--strict]
 ```
 
 | Flag | Description |
@@ -183,6 +184,11 @@ tremula restore --from=URI --store=URI [--name=NAME | --at=TIME] [--slots=N] [--
 | `--slots=N` | Reshard restored data into `N` slots (`1..65_536`, default: preserve original count). |
 | `--default-depth=N` | Change default ownership-root depth on restore. |
 | `--shard-depth=PREFIX=N` | Repeatable rule replacing all previous shard-depth rules on restore. |
+| `--newest-format` | Use the newest storage format, which older versions can't read (default: that of the backup). |
+| `--object-class`, `--methods-only`, `--drop-gate`, `--object-instructions`, `--object-time` | As for the server: the gates of the new cluster, which are [asked about everything](GATES.md#restoring) after it has been restored. |
+| `--config=FILE` | Take these five from the configuration file of the server. |
+| `--examples=N` | How many objects with problems are shown (default `20`). |
+| `--strict` | Exit with status `3` if gates object to anything. It is restored nevertheless. |
 
 ---
 
