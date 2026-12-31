@@ -15,13 +15,18 @@ private class Program
     ENV["TREMULA_BIN"]?.try { |path| File.expand_path(path) } || build(ROOT)
   end
 
-  # Nil if there is no history here.
-  class_getter old_one : String? do
+  class_getter old_one : String do
     ENV["TREMULA_OLD_BIN"]?.try { |path| File.expand_path(path) } || build_old
   end
 
-  private def self.build_old : String?
-    return unless Process.run("git", ["cat-file", "-e", "#{OLD_REVISION}^{commit}"], chdir: ROOT).success?
+  # Whether there is one, or the history to build it from.
+  def self.old_one? : Bool
+    ENV.has_key?("TREMULA_OLD_BIN") || Process.run("git", ["cat-file", "-e", "#{OLD_REVISION}^{commit}"], chdir: ROOT).success?
+  end
+
+  class_getter built = Array(String).new
+
+  private def self.build_old : String
     source = File.tempname("tremula", "old")
     Dir.mkdir_p(source)
     begin
@@ -39,7 +44,7 @@ private class Program
     arguments << "--link-flags=-fuse-ld=ld" if {{ flag?(:darwin) }}
     output = IO::Memory.new
     Process.run("crystal", arguments, chdir: directory, output: output, error: output).success? || raise output.to_s
-    at_exit { File.delete?(path) }
+    built << path
     path
   end
 
@@ -68,14 +73,14 @@ private class Program
   # The journal goes with the port, so this is the same node again.
   def start(@old : Bool, more : Array(String) = [] of String) : Nil
     log = File.open("#{@directory}/#{@port}.log", "a")
-    @process = Process.new(old? ? Program.old_one.not_nil! : Program.new_one, arguments(more), chdir: @directory, output: log, error: log)
+    @process = Process.new(old? ? Program.old_one : Program.new_one, arguments(more), chdir: @directory, output: log, error: log)
     log.close
   end
 
   # For a start that has to fail. Returns what is printed.
   def refused(old : Bool, more : Array(String) = [] of String) : String
     output = IO::Memory.new
-    process = Process.new(old ? Program.old_one.not_nil! : Program.new_one, arguments(more), chdir: @directory, output: output, error: output)
+    process = Process.new(old ? Program.old_one : Program.new_one, arguments(more), chdir: @directory, output: output, error: output)
     done = Channel(Process::Status).new(1)
     spawn { done.send(process.wait) }
     select
@@ -263,10 +268,10 @@ private def order : Fields
   Tremula::ValueHelpers.coerce({"customer" => "ann", "state" => "new", "total" => 500_i64, "lines" => {"l1" => {"sku" => "tea", "count" => 2_i64, "price" => 250_i64}}}).as(Fields)
 end
 
+Spec.after_suite { Program.built.each { |path| {path, "#{path}.dwarf"}.each { |file| File.delete?(file) } } }
+
 describe "Nodes of different versions" do
-  if Program.old_one.nil?
-    pending "(needs #{OLD_REVISION} in the history, or TREMULA_OLD_BIN)" { }
-  else
+  if Program.old_one?
     it "use the same data, back and forth" do
       with_programs(1) do |programs, directory|
         program = programs[0]
@@ -424,5 +429,7 @@ describe "Nodes of different versions" do
         12.times { |i| a.client.get("k#{i}", consistency: "primary").should eq 2 }
       end
     end
+  else
+    pending "(needs #{OLD_REVISION} in the history, or TREMULA_OLD_BIN)" { }
   end
 end
