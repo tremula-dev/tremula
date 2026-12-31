@@ -34,8 +34,8 @@ is an example in Rust, built with `cargo build --release --target wasm32-wasip2`
 - Paths are relative to the object. There is no way to reach anything outside of it.
 - State belongs in the tree. An instance is reused for other objects and calls, so what a class keeps in its own
   memory can turn up anywhere. `--object-isolation` prevents that, but is slow.
-- `context.now` is the time of the call, `context.random-id` a random id, and `context.caller` the name of the token of whoever
-  has called the method, on whatever node. There are no files, no network, and
+- `context.now` is the time of the call, `context.random-id` a random id, `context.identity` [the user](GATES.md#who-somebody-is) that
+  the application calls the method for, if it says so, and `context.token-name` the name of its token, on whatever node. There are no files, no network, and
   no environment.
 
 ## What is guaranteed

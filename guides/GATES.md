@@ -4,7 +4,7 @@ This is a prototype, like [objects](OBJECTS.md). A *gate* is a plugin of yours t
 that matches:
 
 - **`check-change`** sees what a write has made of an object, and refuses it if that isn't valid.
-- **`authorize`** decides whether a caller may read or write an object, given what is in it.
+- **`authorize`** decides whether a user of the application may read or write an object, given what is in it.
 
 A gate is a WebAssembly component, like a class with methods, and one component can be both. Tremula tells it what has
 changed and lets it look at the object before and after. What is valid, and how that is found out, is up to the plugin alone. Tremula knows no
@@ -93,7 +93,7 @@ The interface is [object.wit](../src/tremula/objects/wit/object.wit). A componen
 | How much is in it | `size`, without reading it |
 | When it expires | `ttl`, by itself or with what it is in |
 | Types and expiries of all that is in it | `details` |
-| Who has asked | `context.caller`: the name of their token on whatever node they are connected to, never the token. Methods get it, too. It is empty without tokens |
+| Who has asked | `context.identity`: [whatever the application says](#who-somebody-is), or nothing if it is the application itself. `context.token-name`: the name of its token, never the token. Methods get both, too |
 | The time | `context.now` |
 
 Some things are easy to get wrong:
@@ -151,7 +151,9 @@ impl access_gate::Guest for Gate {
     /// Only its owner may change it.
     fn authorize(access: access_gate::Access) -> Result<(), Error> {
         let owner = text(tree::get("owner")?);
-        if !access.writes || owner.is_none() || owner == context::caller() { return Ok(()) }
+        // This application names its users with a text.
+        let user = context::identity().and_then(text);
+        if !access.writes || owner.is_none() || owner == user { return Ok(()) }
         Err(Error { code: "not-yours".into(), message: format!("{} isn't yours", access.name) })
     }
 }
@@ -159,21 +161,34 @@ impl access_gate::Guest for Gate {
 
 `access` also has the operation of the client and the path within the object. `tree` is the object as it is before the operation.
 
-### Admins
+### Who somebody is
 
-`authorize` doesn't stop admins: tokens with the permission `a` for `*`. Somebody has to be able to repair things. The gate is asked nevertheless, and if it refuses, fails, is
-missing, or has too much to look at, that is counted in `tremula_gate_bypassed_total` and logged, at most once per second for each gate:
+A gate is only asked about requests that have an *identity*. That is an option of the request, and can be anything: a user id, a list of
+roles, the claims of a session. Tremula doesn't look at it, and hands it to the gate as `context.identity`.
 
-```text
-WARN Gate rules of orders.*: admin root did get orders.17.secret in spite of DENIED not-yours: 17 is not for root (gate rules of orders.17)
+```crystal
+ann = client.with_identity({"id" => 17_i64, "team" => "north"})
+ann.get("orders.7")
+client.get("orders.7")    # the application itself
 ```
 
-- The log has the name of the token, never the token.
-- **`check-change` applies to admins like to everybody else**, because the data has to be valid for everybody. So does `--methods-only`.
-- `a` for only a part of the data, such as `orders=a`, isn't enough, and without tokens nobody is an admin.
-- Which token somebody has is decided by the node that they are connected to. Other nodes believe it only if it comes from a node, which has the secret of the cluster.
-- For a request that is about many objects, one reason is enough: the gate isn't asked about the others after that. If it allows everything, that takes about
-  0.6 µs for each object, as for other callers. A read of 10,000 objects in one slot takes 7 ms longer.
+- **Without an identity, a request is from the application itself**, and `authorize` isn't asked, whatever its token is. So an application that
+  serves users has to say for which of them it does something, each time. `client.with_identity` returns a view of the
+  client that never forgets it, and that raises if the identity is `nil`.
+- `tremula_gate_unasked_total` counts for each gate that authorizes how many requests had no identity. If all of them should have one, it stays 0.
+- **With an identity, the answer of the gate is binding**, whatever the token is.
+- An identity never adds permissions. ACLs come first, and are about the token as ever. Commands that administer the server or the cluster are `NOPERM` with an
+  identity.
+- An identity that is null is an error (`BADREQUEST`), because an application that doesn't know who somebody is would otherwise let them do everything. So is one with more than
+  8 KiB, and one on an operation inside a batch: it belongs to the batch as a whole.
+- Subscriptions keep the identity that they were opened with.
+- Tremula believes the application. Whoever has its token can leave out the identity or make one up, so clients that aren't trusted must not connect
+  to Tremula directly.
+- **`check-change` applies to everybody**, because the data has to be valid for everybody. So does `--methods-only`.
+- Nodes tell each other on whose behalf a request is. If one doesn't, nothing is done (`TRYAGAIN`): it is never taken for the application.
+
+An identity is a `value` like any other: a text is `text`, and maps and lists are CBOR. `context.token-name` is the name of the token, for those who want to tell
+applications apart.
 
 ## Options
 
@@ -228,7 +243,7 @@ the write is undone, including versions, expiries, and indexes, and nobody gets 
 
 ## How reads are decided
 
-A read is allowed or refused as a whole. Nothing is ever left out of a value, because then nobody could tell.
+This is about requests with an identity. A read is allowed or refused as a whole. Nothing is ever left out of a value, because then nobody could tell.
 
 | Read | |
 |---|---|
@@ -237,9 +252,9 @@ A read is allowed or refused as a whole. Nothing is ever left out of a value, be
 | `exists`, `type`, `pttl`, `children`, `get_meta`, `memory.usage`, and all other reads of a path | like `get` |
 | Conditions of a batch, `sources` of `hll.merge` and `bit.op` | like `get` |
 | `memory.top` | refused if any object is |
-| `index.query` | leaves out what the caller may not read, because its result is a list of single objects |
-| `watch` of an object | asked at the start, and again for each change. Changes that the caller may not see are left out |
-| `watch` of something above | each change is decided about. If the caller may see what they watch, but not all that a write has replaced, they get the event without its value |
+| `index.query` | leaves out what the user may not read, because its result is a list of single objects |
+| `watch` of an object | asked at the start, and again for each change. Changes that the user may not see are left out |
+| `watch` of something above | each change is decided about. If the user may see what they watch, but not all that a write has replaced, they get the event without its value |
 | `live_query` | asked each time. Once it is refused, it ends with the reason `refused` |
 | `stream.follow` | asked at the start and for each entry. Once it is refused, it ends with the reason `refused`, so that there are no gaps |
 | `dbsize` | allowed. It only tells the number of keys at the top |
@@ -271,7 +286,7 @@ Gates fail closed:
   becomes the primary, reads and writes that it is about fail with `NOGATE`, instead of being let through. Everything else works. To get rid of a gate
   for good, remove it from all nodes and start them with `--drop-gate=PATTERN=NAME` once.
 - **After a network split**, writes that only the old primary had are checked again before they are added. What is no
-  longer valid counts as `conflicting_writes`. Whether their callers were allowed to do that isn't asked again, because it was
+  longer valid counts as `conflicting_writes`. Whether those who made them were allowed to do that isn't asked again, because it was
   decided when they were made.
 - If a node has another component, other settings, or another mode than the list says, it logs a warning, and the `digest` in the metrics differs. During a
   restart of one node after the other, each write is checked by the version of the primary.
@@ -294,7 +309,7 @@ The cluster needs storage format 2. If it was created by an older version or wit
 
 3. Remove `mode=report`.
 
-The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, `tremula_gate_failed_total`, and `tremula_gate_bypassed_total`, with the labels `pattern`, `gate`, `mode`, and `digest`.
+The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, `tremula_gate_failed_total`, and `tremula_gate_unasked_total` (requests of the application itself, which `authorize` wasn't asked about), with the labels `pattern`, `gate`, `mode`, and `digest`.
 
 ## Restoring
 
@@ -320,7 +335,8 @@ Inside one slot, without network, log files, or replicas (release build, Apple s
 
 | Operation | No gates | Gates for other paths | A gate that accepts everything | The gate for orders |
 | --- | --- | --- | --- | --- |
-| `get` of a field (*) | 0.05 | 0.06 | 0.59 (`authorize`) | 0.06 |
+| `get` of a field with an identity | 0.09 | 0.11 | 0.73 (`authorize`) | 0.11 |
+| `get` of a field without one | 0.09 | 0.11 | 0.16 | 0.11 |
 | `set` of the note | 0.15 | 0.15 | 1.0 | 1.5 |
 | One more of a line and its total, as a batch, in an order with 2 lines | 0.69 | | 2.3 | 3.6 |
 | `set` of an order with 2 lines | 0.85 | | 1.8 | 3.1 |
@@ -328,7 +344,8 @@ Inside one slot, without network, log files, or replicas (release build, Apple s
 | One more of a line and its total, in an order with 100 lines | 0.65 | | 2.3 | 3.7 |
 | `set` of an order with 100 lines | 22 | | 24 | 48 |
 
-(*) Measured before gates became faster.
+Without an identity, a `get` of a plain path takes a shorter way, on which finding out that a gate is only to be counted takes about 15 ns, 4 of them for the counter.
+With an identity, a request takes the longer way, and has a few more bytes.
 
 Components are compiled when the node starts, not with the first call. That takes about 10 ms for each. There is also an instance for each worker by then, and
 instances are used again (except with `--object-isolation`).

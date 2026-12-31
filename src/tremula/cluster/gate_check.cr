@@ -10,6 +10,11 @@ module Tremula
         @settings.classes.gates + missing
       end
 
+      # Whether any gate wants to know about reads.
+      def watchful? : Bool
+        @slots.any?(&.watchful?)
+      end
+
       # --- Those who follow changes ---
 
       # Raises unless `caller` may start to follow changes at `path`.

@@ -41,6 +41,7 @@ All data operations (every batchable operation plus `batch`, `children`, `flush`
     - `"eventual"` (default): answered by the primary or any up-to-date replica (within ~1 second of the primary).
     - `"primary"`: answered only by the slot's primary so it reflects all confirmed writes.
   - Inside a `batch`, `consistency` goes on the outer `batch` request, never on nested operations.
+- **`identity`** (any value but null, at most 8 KiB; for every operation): the user on whose behalf the application sends this, for [gates and methods](GATES.md#who-somebody-is). Not inside a batch. `NOPERM` for admin commands.
 - **`write_id`** (`array`: `[session : text, number : int, oldest : int]`):
   - Accepted on **write** operations in cluster mode for idempotent retries after connection loss or failover (rejected on reads, inside nested batch ops, or on standalone servers).
   - `session` is a 1–64 byte client-unique string; `number` is strictly increasing per session; `oldest` (<= `number`) lets the server garbage-collect older remembered results. Results are retained for 1 hour (up to 4,096 active sessions per slot).
@@ -182,7 +183,7 @@ Executes an array of operations atomically under a single slot's lock. If any gu
   - `{"committed" => true, "results" => Array(Value)}` on success.
   - `{"committed" => false, "failed_guard" => Int64}` (0-based index of the first failing guard) if a guard does not hold.
   - On operation error, returns that operation's error frame after rolling back all prior changes.
-- **Errors:** `CROSSSLOT` if any operation, source, or guard path routes to a different slot; `INVALIDPATH` if a path is above ownership roots; `BADREQUEST` if empty, containing non-batchable ops, or containing per-op `consistency`/`write_id`.
+- **Errors:** `CROSSSLOT` if any operation, source, or guard path routes to a different slot; `INVALIDPATH` if a path is above ownership roots; `BADREQUEST` if empty, containing non-batchable ops, or containing per-op `consistency`/`write_id`/`identity`.
 
 ---
 
@@ -725,7 +726,7 @@ Advances the cluster's active storage/wire format to the highest format supporte
 | `NOAUTH` | Missing or invalid authentication token | Stays open (closed after 10s without auth) |
 | `NOPERM` | Token lacks required `r`/`w`/`c`/`s`/`a` permission on one or more accessed paths | Stays open |
 | `REFUSED` | A method or a [gate](GATES.md) doesn't accept this | Stays open |
-| `DENIED` | A gate doesn't let this caller do this with this object | Stays open |
+| `DENIED` | A gate doesn't let the user with this identity do this with this object | Stays open |
 | `GATEFAILED` | A gate couldn't decide, so nothing has happened | Stays open |
 | `GATELIMIT` | Too many objects in one request for gates to look at | Stays open |
 | `NOGATE` | The node lacks a gate that the data needs | Stays open |

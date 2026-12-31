@@ -104,10 +104,11 @@ module Tremula
         {slot, depth} if slot.readable?(Consistency::Eventual, freshness_limit)
       end
 
-      # Runs the block with the slot read-locked if this node may answer an ordinary read.
-      def with_readable(slot : Slot, path : DottedPath | Pathological::EncodedPath, &) : Bool
+      # Runs the block with the slot read-locked if this node may answer an ordinary read. That is from the
+      # application itself if it is `known` who it is from, and otherwise none that gates have to do with.
+      def with_readable(slot : Slot, path : DottedPath | Pathological::EncodedPath, known : Bool, &) : Bool
         slot.read_sync do
-          return false if !slot.readable?(Consistency::Eventual, freshness_limit) || slot.guards_read?(path)
+          return false if !slot.readable?(Consistency::Eventual, freshness_limit) || !slot.pass_by(path, known)
           yield
           true
         end
@@ -155,10 +156,12 @@ module Tremula
         @peers.get(node).call(request, forwarded: true, timeout: patience)
       end
 
-      # Tells other nodes who is behind a request, if they have gates or methods that may want to know.
-      private def signed(request : Wire::Request) : Wire::Request
+      # Tells other nodes who is behind a request, if they have gates or methods that may want to know. If they do,
+      # but this node doesn't know that yet, they refuse a request that doesn't say it.
+      private def signed(request : Wire::Request, lasting = false) : Wire::Request
         caller = request.caller
-        return request if (caller.client? && caller.name.nil?) || @manifest.plugins.empty?
+        # What goes on for longer has to be ready for gates that are added in the meantime.
+        return request if @manifest.plugins.empty? && !(lasting && @manifest.format >= Storage::Format::PLUGINS)
         opts = request.opts.try(&.dup) || Hash(String, Value).new
         opts[Wire::Request::Caller::OPTION] = caller.to_value
         Wire::Request.new(request.op, request.path, request.value, opts, request.plan_bytes, request.resolved_segments).by(caller)
@@ -194,7 +197,7 @@ module Tremula
       end
 
       private def try_to_follow(node : NodeInfo, request : Wire::Request, capacity : Int32, forwarded : Bool) : {Client, ClientSubscription}
-        request = signed(request)
+        request = signed(request, lasting: true)
         if !forwarded && (relay = relay_to(node))
           opts = request.opts.try(&.dup) || Hash(String, Value).new
           opts["node"] = node.id

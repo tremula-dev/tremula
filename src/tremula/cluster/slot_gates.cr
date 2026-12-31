@@ -92,7 +92,9 @@ module Tremula
       # Whether a write has to be judged.
       private def gated?(request : Wire::Request) : Bool
         return false if @gates.empty? || request.caller.internal?
-        concerned?(request) { |segments| @gates.any?(&.pattern.related?(segments)) }
+        return false unless concerned?(request) { |segments| @gates.any?(&.pattern.related?(segments)) }
+        check_known(request.caller)
+        true
       end
 
       # Whether the block returns true for a place that a request is about. Most have only one, which this
@@ -108,9 +110,27 @@ module Tremula
         @gates.any?(&.pattern.related?(path))
       end
 
-      # Whether an ordinary read of the path needs `read`.
-      def guards_read?(path : DottedPath | Pathological::EncodedPath) : Bool
-        @watchful && @gates.any? { |gate| gate.authorizes? && gate.pattern.related?(path) }
+      # Another node has passed on a request without saying who it is from. It may not know yet that there are
+      # gates, so it can try again.
+      private def check_known(caller : Wire::Request::Caller) : Nil
+        raise ClientError.new("TRYAGAIN", "A node hasn't said on whose behalf this is, so gates can't decide about it") if caller.unknown?
+      end
+
+      # Notes that the application itself reads something, which gates aren't asked about. Returns false if gates have
+      # to do with it, and it isn't `known` that it is the application.
+      def pass_by(path : DottedPath | Pathological::EncodedPath, known : Bool) : Bool
+        return true unless @watchful
+        @gates.each do |gate|
+          next unless gate.authorizes? && gate.pattern.related?(path)
+          return false unless known
+          gate.unasked.add(@id)
+        end
+        true
+      end
+
+      # The same for all that a request is about.
+      private def pass_by(gates : Array(Objects::Gate), places : Array(Place)) : Nil
+        gates.each { |gate| gate.unasked.add(@id) if gate.authorizes? && places.any? { |place| gate.pattern.related?(place.segments) } }
       end
 
       def watchful? : Bool
@@ -245,9 +265,10 @@ module Tremula
         @shard.record(now) do |time|
           effort = Effort.new
           @shard.attempt do
-            if @watchful && caller.outside?
+            if @watchful && (caller.user? || caller.application?)
               gates.each do |gate|
                 next unless gate.authorizes? && gate.pattern.matches?(segments)
+                next gate.unasked.add(@id) unless caller.user?
                 object, path = part_of(segments, gate.pattern.size, object, path)
                 admit(gate, object, place, path, caller, time, effort)
               end
@@ -308,9 +329,14 @@ module Tremula
       end
 
       # Raises unless the caller may do all of this. Returns the objects that each gate was asked about.
+      #
+      # Only users are asked about. The application itself may do everything, and what is made up for was allowed
+      # when it was first done.
       private def authorize(gates : Array(Objects::Gate), places : Array(Place), caller : Wire::Request::Caller, now : Time, effort : Effort) : Hash(Objects::Gate, Set(Shard::Path))?
-        # What is made up for was allowed when it was first done.
-        return unless @watchful && caller.outside?
+        return unless @watchful
+        check_known(caller)
+        pass_by(gates, places) if caller.application?
+        return unless caller.user?
         gates.each_with_object(Hash(Objects::Gate, Set(Shard::Path)).new) do |gate, allowed|
           next unless gate.authorizes?
           asked = allowed[gate] = Set(Shard::Path).new
@@ -321,29 +347,13 @@ module Tremula
               admit(gate, object, place, within(place.segments, gate.pattern.size), caller, now, effort)
             elsif gate.pattern.related?(place.segments)
               path = place.segments.size > gate.pattern.size ? within(place.segments, gate.pattern.size) : ""
-              fine = true
-              passing(gate, place, caller) do
-                each_object(gate, place.segments, now, effort) do |found, _|
-                  asked << found
-                  # One reason is enough, for admins as for anybody else. It can be about many objects.
-                  fine &&= admit(gate, found, place, path, caller, now, effort, direct: false)
-                end
+              each_object(gate, place.segments, now, effort) do |found, _|
+                asked << found
+                admit(gate, found, place, path, caller, now, effort, direct: false)
               end
             end
           end
         end
-      end
-
-      # Runs the block, which may find that there is too much to ask about. That doesn't stop admins.
-      private def passing(gate : Objects::Gate, place : Place, caller : Wire::Request::Caller, & : ->) : Nil
-        yield
-      rescue ex : LimitError
-        raise ex unless caller.admin?
-        bypass(gate, place, caller, ex)
-      end
-
-      private def bypass(gate : Objects::Gate, place : Place, caller : Wire::Request::Caller, problem : ClientError) : Nil
-        gate.bypass("admin #{caller.name} did #{place.op} #{name_of(place)} in spite of #{problem.message}")
       end
 
       private def each_object(gate : Objects::Gate, within : Shard::Path, now : Time, effort : Effort, & : Shard::Path, UInt64 ->) : Nil
@@ -367,16 +377,10 @@ module Tremula
         raise ex unless gate.report?
       end
 
-      # Raises unless the caller may do something with an object. Returns false if they may only because they are
-      # an admin.
-      private def admit(gate : Objects::Gate, object : Shard::Path, place : Place, path : String, caller : Wire::Request::Caller, now : Time, effort : Effort, direct : Bool = true) : Bool
+      # Raises unless the caller may do something with an object. If it is only one of many, they aren't told which.
+      private def admit(gate : Objects::Gate, object : Shard::Path, place : Place, path : String, caller : Wire::Request::Caller, now : Time, effort : Effort, direct : Bool = true) : Nil
         access = Objects::AccessTo.new(gate.pattern.name_of(object), place.op, place.writes, path)
-        ask(gate, object, "DENIED", caller, now, effort, Objects::Invocation::Access::Read, named: direct || caller.admin?) { |invocation| gate.authorize(invocation, access) }
-        true
-      rescue ex : ClientError
-        raise ex unless caller.admin?
-        bypass(gate, place, caller, ex)
-        false
+        ask(gate, object, "DENIED", caller, now, effort, Objects::Invocation::Access::Read, named: direct) { |invocation| gate.authorize(invocation, access) }
       end
 
       # Raises if a gate refuses what the current attempt has changed. Without `enforce`, that is only
@@ -384,19 +388,15 @@ module Tremula
       private def judge(gates : Array(Objects::Gate), places : Array(Place), operation : String, caller : Wire::Request::Caller, now : Time, effort : Effort, allowed : Hash(Objects::Gate, Set(Shard::Path))? = nil, enforce : Bool = true) : Nil
         @accepting.clear
         gates.each do |gate|
-          changed = Hash(Shard::Path, Array(String)).new
-          if gate.checks?
-            changed = changed_objects(gate, places, now, effort)
-          elsif place = places.find(&.writes)
-            passing(gate, place, caller) { changed = changed_objects(gate, places, now, effort) }
-          end
+          asked = allowed.try(&.[gate]?)
+          next unless gate.checks? || asked
+          changed = changed_objects(gate, places, now, effort)
           next if changed.empty?
-          if allowed && (asked = allowed[gate]?)
+          if asked
             # Those that are new, for example.
             fresh = changed.keys.reject { |object| asked.includes?(object) }
-            fine = true
             @shard.as_before do
-              fresh.each { |object| fine &&= admit(gate, object, Place.new(object, operation, true), "", caller, now, effort, direct: false) }
+              fresh.each { |object| admit(gate, object, Place.new(object, operation, true), "", caller, now, effort, direct: false) }
             end unless fresh.empty?
           end
           next unless gate.checks?
@@ -485,7 +485,7 @@ module Tremula
         problem = begin
           effort.spend(gate.overhead)
           gate.asked.add(1_i64)
-          invocation = Objects::Invocation.new(@shard, object, now, caller.name, access, effort.left)
+          invocation = Objects::Invocation.new(@shard, object, now, caller, access, effort.left)
           refusal = begin
             yield invocation
           ensure
@@ -508,7 +508,7 @@ module Tremula
           ClientError.new("GATEFAILED", "Gate #{gate.name} of #{gate.pattern.text} failed: #{ex.message}")
         end
         report = gate.report? || !enforce
-        gate.log("#{"would refuse, " if report}#{Paths.join(object)}#{" for #{caller.name}" if caller.name}: #{problem.message}") if report || !problem.code.in?("REFUSED", "DENIED")
+        gate.log("#{"would refuse, " if report}#{Paths.join(object)}#{" for #{caller.token}" if caller.token}: #{problem.message}") if report || !problem.code.in?("REFUSED", "DENIED")
         raise problem unless report
         false
       end
@@ -532,7 +532,7 @@ module Tremula
 
       # Raises unless the caller may read all that a request is about.
       private def authorize_read(request : Wire::Request, now : Time) : Nil
-        return unless @watchful && request.caller.outside?
+        return if !@watchful || request.caller.internal?
         return unless concerned?(request) { |segments| @gates.any? { |gate| gate.authorizes? && gate.pattern.related?(segments) } }
         now = Math.max(now, @shard.clock)
         authorize(@gates, places(request), request.caller, now, Effort.new)
@@ -541,7 +541,10 @@ module Tremula
       # Runs the part of a read that is about this slot. `dispatcher` only knows this slot.
       def read_part(dispatcher : Commands::Dispatcher, request : Wire::Request, now : Time) : Commands::Response
         synchronize do
-          next pick(dispatcher.execute(request, now: now), request, now) if request.op == "index.query"
+          if request.op == "index.query"
+            pass_by(@gates, places(request)) if @watchful && request.caller.application?
+            next pick(dispatcher.execute(request, now: now), request, now)
+          end
           authorize_read(request, now)
           dispatcher.execute(request, now: now)
         rescue ex : ClientError
@@ -560,7 +563,8 @@ module Tremula
       end
 
       private def visible?(path : String, op : String, caller : Wire::Request::Caller, now : Time, effort : Effort) : Bool
-        return true unless caller.outside?
+        # The application itself was noted once for all that is found.
+        return true unless caller.user? || caller.unknown?
         authorize(@gates, [Place.new(segments_of(path), op, false)], caller, Math.max(now, @shard.clock), effort)
         true
       rescue ex : LimitError
@@ -582,13 +586,13 @@ module Tremula
       def admit_follower(path : String, op : String, caller : Wire::Request::Caller, now : Time) : Nil
         return unless @watchful
         segments = segments_of(path)
+        return pass_by(@gates, [Place.new(segments, op, false)]) if caller.application?
         gates = @gates.select(&.pattern.matches?(segments))
         synchronize { authorize(gates, [Place.new(segments, op, false)], caller, Math.max(now, @shard.clock), Effort.new) } unless gates.empty?
       end
 
       # --- What is there already ---
 
-      # What came of checking objects. `last` is where to go on, if there are more.
       # Whether other slots have parts of the object, too.
       private def above_roots?(object : Shard::Path) : Bool
         @dispatcher.engine.router.route(object, need_owner_key: false).slot != @id
@@ -598,6 +602,7 @@ module Tremula
         "#{Paths.join(object)} is above the ownership roots, so no gate can see all of it"
       end
 
+      # What came of checking objects. `last` is where to go on, if there are more.
       record Inspection, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value), last : String?
 
       # Asks all gates about up to `max` objects below `path`, after the one that is called `after`. Up to `examples` problems are
@@ -636,7 +641,7 @@ module Tremula
         return ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
         problem : ClientError? = nil
         @shard.attempt do
-          invocation = Objects::Invocation.new(@shard, object, now, nil, :compare)
+          invocation = Objects::Invocation.new(@shard, object, now, access: :compare)
           refusal = gate.check(invocation, Objects::ChangeOf.new(gate.pattern.name_of(object), "inspect", [""]))
           problem = ClientError.new("REFUSED", "#{refusal.code}: #{refusal.message}") if refusal
           false

@@ -6,7 +6,6 @@ private alias Request = Tremula::Wire::Request
 private alias Client = Tremula::Client
 
 private KEEPER = "#{__DIR__}/objects/gatekeeper.wasm"
-private PEOPLE = {"ann", "bob", "root"}
 
 private def value_of(pairs) : Tremula::Value
   Tremula::ValueHelpers.coerce(pairs)
@@ -17,28 +16,19 @@ private def keeper(classes : Tremula::Objects::Classes, pattern : String, mode :
   classes.add(Tremula::Objects::ObjectClass.new(Tremula::Objects::Pattern.new(pattern), File.read(KEEPER).to_slice, limits, mode, mode.to_slice), report)
 end
 
-# Runs the block with a cluster that has gates, and with a client of each person for each of its nodes.
+# Runs the block with a cluster that has gates, and with clients for each of its nodes: one of the application
+# itself, and one of each of its users.
 private def with_gates(nodes : Int32, configure : Tremula::Objects::Classes -> Nil, depth : Int32 = 2, &)
   classes = Tremula::Objects::Classes.new
   configure.call(classes)
-  auth = Tremula::Security::AuthManager.new
-  auth.add_rule_spec("secret-ann:ann:*=rwsc")
-  auth.add_rule_spec("secret-bob:bob:*=rwsc")
-  auth.add_rule_spec("secret-root:root:*=a")
-  cluster = TestCluster.new do |settings|
+  cluster = TestCluster.new(nodes) do |settings|
     settings.classes = classes
     settings.depth_rules = {"orders" => depth, "items" => depth, "users" => depth}
   end
-  clients = Array(Client).new
   begin
-    nodes.times { cluster.add(auth) }
-    cluster.settle
-    people = PEOPLE.to_h do |name|
-      {name, cluster.servers.map { |server| Client.new("127.0.0.1", server.port.not_nil!).tap(&.auth("secret-#{name}")).tap { |client| clients << client } }}
-    end
-    yield cluster, people
+    app = cluster.servers.map { |server| cluster.client(server) }
+    yield cluster, app, app.map(&.with_identity("ann")), app.map(&.with_identity("bob"))
   ensure
-    clients.each(&.close)
     cluster.close
   end
 end
@@ -54,9 +44,9 @@ private RULES = ->(classes : Tremula::Objects::Classes) { keeper(classes, "order
 
 describe "Gates in a cluster" do
   it "know who asks, whichever node that goes through" do
-    with_gates(3, RULES) do |cluster, people|
+    with_gates(3, RULES) do |cluster, _, anns, bobs|
       12.times do |i|
-        ann, bob = people["ann"][i % 3], people["bob"][(i + 1) % 3]
+        ann, bob = anns[i % 3], bobs[(i + 1) % 3]
         {"replicated", "eventual", "durable"}.each_with_index do |level, j|
           path = "orders.o#{i}_#{j}"
           ann.set(path, {"state" => "new", "owner" => "ann", "secret" => 7}, consistency: level)
@@ -70,120 +60,32 @@ describe "Gates in a cluster" do
         end
       end
       # Each node has some of them as the primary, some as a replica, and some not at all.
-      eventually { people["ann"].all? { |client| code { client.get("orders.o11_2.note") }.nil? } }
+      eventually { anns.all? { |client| code { client.get("orders.o11_2.note") }.nil? } }
       3.times do |node|
         12.times do |i|
           {"eventual", "primary"}.each do |level|
-            people["ann"][node].get("orders.o#{i}_0.secret", consistency: level).should eq 7
-            people["bob"][node].get("orders.o#{i}_0.note", consistency: level).should eq "mine"
-            code { people["bob"][node].get("orders.o#{i}_0.secret", consistency: level) }.should eq "DENIED"
-            code { people["bob"][node].get("orders.o#{i}_0", consistency: level) }.should eq "DENIED"
+            anns[node].get("orders.o#{i}_0.secret", consistency: level).should eq 7
+            bobs[node].get("orders.o#{i}_0.note", consistency: level).should eq "mine"
+            code { bobs[node].get("orders.o#{i}_0.secret", consistency: level) }.should eq "DENIED"
+            code { bobs[node].get("orders.o#{i}_0", consistency: level) }.should eq "DENIED"
           end
-          code { people["bob"][node].exists?("orders.o#{i}_0.secret") }.should eq "DENIED"
+          code { bobs[node].exists?("orders.o#{i}_0.secret") }.should eq "DENIED"
         end
       end
       cluster.check_copies
     end
   end
 
-  it "tell methods who asks, too" do
-    with_gates(3, ->(classes : Tremula::Objects::Classes) { classes.add("probe.*=#{__DIR__}/objects/probe.wasm", Tremula::Objects::Limits.new) }) do |_, people|
-      9.times { |i| people["ann"][i % 3].call_method("probe.p#{i // 3}.who").should eq "ann" }
-    end
-  end
-
-  it "let admins do anything, whichever node that goes through, and tell about it" do
-    with_gates(3, RULES) do |cluster, people|
-      # In this process, all nodes share their gates.
-      bypassed = -> { cluster.node(cluster.servers[0]).gates.sum(&.bypassed.get) }
-      9.times do |i|
-        path = "orders.o#{i}"
-        people["ann"][i % 3].set(path, {"state" => "new", "owner" => "ann", "secret" => 7})
-        root = people["root"][(i + 1) % 3]
-        before = bypassed.call
-        {"replicated", "eventual", "durable"}.each { |level| root.set("#{path}.secret", 8, consistency: level) }
-        root.batch([Request.new("incr", "#{path}.secret")])
-        root.get("#{path}.secret", consistency: "primary").should eq 9
-        (bypassed.call - before).should eq 5
-        # The result has to be valid for everybody.
-        code { root.set("#{path}.state", "sent") }.should eq "REFUSED"
-        code { people["bob"][i % 3].get("#{path}.secret", consistency: "primary") }.should eq "DENIED"
-      end
-      root = people["root"][0]
-      root.get("orders", consistency: "primary").as(Fields).size.should eq 9
-      root.children("orders").size.should eq 9
-      root.memory_top.size.should be > 0
-      before = bypassed.call
-      seen = root.watch("orders.o1")
-      people["ann"][1].set("orders.o1.secret", 10)
-      seen.receive.as(Fields)["path"].should eq "orders.o1.secret"
-      bypassed.call.should be > before
-    end
-  end
-
-  it "only take those for admins who can administer everything" do
-    auth = Tremula::Security::AuthManager.new
-    {"*=a" => true, "*=rwsc" => false, "orders=a" => false, "orders=a,.=rw" => false, "x=r,.=a" => true}.each_with_index do |(rules, admin), i|
-      auth.add_rule_spec("t#{i}:n#{i}:#{rules}")
-      auth.authenticate("t#{i}").not_nil!.admin?.should eq admin
-    end
-  end
-
-  it "can't be told that somebody else asks" do
-    with_gates(2, RULES) do |cluster, people|
-      people["ann"][0].set("orders.1", {"state" => "new", "owner" => "ann", "secret" => 7})
-      ann = Request::Caller.new("ann").to_value
-      root = Request::Caller.new("root", :admin).to_value
-      {ann, root, value_of([nil, 1]), value_of("ann")}.each do |stated|
-        {"set" => "x", "get" => nil}.each do |op, value|
-          request = Request.new(op, "orders.1.secret", value, {"caller" => stated.as(Tremula::Value)} of String => Tremula::Value)
-          people["bob"].each do |bob|
-            code { bob.call(request) }.should eq "BADREQUEST"
-            # Not even if it looks like it comes from another node.
-            code { bob.call(request, forwarded: true) }.should_not be_nil
-          end
-        end
-      end
-      slot = cluster.node(cluster.servers[0]).engine.router.route("orders.1").slot.not_nil!.to_i64
-      {ann, root}.each do |stated|
-        message = Request.new("cluster.write", value: value_of([[["set", "orders.1.secret", 1], ["s", 1, 1], stated]]), opts: {"slot" => slot, "consistency" => "eventual"} of String => Tremula::Value)
-        scatter = Request.new("cluster.scatter", value: Request.new("get", "orders").to_value, opts: {"slots" => value_of([slot]), "epoch" => 1_i64, "primary" => true, "caller" => stated.as(Tremula::Value)} of String => Tremula::Value)
-        {"bob", "root"}.each do |name|
-          people[name].each do |client|
-            {message, scatter}.each { |request| code { client.call(request, forwarded: true) }.should_not be_nil }
-            code { client.call(message, forwarded: true) }.should eq "NOPERM"
-          end
-        end
-      end
-      people["ann"][1].get("orders.1.secret", consistency: "primary").should eq 7
-    end
-
-    # Without tokens, everybody is nobody.
-    cluster = TestCluster.new(2) { |settings| settings.classes = Tremula::Objects::Classes.new.tap { |classes| RULES.call(classes) } }
-    begin
-      client = cluster.client(cluster.servers[0])
-      client.set("orders.1", {"state" => "new", "owner" => "ann"})
-      {Request::Caller.new("ann"), Request::Caller.new("root", :admin)}.each do |stated|
-        request = Request.new("set", "orders.1.note", "x", {"caller" => stated.to_value} of String => Tremula::Value)
-        code { client.call(request) }.should eq "BADREQUEST"
-        code { client.call(request, forwarded: true) }.should_not be_nil
-      end
-      code { client.set("orders.1.note", "x") }.should eq "DENIED"
-    ensure
-      cluster.close
-    end
-  end
-
   {1 => "in one slot", 2 => "in many slots"}.each do |depth, where|
     it "decide about everything that reads several objects #{where}" do
-      with_gates(2, ->(classes : Tremula::Objects::Classes) { keeper(classes, "items.*", "public") }, depth) do |cluster, people|
-        people["root"][0].index_create("by_color", "items", "color")
+      with_gates(2, ->(classes : Tremula::Objects::Classes) { keeper(classes, "items.*", "public") }, depth) do |cluster, app, _, bobs|
+        app[0].index_create("by_color", "items", "color")
         {"a" => true, "b" => false, "c" => true}.each do |name, public|
-          people["root"][0].set("items.#{name}", {"public" => public, "color" => "red"})
+          app[0].set("items.#{name}", {"public" => public, "color" => "red"})
         end
-        people["root"][0].set("other", 1_i64)
+        app[0].set("other", 1_i64)
         cluster.check_copies
-        people["bob"].each do |bob|
+        bobs.each do |bob|
           bob.get("items.a.color").should eq "red"
           {"items", "items[*]", "items[*].color", %(items[?(@.color == "red")].public), "items..color"}.each do |path|
             error = expect_raises(Tremula::ClientError) { bob.get(path) }
@@ -198,7 +100,7 @@ describe "Gates in a cluster" do
           bob.index_query("by_color", "red", include_values: true).as(Fields).keys.sort!.should eq ["items.a", "items.c"]
           bob.get("other").should eq 1
         end
-        people["root"].each do |root|
+        app.each do |root|
           root.get("items").as(Fields).keys.sort!.should eq ["a", "b", "c"]
           root.index_query("by_color", "red").as(Array(Tremula::Value)).size.should eq 3
         end
@@ -208,11 +110,11 @@ describe "Gates in a cluster" do
 
   {1 => "in one slot", 2 => "in many slots"}.each do |depth, where|
     it "decide about each change that somebody watches #{where}" do
-      with_gates(2, ->(classes : Tremula::Objects::Classes) { keeper(classes, "items.*", "public") }, depth) do |_, people|
-        root = people["root"][0]
+      with_gates(2, ->(classes : Tremula::Objects::Classes) { keeper(classes, "items.*", "public") }, depth) do |_, app, _, bobs|
+        root = app[0]
         root.set("items.a", {"public" => true})
         root.set("items.b", {"public" => false})
-        people["bob"].each_with_index do |bob, i|
+        bobs.each_with_index do |bob, i|
           code { bob.watch("items.b") }.should eq "DENIED"
           code { bob.live_query("items.b.color") }.should eq "DENIED"
           code { bob.live_query("items") }.should eq "DENIED"
@@ -239,7 +141,7 @@ describe "Gates in a cluster" do
           query.receive.as(Fields)["value"].should eq 10 + i
         end
 
-        bob = people["bob"][1]
+        bob = bobs[1]
         root.stream_add("items.a.log", "one")
         follower, query = bob.stream_follow("items.a.log", after: "0"), bob.live_query("items.a.n")
         follower.receive.as(Fields)["payload"].should eq "one"
@@ -257,11 +159,11 @@ describe "Gates in a cluster" do
   end
 
   it "can check what is there already, and count what they would refuse" do
-    with_gates(3, ->(classes : Tremula::Objects::Classes) { keeper(classes, "users.*", "name", report: true) }) do |cluster, people|
-      root = people["root"][1]
+    with_gates(3, ->(classes : Tremula::Objects::Classes) { keeper(classes, "users.*", "name", report: true) }) do |cluster, app, anns, _|
+      root = app[1]
       40.times { |i| root.set("users.u#{i}", i % 4 == 0 ? {"name" => i} : {"name" => "x"}) }
       root.set("others.x", {"name" => 1})
-      people["root"].each do |client|
+      app.each do |client|
         result = client.call("gate.check").as(Fields)
         {result["checked"], result["refused"], result["failed"]}.should eq({40, 10, 0})
         problems = result["problems"].as(Array(Tremula::Value)).map(&.as(Fields))
@@ -273,18 +175,18 @@ describe "Gates in a cluster" do
       end
       result = root.call("gate.check", "users.u4", opts: {"examples" => 0_i64} of String => Tremula::Value).as(Fields)
       {result["checked"], result["refused"], result["problems"].as(Array(Tremula::Value)).size}.should eq({1, 1, 0})
-      {"ann", "bob"}.each { |name| code { people[name][0].call("gate.check") }.should eq "NOPERM" }
+      code { anns[0].call("gate.check") }.should eq "NOPERM"
 
       # All nodes are in this process, and share the gate. Checking doesn't count.
       gate = root.metrics["gates"].as(Array(Tremula::Value)).first.as(Fields)
-      # It is asked before each change, and after.
-      {gate["asked"], gate["refused"]}.should eq({80, 10})
+      # It is only asked after each change, because it was the application itself that made it.
+      {gate["asked"], gate["refused"], gate["unasked"]}.should eq({40, 10, 40})
       port = TCPServer.open("127.0.0.1", 0, &.local_address.port)
       admin = Tremula::AdminHttpServer.new(cluster.servers[0], port: port)
       spawn admin.start
       body = ""
       eventually { (body = HTTP::Client.get("http://127.0.0.1:#{port}/metrics").body rescue "").presence != nil }
-      body.should match /^tremula_gate_bypassed_total\{pattern="users\.\*",gate="name",.*\} 0$/m
+      body.should match /^tremula_gate_unasked_total\{pattern="users\.\*",gate="name",.*\} 40$/m
       body.lines.find("", &.starts_with?("tremula_gate_refused")).should match /^tremula_gate_refused_total\{pattern="users\.\*",gate="name",mode="report",digest="[0-9a-f]+"\} \d+$/m
       admin.close
     end

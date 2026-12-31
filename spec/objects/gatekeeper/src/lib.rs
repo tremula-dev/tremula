@@ -41,6 +41,15 @@ fn show(value: Value) -> String {
     }
 }
 
+/// The user that this is for. This application names them with a text.
+fn user() -> Option<String> {
+    text(context::identity().unwrap_or(Value::Null))
+}
+
+fn who() -> String {
+    user().unwrap_or("nobody".into())
+}
+
 extern "C" {
     fn getentropy(bytes: *mut u8, count: usize) -> i32;
 }
@@ -64,7 +73,8 @@ fn hog(what: &str) -> Result<(), Error> {
             "before.accepted" => drop(before::accepted()),
             "random-id" => drop(context::random_id()),
             "now" => drop(context::now()),
-            "caller" => drop(context::caller()),
+            "identity" => drop(context::identity()),
+            "token-name" => drop(context::token_name()),
             "clock" => drop(std::time::Instant::now()),
             "date" => drop(std::time::SystemTime::now()),
             "print" => eprintln!("something"),
@@ -189,7 +199,7 @@ impl change_gate::Guest for Gatekeeper {
             "rules" => check_rules(),
             "echo" => refuse("echo", format!(
                 "{} {} [{}] by {}: x was {}, is {}, now {}, id {}",
-                change.name, change.operation, change.paths.join(","), context::caller().unwrap_or("nobody".into()),
+                change.name, change.operation, change.paths.join(","), who(),
                 show(before::get("x")?), show(tree::get("x")?), context::now() > 0, context::random_id().len(),
             )),
             "describe" => refuse("describe", format!("{} -> {}", describe!(before), describe!(tree))),
@@ -214,19 +224,19 @@ impl access_gate::Guest for Gatekeeper {
         match mode() {
             "rules" => {
                 let owner = text(tree::get("owner")?);
-                let is_owner = owner.is_none() || owner == context::caller();
+                let is_owner = owner.is_none() || owner == user();
                 // Whoever reads all of it reads the secret, too.
                 let secret = access.path.is_empty() || access.path == "secret" || access.path.starts_with("secret.");
                 if is_owner || !(access.writes || (secret && tree::exists("secret")?)) {
                     return Ok(());
                 }
-                refuse("not-yours", format!("{} is not for {}", access.name, context::caller().unwrap_or("nobody".into())))
+                refuse("not-yours", format!("{} is not for {}", access.name, who()))
             }
             // Everybody may see what is public.
             "public" => match tree::get("public")? {
                 Value::Boolean(true) => Ok(()),
                 _ if access.writes => Ok(()),
-                _ => refuse("private", format!("{} {} {:?} by {}", access.name, access.operation, access.path, context::caller().unwrap_or("nobody".into()))),
+                _ => refuse("private", format!("{} {} {:?} by {}", access.name, access.operation, access.path, who())),
             },
             "trap" | "spin" | "linger" | "hoard" | "sleep" | "network" | "meddle" if !access.writes => misbehave(),
             _ => Ok(()),

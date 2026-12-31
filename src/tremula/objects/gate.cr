@@ -20,14 +20,31 @@ module Tremula
       # Something to compare the gates of different nodes with.
       getter digest = ""
 
-      # How often it was asked, has refused something, and has failed, and how often an admin didn't have to
-      # care about that.
+      # How often it was asked, has refused something, and has failed.
       getter asked = Atomic(Int64).new(0_i64)
       getter refused = Atomic(Int64).new(0_i64)
       getter failed = Atomic(Int64).new(0_i64)
-      getter bypassed = Atomic(Int64).new(0_i64)
+      # How often the application itself did something, so that it wasn't asked whether somebody may do that.
+      getter unasked = Tally.new
       # Whether it wants to know what it has accepted before. See `Slot#accepted?`.
       property? remembers = false
+
+      # A counter that threads don't get in each other's way with, as long as they use different slots.
+      class Tally
+        COUNTERS = 64
+        # So that each is in a cache line of its own.
+        STRIDE = 16
+
+        @counts : Pointer(Atomic(Int64)) = Pointer(Atomic(Int64)).malloc(COUNTERS * STRIDE)
+
+        def add(slot : Int32) : Nil
+          (@counts + (slot % COUNTERS) * STRIDE).value.add(1_i64, :relaxed)
+        end
+
+        def get : Int64
+          COUNTERS.times.sum(0_i64) { |i| (@counts + i * STRIDE).value.get }
+        end
+      end
 
       # Lets one message through in a second.
       private class Throttle
@@ -52,8 +69,6 @@ module Tremula
       end
 
       @problems = Throttle.new
-      # On their own, so that nothing else hides them.
-      @bypasses = Throttle.new
 
       def initialize(@pattern : Pattern, @name : String, @report : Bool = false)
       end
@@ -84,29 +99,21 @@ module Tremula
 
       # Logs a refusal or failure, unless there was one just now.
       def log(message : String) : Nil
-        @problems.pass { |left_out| warn(message, left_out) }
-      end
-
-      # Counts and logs that an admin did something in spite of this gate.
-      def bypass(message : String) : Nil
-        @bypassed.add(1_i64)
-        @bypasses.pass { |left_out| warn(message, left_out) }
-      end
-
-      private def warn(message : String, left_out : Int32) : Nil
-        Log.warn { "Gate #{@name} of #{@pattern.text}: #{message}#{" (and #{left_out} more before)" if left_out > 0}" }
+        @problems.pass do |left_out|
+          Log.warn { "Gate #{@name} of #{@pattern.text}: #{message}#{" (and #{left_out} more before)" if left_out > 0}" }
+        end
       end
 
       def to_value : Value
         Hash(String, Value){
-          "pattern"  => @pattern.text,
-          "name"     => @name,
-          "mode"     => @report ? "report" : "enforce",
-          "digest"   => @digest,
-          "asked"    => @asked.get,
-          "refused"  => @refused.get,
-          "failed"   => @failed.get,
-          "bypassed" => @bypassed.get,
+          "pattern" => @pattern.text,
+          "name"    => @name,
+          "mode"    => @report ? "report" : "enforce",
+          "digest"  => @digest,
+          "asked"   => @asked.get,
+          "refused" => @refused.get,
+          "failed"  => @failed.get,
+          "unasked" => @unasked.get,
         }
       end
     end

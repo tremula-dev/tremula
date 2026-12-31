@@ -22,8 +22,9 @@ class SlotCopy
   def self.options(pairs : Nil) : Nil
   end
 
-  def self.caller(name : String?, admin : Bool) : Request::Caller
-    Request::Caller.new(name, admin ? Request::Caller::Kind::Admin : Request::Caller::Kind::Client)
+  # The application itself, or `user` of it.
+  def self.caller(token : String?, user) : Request::Caller
+    user.nil? ? Request::Caller.application(token) : Request::Caller.user(Tremula::ValueHelpers.coerce(user), token)
   end
 
   getter slot : Tremula::Cluster::Slot
@@ -31,6 +32,8 @@ class SlotCopy
   getter broker = Tremula::SubscriptionBroker.new
   getter lost = Array(Tremula::Cluster::LostWrites).new
   property now : Time = Time.utc(2030, 1, 1)
+  # On whose behalf requests are sent that don't say it. Without, they are from the application itself.
+  property user : String? = nil
 
   def initialize(classes : Classes, eviction = Tremula::EvictionPolicy::NoEviction)
     @engine = Tremula::Engine.new(shard_count: 1, eviction_policy: eviction, max_memory_bytes: eviction.no_eviction? ? 0_i64 : 1_i64 << 30)
@@ -63,26 +66,31 @@ class SlotCopy
     @slot.plugins = @plugins
   end
 
-  def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, admin = false) : Tremula::Commands::Response
-    send(Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, admin)), id)
+  def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, as user = nil) : Tremula::Commands::Response
+    send(Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, user.nil? ? @user : user)), id)
   end
 
+  def caller : Request::Caller
+    SlotCopy.caller(nil, @user)
+  end
+
+  # A request says itself who it is from.
   def send(request : Request, id : WriteId? = nil) : Tremula::Commands::Response
     @slot.write(request, @now, id).response
   end
 
   # The code of the error, or nil.
-  def refused(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil) : String?
-    try(op, path, value, opts, by: by).as?(Tremula::ClientError).try(&.code)
+  def refused(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil, as user = nil) : String?
+    try(op, path, value, opts, by: by, as: user).as?(Tremula::ClientError).try(&.code)
   end
 
-  def read(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil, admin = false) : Tremula::Commands::Response
-    request = Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, admin))
+  def read(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil, as user = nil) : Tremula::Commands::Response
+    request = Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, user.nil? ? @user : user))
     @slot.read(request, @now, Tremula::Cluster::Consistency::Outdated, 0_i64).response
   end
 
-  def write(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil) : Tremula::Value
-    result = try(op, path, value, opts, id, by)
+  def write(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, as user = nil) : Tremula::Value
+    result = try(op, path, value, opts, id, by, as: user)
     raise result if result.is_a?(Tremula::ClientError)
     result
   end

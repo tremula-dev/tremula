@@ -146,7 +146,7 @@ module Tremula
         {"gate_asked_total", "How often gates were asked something.", gates.map(&.asked.get)},
         {"gate_refused_total", "What gates have refused, or would have with mode=enforce.", gates.map(&.refused.get)},
         {"gate_failed_total", "How often gates failed to decide, or weren't there.", gates.map(&.failed.get)},
-        {"gate_bypassed_total", "How often admins did something that a gate didn't let them.", gates.map(&.bypassed.get)},
+        {"gate_unasked_total", "How often gates that decide about access weren't asked, because the request had no identity.", gates.map(&.unasked.get)},
       }.each do |name, help, counts|
         io << "# HELP tremula_" << name << ' ' << help << "\n# TYPE tremula_" << name << " counter\n"
         gates.each_with_index do |gate, i|

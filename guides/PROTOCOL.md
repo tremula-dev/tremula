@@ -224,7 +224,7 @@ usable.
 | `NOAUTH` | Authentication is required, or the token is not valid |
 | `NOPERM` | The token doesn't permit this operation on this path |
 | `REFUSED` | A method has refused, or a gate, because the result would not be valid. The message starts with a code of its own. See [Gates](GATES.md) |
-| `DENIED` | A gate doesn't let this caller do this with this object |
+| `DENIED` | A gate doesn't let the user with this identity do this with this object |
 | `GATEFAILED` | A gate couldn't decide, so nothing has happened |
 | `GATELIMIT` | The request is about more objects than gates can look at. It has to be split up |
 | `NOGATE` | The node doesn't have a gate that the data needs |
@@ -264,6 +264,13 @@ If the server requires authentication, everything except `hello`, `auth`, and `p
 closed, and so are those whose token is taken away or gets other permissions. A token grants read, write, call, subscribe, and admin
 permission by path prefix. Every path a request touches is checked, including `sources`
 and the operations and guards of a batch.
+
+### Identities
+
+Any request of a client can have the option `identity`: on whose behalf the application sends it. It can be any value except null, of at most 8 KiB as CBOR, and only
+means something to [gates and methods](GATES.md#who-somebody-is). Without it, a request is from the application itself, which gates don't restrict. With it, operations
+that need admin permission for the server or the cluster fail with `NOPERM`, whatever the token is. Null is
+`BADREQUEST`, and so is an identity on an operation inside a batch. Subscriptions keep theirs. A token still allows the same as without an identity.
 
 ## Operations
 
@@ -522,7 +529,7 @@ reached, they ask each other for a read with the `consistency` `outdated`, which
 | Operation | Path | Value | Options | Result |
 |---|---|---|---|---|
 | `cluster.scatter` | - | array | `slots` array, `ids` array, `epoch` int (required), `primary` bool | `{slots, value}`: the slots it worked for, and their combined result. The value is a request. Reads have `slots`, writes have `ids` instead: `[slot, write_id]` for each slot |
-| `cluster.write` | - | array | `slot` int (required), `consistency` text (required) | the results of the first writes: `[true, result]` or `[false, code, detail]` for each. The value has a pair of a request and its `write_id` for each write, all of the same client. The primary carries them out in this order. It stops after one that changed nothing, since it doesn't remember those, or when it stops being the primary. The sender repeats the rest |
+| `cluster.write` | - | array | `slot` int (required), `consistency` text (required) | the results of the first writes: `[true, result]` or `[false, code, detail]` for each. The value has a pair of a request and its `write_id` for each write, and with plugins a third part, the [caller](#who-a-request-is-from). The primary carries them out in this order. It stops after one that changed nothing, since it doesn't remember those, or when it stops being the primary. The sender repeats the rest |
 | `cluster.relay` | - | array | `to` text (required) | the result of the request in the value, which the receiver passes on to the node `to`. For nodes that can't reach each other directly |
 | `cluster.ping` | - | - | `from` text (required), `to` text (required), `epoch` int (required), `permit` bool (required), `heard` map (required), `settled` int (required) | `{epoch, permit, healthy, heard}`. `healthy` is whether the receiver can reach the object store. Nodes need permits from a majority to act as primaries. `heard` maps each other node to the ms since it last showed that it is alive, or to -1 if nothing runs at its address. `settled` is the last manifest for which everything the sender confirmed before it is stored |
 | `cluster.prepare` | - | - | `to` text (required), `epoch` int (required), `ballot` array (required), `seal` bool | `{status}`: `ok`, `ahead`, `behind`, `ineligible`, or `outbid` (with the `round`). If the node has accepted a manifest for this epoch, there are its ballot as `accepted` and the `manifest`, too. First phase of electing manifest `epoch` |
@@ -534,6 +541,15 @@ reached, they ask each other for a read with the `consistency` `outdated`, which
 
 With the option `node`, `stream.follow`, `watch`, and `live_query` end with `node_lost` when the
 connection to that node fails. Nodes use it for subscriptions that they relay.
+
+##### Who a request is from
+
+If the manifest has plugins, a request that a node passes on has the option `caller`: `[kind, token, identity]`. `kind` is 1 for the application itself, 2 for a user
+with an identity, 3 for the cluster (such as to free memory), and 4 for writes that are repeated after a split. `token` is the name of
+the client's token, or null, and only kind 2 has an `identity`. Subscriptions have it from format 2 on, whether there are plugins or not.
+
+A request of a node without it is from nobody that is known. If gates or methods have to do with it, it fails with `TRYAGAIN` and has no effect. This happens
+when the sender doesn't know the manifest with the first plugin yet, so it tries again. Clients can't use the option (`BADREQUEST`).
 
 ##### Silent nodes
 
