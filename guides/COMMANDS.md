@@ -245,7 +245,7 @@ Returns the number of elements in the list at `path` (`0` if missing).
 
 ### `set.add`
 Adds one or more members to the set at concrete `path`, creating the set if absent.
-- **Path:** required (concrete) | **Value:** `array` (non-empty) | **Options:** common only | **ACL:** `w` | **Batchable:** yes
+- **Path:** required (concrete) | **Value:** `array` (non-empty; `NaN` rejected) | **Options:** common only | **ACL:** `w` | **Batchable:** yes
 - **Returns:** `Int64` — count of newly added members.
 
 ### `set.rem`
