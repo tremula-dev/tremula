@@ -103,13 +103,19 @@ interface before {
 }
 
 interface context {
+  use types.{value};
+
   /// The time of this call in milliseconds since 1970. It stays the same during the call.
   now: func() -> s64;
   /// 32 random hexadecimal digits.
   random-id: func() -> string;
-  /// The name of the token that the client has authenticated with, on whatever node. None if it has none,
-  /// and when nobody has asked, as for an expiry.
-  caller: func() -> option<string>;
+  /// Who the application says it does this for: whatever it has sent as `identity`. Tremula doesn't look at it.
+  /// None if it hasn't sent any, which means that the application itself is behind this, or if nobody is, as for
+  /// an expiry. An `access-gate` is only asked about requests with an identity.
+  identity: func() -> option<value>;
+  /// The name of the token that the client has authenticated with, on whatever node: which application this is,
+  /// not which of its users. None if it has none, or if nobody is behind this.
+  token-name: func() -> option<string>;
 }
 
 interface object {

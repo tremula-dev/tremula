@@ -43,7 +43,7 @@ Log.setup(:none)
 KINDS   = %w[small numbers deep times text texts list set]
 READING = %w[get exists children kind size ttl details before.get before.exists]
 
-SMALL = %w[set before.accepted random-id now caller clock date print file random spin]
+SMALL = %w[set before.accepted random-id now identity token-name clock date print file random spin]
 
 gate = Objects::Classes.new
 gate.add(Objects::ObjectClass.new(Objects::Pattern.new("o.*"), GATEKEEPER, Objects::Limits.new, "gate", "hog".to_slice))

@@ -1,5 +1,6 @@
 require "random/secure"
 require "awsm-component-runtime"
+require "tremula/wire/codec"
 require "./change"
 require "./work"
 
@@ -26,8 +27,8 @@ module Tremula
       @going_back : Int32?
 
       getter now : Time
-      # The name of the token of whoever asked for it.
-      getter caller : String?
+      # Whoever asked for it.
+      getter caller : Wire::Request::Caller
 
       # Who may look at what, and change it.
       enum Access
@@ -44,7 +45,7 @@ module Tremula
       # Whether it has asked for that.
       getter? wants_accepted = false
 
-      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @caller : String? = nil, @access : Access = Access::Change, @allowance : Int64 = Int64::MAX)
+      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @caller : Wire::Request::Caller = Wire::Request::Caller::INTERNAL, @access : Access = Access::Change, @allowance : Int64 = Int64::MAX)
         @bytes = 0
       end
 
@@ -206,6 +207,14 @@ module Tremula
         there = @shard.expire_within(resolve(path), expires_at, @now)
         note(Change.new(:expire, path, nil, expires_at)) if there
         result.write_case(0, there)
+      end
+
+      def identity(result : Result) : Nil
+        identity = @caller.identity
+        return result.write_case(0) if identity.nil?
+        pay(Work.of(identity))
+        result.write_case(1)
+        Values.write(result.payload, identity)
       end
 
       def random_id : String

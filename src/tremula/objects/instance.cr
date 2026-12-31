@@ -173,8 +173,9 @@ module Tremula
         linker.interface(INTERFACE % "context") do |context|
           context.direct_func("now") { |call| call.result.write(current.now.to_unix_ms) }
           context.direct_func("random-id") { |call| call.result.write(current.random_id) }
-          context.direct_func("caller") do |call|
-            if name = current.caller
+          context.direct_func("identity") { |call| current.identity(call.result) }
+          context.direct_func("token-name") do |call|
+            if name = current.caller.token
               call.result.write_case(1, name.scrub)
             else
               call.result.write_case(0)

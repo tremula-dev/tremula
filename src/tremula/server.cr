@@ -346,7 +346,7 @@ module Tremula
                       end
         request = raw.to_request(raw_payload)
         reject_surplus(request, connection) if connection.surplus?
-        request = identify(request, frame, connection)
+        request = identify(request, connection)
         Commands::Schema.validate!(request)
         if request.op != "path.prepare"
           request = resolve_plan_request(request, connection)
@@ -387,15 +387,32 @@ module Tremula
       connection.flush if flush && !reply
     end
 
-    # Notes who has made the request. Other nodes say on whose behalf they send it, which nobody else can.
-    private def identify(request : Wire::Request, frame : Wire::Frame, connection : ClientConnection) : Wire::Request
+    # Larger identities would take more than what they are for.
+    MAX_IDENTITY_BYTES = 8 * 1024
+
+    # Notes who has made the request. Other nodes say on whose behalf they send it, which nobody else can. If they
+    # don't, nobody knows (`Caller::UNKNOWN`). It is never taken for the application then.
+    private def identify(request : Wire::Request, connection : ClientConnection) : Wire::Request
       token = connection.auth_token
-      return request.by(Wire::Request::Caller.new(token.name, token.admin? ? Wire::Request::Caller::Kind::Admin : Wire::Request::Caller::Kind::Client)) if token && !token.peer?
       opts = request.opts
-      stated = opts.try(&.[Wire::Request::Caller::OPTION]?) if token && frame.flags.forwarded?
-      return request if opts.nil? || stated.nil?
-      opts = opts.reject(Wire::Request::Caller::OPTION)
-      Wire::Request.new(request.op, request.path, request.value, opts.empty? ? nil : opts, request.plan_bytes).by(Wire::Request::Caller.from_value(stated))
+      if token.try(&.peer?)
+        return request unless opts && (stated = opts[Wire::Request::Caller::OPTION]?)
+        return without_option(request, opts, Wire::Request::Caller::OPTION).by(Wire::Request::Caller.from_value(stated))
+      end
+      return request.by(token.try(&.caller) || Wire::Request::Caller.application) unless opts && opts.has_key?(Wire::Request::IDENTITY)
+
+      identity = opts[Wire::Request::IDENTITY]
+      # Without this, an application that doesn't know who somebody is would let them do everything.
+      raise ClientError.new("BADREQUEST", "identity can't be null. Without it, a request is from the application itself") if identity.nil?
+      if Wire::Codec.encode_value(identity).size > MAX_IDENTITY_BYTES
+        raise ClientError.new("BADREQUEST", "identity can't have more than #{MAX_IDENTITY_BYTES} bytes")
+      end
+      without_option(request, opts, Wire::Request::IDENTITY).by(Wire::Request::Caller.user(identity, token.try(&.name)))
+    end
+
+    private def without_option(request : Wire::Request, opts : Hash(String, Value), name : String) : Wire::Request
+      opts = opts.reject(name)
+      Wire::Request.new(request.op, request.path, request.value, opts.empty? ? nil : opts, request.plan_bytes)
     end
 
     # Replies once the response is there, without holding up the requests that follow.
@@ -412,7 +429,8 @@ module Tremula
     end
 
     # Zero-allocation fast path for dotted text or KEY_ONLY binary IR GET, EXISTS,
-    # INCR, DEL, scalar SET, and STREAM.ADD. Supports ACL-enabled servers via zero-alloc prefix checks.
+    # INCR, DEL, scalar SET, and STREAM.ADD, without options, and so without an identity.
+    # Supports ACL-enabled servers via zero-alloc prefix checks.
     private def try_fast_path(raw : Wire::RawRequest, frame : Wire::Frame, connection : ClientConnection, flush : Bool) : Bool
       return false if connection.surplus? || frame.flags.no_reply? || raw.opts
       return false if frame.flags.forwarded? && !connection.auth_token.try(&.peer?)
@@ -447,15 +465,17 @@ module Tremula
 
       if cluster = @cluster
         return false if connection.session.waiting?
+        # Another node would have to say who it is from.
+        known = !connection.auth_token.try(&.peer?)
         if op == "get"
           slot, depth = cluster.local_route(dp) || return false
           return connection.write_encoded_get(frame.id, flush) do |io|
-            cluster.with_readable(slot, dp) { slot.shard.get_dotted_encoded_unlocked(dp, depth, io, FastClock.now) }
+            cluster.with_readable(slot, dp, known) { slot.shard.get_dotted_encoded_unlocked(dp, depth, io, FastClock.now) }
           end
         elsif op == "exists"
           slot, depth = cluster.local_route(dp) || return false
           found = false
-          ok = cluster.with_readable(slot, dp) { found = slot.shard.exists_dotted_unlocked?(dp, depth, FastClock.now) }
+          ok = cluster.with_readable(slot, dp, known) { found = slot.shard.exists_dotted_unlocked?(dp, depth, FastClock.now) }
           return false unless ok
           connection.write_value(frame.id, found, flush: flush)
           return true
@@ -612,12 +632,16 @@ module Tremula
     end
 
     private def authorize!(request : Wire::Request, frame : Wire::Frame, connection : ClientConnection) : Nil
-      return unless @auth.enabled? || @cluster
+      return unless @auth.enabled? || @cluster || request.caller.user?
       # Skipping cluster routing is reserved for peers.
       @auth.authorize!(connection.auth_token, "cluster.forward", nil) if frame.flags.forwarded?
       Commands::Schema.each_access(request) do |op, path|
         segs = (op == request.op && path == request.path) ? request.resolved_segments : nil
         @auth.authorize!(connection.auth_token, op, path, segs)
+        # What its token may do doesn't matter then.
+        if request.caller.user? && !connection.auth_token.try(&.peer?) && @auth.administers?(op)
+          raise ClientError.new("NOPERM", "Only the application itself may do #{op}, without an identity")
+        end
       end
     end
 
@@ -842,6 +866,12 @@ module Tremula
       sub_id = @broker.subscribe_watch(path, connection.id) do |event|
         gate.receive?
         cluster = @cluster
+        if cluster && caller.unknown? && cluster.watchful?
+          # The node that this is for didn't have to say who follows when it began. Now it has to.
+          mutex.synchronize { block.call(SubscriptionBroker.closed_event("watch", path, "node_lost")) }
+          connection.cancel_subscription(id)
+          next
+        end
         event = cluster ? cluster.visible_change(path, event, caller) : event
         mutex.synchronize { block.call(event) } if event
       end

@@ -103,12 +103,11 @@ module Tremula
       getter? peer : Bool
 
       def initialize(@digest : String, @name : String, @rules : Array(AclRule), @peer : Bool = false)
+        @caller = Wire::Request::Caller.application(@name)
       end
 
-      # Whether it can administer everything, not only a part of the data.
-      def admin? : Bool
-        @rules.any?(&.allows?(Permission::Admin, nil))
-      end
+      # Who requests without an identity are from.
+      getter caller : Wire::Request::Caller
 
       def self.digest(secret : String) : String
         Digest::SHA256.hexdigest(secret)
@@ -241,6 +240,11 @@ module Tremula
         unless allowed
           raise ClientError.new("NOPERM", "Token '#{token.name}' lacks #{perm.to_s.downcase} permission for #{(path || "*").inspect}")
         end
+      end
+
+      # Whether an operation is about the server or the cluster, and not about somebody's data.
+      def administers?(op : String) : Bool
+        required_permission(op).admin?
       end
 
       def required_permission(op : String) : Permission

@@ -218,7 +218,7 @@ module Tremula
         writes = message.value.as(Array(Value)).map do |raw|
           parts = raw.as?(Array(Value))
           raise ClientError.new("BADREQUEST", "cluster.write takes pairs of a write and its id") unless parts && parts.size.in?(2, 3)
-          caller = parts[2]?.try { |raw_caller| Wire::Request::Caller.from_value(raw_caller) } || Wire::Request::Caller.new
+          caller = parts[2]?.try { |raw_caller| Wire::Request::Caller.from_value(raw_caller) } || Wire::Request::Caller::UNKNOWN
           request = BinaryPath.resolve(Wire::Request.from_value(parts[0]).by(caller))
           Commands::Schema.validate!(request)
           raise ClientError.new("BADREQUEST", "#{request.op} is not a write") unless Commands::Schema.writes?(request)

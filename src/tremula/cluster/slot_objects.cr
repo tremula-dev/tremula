@@ -51,6 +51,8 @@ module Tremula
         unless @dispatcher.engine.router.route(segments).slot == @id
           raise InvalidPathError.new("#{Paths.join(segments)} is above the ownership roots")
         end
+        # Methods want to know who it is.
+        check_known(request.caller)
         route = @dispatcher.engine.route(segments)
 
         object = Paths.join(segments)
@@ -77,7 +79,7 @@ module Tremula
         result : Value | Objects::Refusal = nil
         changes = Array(Objects::Change).new
         @shard.record(now) do |time|
-          invocation = Objects::Invocation.new(@shard, segments, time, caller.name)
+          invocation = Objects::Invocation.new(@shard, segments, time, caller)
           @shard.transaction do
             gone = expired.try { |path| segments + Objects.relative(path) }
             gone.try { |leaving| @shard.revive_within(leaving) }

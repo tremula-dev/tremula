@@ -123,7 +123,7 @@ private def changing(op : String, base : String, random : Random, wanted : Int32
     request = writes.request(op, path, fence, "1-0")
     # Something that is over at once doesn't change anything.
     before = copy.state
-    copy.send(request)
+    copy.send(request.by(copy.caller))
     result << request unless copy.state == before
   end
   result
@@ -147,7 +147,7 @@ end
 # As it is without a request, but not when that was.
 private def expect_refused(copy : SlotCopy, request : Request, what : String) : Nil
   before, bytes, seq = copy.state, copy.slot.shard.used_bytes, copy.last_seq
-  response = copy.send(request)
+  response = copy.send(request.by(copy.caller))
   fail "#{what} got through: #{request.op} #{request.path} #{request.value} #{request.opts} answered #{response}" unless response.is_a?(Tremula::ClientError) && response.code == "REFUSED"
   copy.state.should eq before
   copy.slot.shard.used_bytes.should eq bytes
@@ -242,7 +242,7 @@ describe "Gates" do
         end
         request = operations.size == 1 ? operations[0] : batch(operations)
         state = copy.state
-        response = copy.send(request)
+        response = copy.send(request.by(copy.caller))
         if response.is_a?(Tremula::ClientError)
           fail "round #{i}: #{response} has left something of #{operations.map { |op| {op.op, op.path, op.value, op.opts} }}" unless copy.state == state || operations.all?(&.path.try(&.starts_with?("b")))
           gate.changes.should_not be_empty if response.code == "REFUSED"
@@ -327,9 +327,10 @@ describe "Gates" do
     it "aren't misled by keys that look like a path" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       odd = ->(keys : Array(String), op : String, value : Tremula::Value) do
         plan = Pathological::Plan.from_segments(keys.map { |key| Pathological::KeySegment.new(key).as(Pathological::PathSegment) })
-        copy.send(Tremula::Cluster::BinaryPath.resolve(Request.new(op, nil, value, plan_bytes: plan.to_bytes)))
+        copy.send(Tremula::Cluster::BinaryPath.resolve(Request.new(op, nil, value, plan_bytes: plan.to_bytes)).by(copy.caller))
       end
       odd.call(["orders", "o", "a.b"], "set", 1_i64)
       odd.call(["orders", "o.p"], "set", value_of({"x" => 1}))
@@ -351,7 +352,7 @@ describe "Gates" do
       payload = Bytes[0x83, 0x65, 0x6d, 0x65, 0x72, 0x67, 0x65, 0x66, 0x6f, 0x72, 0x64, 0x65, 0x72, 0x73,
         0xa2, 0x61, 0x6f, 0xa1, 0x61, 0x78, 0x01, 0x61, 0x6f, 0xa1, 0x61, 0x78, 0x02]
       begin
-        copy.send(Tremula::Wire::Codec.decode_request(payload))
+        copy.send(Tremula::Wire::Codec.decode_request(payload).by(copy.caller))
         # Whichever counts, it is what the gate has seen.
         gate.changes.size.should eq 1
       rescue Tremula::Wire::DecodeError
@@ -365,6 +366,7 @@ describe "Gates" do
     it "are told about everything a request does, before it is done" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       copy.write("set", "orders.a", value_of({"n" => 1, "h" => 1}))
       copy.write("set", "orders.b.n", 1_i64)
       copy.write("hll.add", "orders.b.h", value_of(["x"]))
@@ -395,6 +397,7 @@ describe "Gates" do
     it "judge objects that are only made by a write from above" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       copy.write("set", "orders", value_of({"new" => {"x" => 1}}))
       gate.accesses.should eq [{"new", "set", ""}]
       copy.write("del", "orders")
@@ -405,38 +408,39 @@ describe "Gates" do
 
     it "can compare the caller with the data" do
       copy = SlotCopy.new(keeper("rules")).lead
-      copy.refused("set", "orders.1", value_of({"state" => "new", "owner" => "ann", "secret" => 7}), by: "ann").should be_nil
-      copy.try("set", "orders.1.note", "hi", by: "bob").as(Tremula::ClientError).message.should eq "DENIED not-yours: 1 is not for bob (gate rules of orders.1)"
-      copy.refused("set", "orders.1.note", "hi").should eq "DENIED"
-      copy.refused("set", "orders.1.note", "hi", by: "ann").should be_nil
+      copy.refused("set", "orders.1", value_of({"state" => "new", "owner" => "ann", "secret" => 7}), as: "ann").should be_nil
+      copy.try("set", "orders.1.note", "hi", as: "bob").as(Tremula::ClientError).message.should eq "DENIED not-yours: 1 is not for bob (gate rules of orders.1)"
+      copy.refused("set", "orders.1.note", "hi", as: 5_i64).should eq "DENIED"
+      copy.refused("set", "orders.1.note", "hi", as: "ann").should be_nil
       # Taking it over isn't possible, either.
-      copy.refused("set", "orders.1.owner", "bob", by: "bob").should eq "DENIED"
-      copy.refused("batch", nil, value_of([["set", "orders.1.owner", "bob"], ["set", "orders.1.note", "mine"]]), by: "bob").should eq "DENIED"
-      copy.refused("del", "orders", by: "bob").should eq "DENIED"
+      copy.refused("set", "orders.1.owner", "bob", as: "bob").should eq "DENIED"
+      copy.refused("batch", nil, value_of([["set", "orders.1.owner", "bob"], ["set", "orders.1.note", "mine"]]), as: "bob").should eq "DENIED"
+      copy.refused("del", "orders", as: "bob").should eq "DENIED"
 
-      copy.read("get", "orders.1.note", by: "bob").should eq "hi"
-      copy.read("get", "orders.1.secret", by: "ann").should eq 7
+      copy.read("get", "orders.1.note", as: "bob").should eq "hi"
+      copy.read("get", "orders.1.secret", as: "ann").should eq 7
       {"orders.1.secret", "orders.1", "orders", "orders[*].secret", "orders[*]", "orders.1[*]", "orders..secret", "orders..note", "orders.1..secret", "orders[*]..secret", "orders[?(@.secret == 7)].note", "orders.1.missing[?(@.secret == 7)]"}.each do |path|
-        response = copy.read("get", path, by: "bob")
+        response = copy.read("get", path, as: "bob")
         fail "#{path} shows #{response}" unless response.is_a?(Tremula::ClientError) && response.code == "DENIED"
       end
-      copy.read("get", "orders[*].note", by: "bob").should eq ["hi"]
+      copy.read("get", "orders[*].note", as: "bob").should eq ["hi"]
       # Odd ways to write the same path.
       {"orders[\"1\"].secret", "orders['1'].secret", "[\"orders\"].1.secret"}.each do |path|
-        response = copy.read("get", path, by: "bob")
+        response = copy.read("get", path, as: "bob")
         fail "#{path} shows #{response}" unless response.is_a?(Tremula::ClientError) && response.code.in?("DENIED", "INVALIDPATH")
       end
       {"children", "get_meta", "memory.usage", "exists", "type", "pttl", "hll.count"}.each do |op|
-        copy.read(op, "orders.1.secret", by: "bob").as(Tremula::ClientError).code.should eq "DENIED"
+        copy.read(op, "orders.1.secret", as: "bob").as(Tremula::ClientError).code.should eq "DENIED"
       end
       # Who can't see all isn't told about whom that is.
-      copy.read("get", "orders", by: "bob").as(Tremula::ClientError).message.not_nil!.should_not contain "orders.1"
-      copy.read("get", "orders", by: "ann").as(Hash(String, Tremula::Value)).keys.should eq ["1"]
+      copy.read("get", "orders", as: "bob").as(Tremula::ClientError).message.not_nil!.should_not contain "orders.1"
+      copy.read("get", "orders", as: "ann").as(Hash(String, Tremula::Value)).keys.should eq ["1"]
     end
 
     it "aren't avoided by paths that don't say how deep they go" do
       gate = Watcher.new("a.*.b.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       copy.write("set", "a.x.b.y", value_of({"secret" => 1, "deep" => {"secret" => 2}}))
       gate.closed = true
       {"a..secret", "a.x..secret", "a[*]..secret", "a..b.y.secret", "a..y", "a.x.b..deep", "a.x..b", "a[*].b[*].secret", "a.x[*].y.secret", "a[?(@.b)].b.y.secret"}.each do |path|
@@ -446,73 +450,89 @@ describe "Gates" do
       copy.read("get", "b..secret").should_not be_a Tremula::ClientError
     end
 
-    it "are asked about admins, but don't stop them" do
+    it "aren't asked about the application itself, which is only counted" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
       copy.write("set", "orders", value_of({"a" => {"n" => 1}, "b" => {"n" => 1}}))
       copy.write("set", "other", 1_i64)
       gate.clear.closed = true
-      by_admin = ->(op : String, path : String?, value : Tremula::Value) do
-        before = gate.bypassed.get
-        response = op == "get" ? copy.read(op, path, by: "root", admin: true) : copy.try(op, path, value, by: "root", admin: true)
-        raise response if response.is_a?(Tremula::ClientError)
-        {response, gate.bypassed.get - before}
+      # Its token doesn't matter.
+      {nil, "somebody"}.each do |token|
+        {
+          {"get", "orders.a.n", nil} => 1, {"get", "orders", nil} => 1, {"get", "other", nil} => 0, {"set", "other", 1_i64} => 0,
+          {"set", "orders.a.n", 2_i64} => 1, {"set", "orders", value_of({"c" => {"n" => 1}})} => 1, {"del", "orders.c", nil} => 1,
+          {"batch", nil, value_of([["incr", "orders.a.n"], ["incr", "orders.b.n"]])} => 1,
+        }.each do |(op, path, value), count|
+          before = gate.unasked.get
+          response = op == "get" ? copy.read(op, path, by: token) : copy.try(op, path, value, by: token)
+          response.should_not be_a Tremula::ClientError
+          (gate.unasked.get - before).should eq count
+        end
       end
-      ::Log.capture("tremula.objects.gate") do |logs|
-        by_admin.call("get", "orders.a.n", nil).should eq({1, 1})
-        logs.check(:warn, "Gate watcher of orders.*: admin root did get orders.a.n in spite of DENIED closed: nobody may do anything (gate watcher of orders.a)")
-        by_admin.call("set", "orders.a.n", 2_i64)[1].should eq 1
-        # One reason is enough, however much there is.
-        by_admin.call("get", "orders", nil)[1].should eq 1
-        by_admin.call("get", "other", nil)[1].should eq 0
-        by_admin.call("batch", nil, value_of([["incr", "orders.a.n"], ["incr", "orders.b.n"]]))[1].should eq 2
-        # Something new, which nobody could ask about before.
-        by_admin.call("set", "orders", value_of({"c" => {"n" => 1}}))[1].should eq 2
-        # Not more than once in a second.
-        logs.empty
-      end
-      # The gate has said the same about everybody, and what it says about the result still counts.
-      gate.refused.get.should eq gate.bypassed.get
+      gate.accesses.should be_empty
+      # What it says about the result counts for everybody.
       gate.strict = true
-      copy.refused("set", "orders.c.n", 5_i64).should eq "DENIED"
-      copy.try("set", "orders.c.n", 5_i64, by: "root", admin: true).as(Tremula::ClientError).code.should eq "REFUSED"
-      # Their name alone doesn't help.
-      copy.read("get", "orders.c.n", by: "root").as(Tremula::ClientError).code.should eq "DENIED"
-      gate.closed = gate.strict = false
-      by_admin.call("get", "orders.c.n", nil).should eq({1, 0})
+      copy.refused("set", "orders.a.n", 5_i64).should eq "REFUSED"
+      unasked = gate.unasked.get
+      # Whoever has an identity is asked about, whatever that and the token are.
+      {"ann", 7_i64, false, value_of({"id" => 1, "roles" => ["admin"]}), value_of([] of Int32), ""}.each do |user|
+        copy.read("get", "orders.a.n", by: "somebody", as: user).as(Tremula::ClientError).code.should eq "DENIED"
+        copy.refused("set", "orders.a.n", 5_i64, by: "somebody", as: user).should eq "DENIED"
+        copy.refused("del", ".", as: user).should eq "DENIED"
+      end
+      gate.unasked.get.should eq unasked
     end
 
-    it "don't stop admins either if they fail, are missing, or would have too much to do" do
-      root = ->(copy : SlotCopy, op : String, path : String, value : Tremula::Value) do
-        response = op == "get" ? copy.read(op, path, by: "root", admin: true) : copy.try(op, path, value, by: "root", admin: true)
-        response.as?(Tremula::ClientError).try(&.code)
-      end
+    it "don't stop the application if they fail, are missing, or would have too much to do" do
       copy = SlotCopy.new(keeper("trap")).lead
       copy.write("set", "orders.1.x", 1_i64)
       copy.send(Request.new("set", "orders.1.trigger", 1_i64).by(Request::Caller::INTERNAL))
-      copy.read("get", "orders.1.x").as(Tremula::ClientError).code.should eq "GATEFAILED"
-      root.call(copy, "get", "orders.1.x", nil).should be_nil
+      copy.read("get", "orders.1.x", as: "ann").as(Tremula::ClientError).code.should eq "GATEFAILED"
+      copy.read("get", "orders.1.x").should eq 1
       # This one also checks changes.
-      root.call(copy, "set", "orders.1.x", 1_i64).should eq "GATEFAILED"
+      copy.refused("set", "orders.1.x", 1_i64).should eq "GATEFAILED"
 
       missing = SlotCopy.new(Objects::Classes::NONE).lead(from: copy)
-      missing.read("get", "orders.1.x").as(Tremula::ClientError).code.should eq "NOGATE"
-      root.call(missing, "get", "orders.1.x", nil).should be_nil
-      missing.slot.gates.first.bypassed.get.should eq 1
-      root.call(missing, "set", "orders.1.x", 1_i64).should eq "NOGATE"
+      missing.read("get", "orders.1.x", as: "ann").as(Tremula::ClientError).code.should eq "NOGATE"
+      missing.read("get", "orders.1.x").should eq 1
+      missing.slot.gates.first.unasked.get.should eq 1
+      missing.refused("set", "orders.1.x", 1_i64).should eq "NOGATE"
 
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
       copy.send(Request.new("set", "orders", value_of((0..10_000).to_h { |i| {"o#{i}", 1} })).by(Request::Caller::INTERNAL))
-      copy.read("get", "orders").as(Tremula::ClientError).code.should eq "GATELIMIT"
-      root.call(copy, "get", "orders", nil).should be_nil
-      gate.bypassed.get.should eq 1
+      copy.read("get", "orders", as: "ann").as(Tremula::ClientError).code.should eq "GATELIMIT"
+      copy.read("get", "orders").should_not be_a Tremula::ClientError
+    end
+
+    it "do nothing for a request if nobody has said who it is from" do
+      gate = Watcher.new("orders.*", authorizing: true)
+      copy = SlotCopy.new(classes(gate, Watcher.new("notes.*"))).lead
+      copy.write("set", "orders.a", value_of({"n" => 1}))
+      copy.write("set", "notes.a", 1_i64)
+      before = copy.state
+      unknown = [
+        Request.new("set", "orders.a.n", 2_i64), Request.new("del", "."), Request.new("set", "notes.a", 2_i64),
+        Request.new("batch", value: value_of([["set", "x", 1], ["get", "orders.a.n"]])),
+        Request.new("batch", value: value_of([["set", "x", 1]]), opts: {"guards" => value_of([{"path" => "orders.a.n", "op" => "exists"}])} of String => Tremula::Value),
+      ]
+      unknown.each { |request| copy.send(request).as(Tremula::ClientError).code.should eq "TRYAGAIN" }
+      {"orders.a.n", "orders", "."}.each do |path|
+        copy.slot.read(Request.new("get", path), copy.now, Tremula::Cluster::Consistency::Outdated, 0_i64).response.as(Tremula::ClientError).code.should eq "TRYAGAIN"
+      end
+      copy.state.should eq before
+      gate.accesses.should be_empty
+      copy.slot.visible?("orders.a.n", "watch", Request::Caller::UNKNOWN, copy.now).should be_false
+      expect_raises(Tremula::ClientError, "TRYAGAIN") { copy.slot.admit_follower("orders.a", "watch", Request::Caller::UNKNOWN, copy.now) }
+      # It is nothing to them.
+      copy.send(Request.new("set", "others", 2_i64)).should be_true
     end
 
     it "never allow more than there was" do
       gate = Watcher.new("orders.*", authorizing: true)
       other = Watcher.new("orders.*", "other", authorizing: true)
       copy = SlotCopy.new(classes(gate, other)).lead
+      copy.user = "ann"
       other.closed = true
       copy.refused("set", "orders.1", 1_i64).should eq "DENIED"
       other.closed, other.strict = false, true
@@ -594,7 +614,7 @@ describe "Gates" do
       copy = SlotCopy.new(keeper("echo", report: true)).lead
       copy.write("set", "orders.1.x", 1_i64)
       copy = SlotCopy.new(keeper("echo")).lead(from: copy)
-      copy.try("batch", nil, value_of([["incr", "orders.1.x"], ["set", "orders.1.y.z", 1]]), by: "ann").as(Tremula::ClientError).message
+      copy.try("batch", nil, value_of([["incr", "orders.1.x"], ["set", "orders.1.y.z", 1]]), as: "ann").as(Tremula::ClientError).message
         .should eq "REFUSED echo: 1 batch [x,y.z] by ann: x was 1, is 2, now true, id 32 (gate echo of orders.1)"
       copy.try("del", "orders").as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED echo: 1 del [] by nobody: x was 1, is nothing"
     end
@@ -675,7 +695,7 @@ describe "Gates" do
         lax = SlotCopy.new(keeper(mode, report: true)).lead
         lax.write("set", "orders.1.trigger", 1_i64)
         copy = SlotCopy.new(keeper(mode)).lead(from: lax)
-        copy.read("get", "orders.1.trigger").as(Tremula::ClientError).code.should eq "GATEFAILED"
+        copy.read("get", "orders.1.trigger", as: "ann").as(Tremula::ClientError).code.should eq "GATEFAILED"
         copy.check_copies
       end
     end
@@ -737,7 +757,7 @@ describe "Gates" do
       # Those that only report don't refuse that either.
       error.should_not be_a Tremula::ClientError
       gate = copy.slot.gates[0]
-      {gate.asked.get, gate.failed.get}.should eq({7, 4})
+      {gate.asked.get, gate.failed.get}.should eq({3, 4})
 
       copy = SlotCopy.new(classes(Greedy.new("orders.*", "greedy"))).lead
       copy.write("batch", nil, value_of((1..49).map { |i| ["set", "orders.#{i}.x", 1] }))
@@ -748,6 +768,7 @@ describe "Gates" do
 
     it "refuse if there is too much to look at" do
       copy = SlotCopy.new(classes(gate = Watcher.new("orders.*", authorizing: true))).lead
+      copy.user = "ann"
       many = Hash(String, Tremula::Value).new
       10_001.times { |i| many["o#{i}"] = 1_i64 }
       copy.refused("set", "orders", many).should eq "GATELIMIT"
@@ -766,6 +787,7 @@ describe "Gates" do
     it "are missed by those that don't have them" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       copy.write("set", "orders.1.x", 1_i64)
       copy.last_seq.should eq 1
       copy.check_copies
@@ -777,7 +799,7 @@ describe "Gates" do
       error.message.should eq "NOGATE Gate watcher of orders.* is missing on this node, so this can't be checked"
       bare.refused("del", "orders").should eq "NOGATE"
       bare.refused("batch", nil, value_of([["set", "orders.1.x", 1]])).should eq "NOGATE"
-      bare.read("get", "orders.1.x").as(Tremula::ClientError).code.should eq "NOGATE"
+      bare.read("get", "orders.1.x", as: "ann").as(Tremula::ClientError).code.should eq "NOGATE"
       bare.write("set", "others.1", 1_i64)
       bare.slot.gates.map(&.name).should eq ["watcher"]
 
@@ -841,6 +863,7 @@ describe "Gates" do
     it "don't keep anything from expiring or being evicted, but tell about it" do
       gate = Watcher.new("orders.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
+      copy.user = "ann"
       copy.write("set", "orders.1", value_of({"a" => 1, "b" => 2}))
       copy.write("expire", "orders.1.a", nil, {ttl_ms: 1_000_i64})
       gate.clear.strict = gate.closed = true
@@ -877,8 +900,8 @@ describe "Gates" do
     # Each side goes on by itself.
     first.write("set", "orders.1.state", "paid")
     first.write("set", "orders.1.state", "sent")
-    first.write("set", "orders.2.note", "hello", by: "ann")
-    first.write("set", "orders.3", value_of({"state" => "new", "owner" => "bob"}), by: "bob")
+    first.write("set", "orders.2.note", "hello", as: "ann")
+    first.write("set", "orders.3", value_of({"state" => "new", "owner" => "bob"}), as: "bob")
     second.write("set", "orders.2.state", "paid")
     second.write("batch", nil, value_of([["set", "orders.1.state", "paid"], ["set", "orders.1.by", "second"]]))
     second.write("del", "orders.1")
@@ -950,8 +973,14 @@ describe "Gates" do
     all = Objects::Classes.new
     all.add(Objects::ObjectClass.new(Objects::Pattern.new("probe.*"), PROBE))
     copy = SlotCopy.new(all).lead
-    copy.try("call", "probe.a.who", by: "ann").should eq "ann"
-    copy.try("call", "probe.a.who").should be_nil
+    {"ann", 7_i64, 1.5, false, Bytes[1, 2], Time.utc(2030, 1, 1), value_of({"id" => 7, "roles" => ["a", "b"]}), value_of([1, nil])}.each do |user|
+      copy.try("call", "probe.a.who", as: user, by: "shop").should eq user
+      copy.try("call", "probe.a.token", as: user, by: "shop").should eq "shop"
+    end
+    copy.try("call", "probe.a.who", by: "shop").should be_nil
+    copy.try("call", "probe.a.token", by: "shop").should eq "shop"
+    copy.try("call", "probe.a.token", as: "ann").should be_nil
+    copy.send(Request.new("call", "probe.a.who")).as(Tremula::ClientError).code.should eq "TRYAGAIN"
   end
 
   describe "in the configuration" do
@@ -1006,9 +1035,9 @@ describe "What gates cost" do
     copy = SlotCopy.new(keeper("accept")).lead
     copy.write("set", "orders.a", value_of({"note" => "x", "total" => 1}))
     request = Request.new("set", "orders.a.note", "abc")
-    100.times { copy.send(request) }
+    100.times { copy.send(request.by(copy.caller)) }
     before = GC.stats.total_bytes
-    1000.times { copy.send(request) }
+    1000.times { copy.send(request.by(copy.caller)) }
     # All threads wait while garbage is collected, so this matters more than it seems to.
     ((GC.stats.total_bytes - before) // 1000).should be < 2000
   end
