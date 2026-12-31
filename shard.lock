@@ -1,24 +1,23 @@
-# NOTICE: This lockfile contains some overrides from shard.override.yml
 version: 2.0
 shards:
-  bloom-filter: # Overridden
-    path: ../../algo/bloom-filter
+  bloom-filter:
+    git: https://github.com/algo-cr/bloom-filter.git
     version: 1.1.0
 
-  concurrent-tls: # Overridden
-    path: ../../concurrent-tls
+  concurrent-tls:
+    git: https://github.com/qard/concurrent-tls.git
     version: 1.0.0
 
-  crystable: # Overridden
-    path: ../../crystable
+  crystable:
+    git: https://github.com/qard/crystable.git
     version: 1.0.0
 
-  hdr-histogram: # Overridden
-    path: ../../algo/hdr-histogram
+  hdr-histogram:
+    git: https://github.com/algo-cr/hdr-histogram.git
     version: 1.0.0
 
-  hyperloglog: # Overridden
-    path: ../../algo/hyperloglog
+  hyperloglog:
+    git: https://github.com/algo-cr/hyperloglog.git
     version: 1.1.0
 
   object-store:
@@ -37,23 +36,23 @@ shards:
     git: https://github.com/object-store-cr/object-store-s3.git
     version: 1.0.0
 
-  pathological: # Overridden
-    path: ../../pathological
+  pathological:
+    git: https://github.com/qard/pathological.git
     version: 1.0.0
 
-  slab-allocator: # Overridden
-    path: ../../slab-allocator
+  slab-allocator:
+    git: https://github.com/qard/slab-allocator.git
     version: 1.0.1
 
-  sorted-set: # Overridden
-    path: ../../algo/sorted-set
+  sorted-set:
+    git: https://github.com/algo-cr/sorted-set.git
     version: 1.0.0
 
   tremula:
-    path: ../tremula
-    version: 0.1.0
+    git: https://github.com/tremula-dev/tremula.git
+    version: 0.1.0+git.commit.3435f6dbb8758372beec8be317163aa65d43f1d6
 
-  xxhash: # Overridden
-    path: ../../algo/xxhash
+  xxhash:
+    git: https://github.com/algo-cr/xxhash.git
     version: 1.0.0
 

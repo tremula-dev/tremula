@@ -13,9 +13,8 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
-  # Local checkout until tremula client shard is published.
   tremula:
-    path: ../tremula
+    github: tremula-dev/tremula
   pathological:
     github: Qard/pathological
     version: ~> 1.0

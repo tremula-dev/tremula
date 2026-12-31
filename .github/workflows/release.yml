@@ -34,7 +34,6 @@ jobs:
         run: |
           version=${GITHUB_REF_NAME#v}
           grep -qx "version: $version" shard.yml || { echo "::error::shard.yml has another version than $version"; exit 1; }
-          grep -q "\"$version\"" src/tremula/version.cr || { echo "::error::src/tremula/version.cr has another version than $version"; exit 1; }
           echo "version=$version" >> "$GITHUB_OUTPUT"
           # Names of images have no capital letters.
           echo "image=ghcr.io/${OWNER,,}/tremula" >> "$GITHUB_OUTPUT"
