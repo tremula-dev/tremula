@@ -125,8 +125,6 @@ module Tremula
       {object_classes => "object-class", methods_only => "methods-only", dropped_gates => "drop-gate"}.each do |list, name|
         raise ArgumentError.new("#{name} needs a store") unless list.empty? || store
       end
-      check(object_instructions, "object-instructions", 1_000..100_000_000_000)
-      check(object_time_ms, "object-time", 1..10_000)
 
       settings = Cluster::Settings.new
       settings.classes = load_classes
@@ -148,7 +146,10 @@ module Tremula
       settings
     end
 
-    private def load_classes : Objects::Classes
+    # Classes and gates, with their components.
+    def load_classes : Objects::Classes
+      check(object_instructions, "object-instructions", 1_000..100_000_000_000)
+      check(object_time_ms, "object-time", 1..10_000)
       limits = Objects::Limits.new(instructions: object_instructions.to_u64, time: object_time_ms.milliseconds, isolated: object_isolation)
       classes = Objects::Classes.new
       # Gates are asked in this order, the fastest first.

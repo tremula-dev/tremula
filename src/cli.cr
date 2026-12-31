@@ -249,8 +249,7 @@ if ARGV.first? == "shell"
 end
 
 if (command = ARGV.first?) && command.in?("backup", "restore")
-  configure { Tremula::BackupCommand.run(command, ARGV[1..]) }
-  exit
+  exit configure { Tremula::BackupCommand.run(command, ARGV[1..]) }
 end
 
 # Pre-scan for --config FILE so CLI flags override YAML defaults
@@ -323,7 +322,7 @@ configure do
     parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
     parser.on("--object-class=SPEC", "Component with methods, or that validates changes or decides about access: PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
     parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
-    parser.on("--drop-gate=PATTERN=NAME", "Stop asking for a gate that is no longer configured (repeatable)") { |v| config.dropped_gates << v }
+    parser.on("--drop-gate=GATE", "Stop asking for a gate that is no longer configured, given as PATTERN=NAME (repeatable)") { |v| config.dropped_gates << v }
     parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
     parser.on("--object-time=MS", "Milliseconds that it may take (default: #{config.object_time_ms})") { |v| config.object_time_ms = v.to_i64 }
     parser.on("--object-isolation", "Give each call a memory of its own, which is a lot slower") { config.object_isolation = true }
