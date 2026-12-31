@@ -11,7 +11,7 @@ private alias Schema = Tremula::Commands::Schema
 
 private GATEKEEPER = {{ read_file("#{__DIR__}/objects/gatekeeper.wasm") }}.to_slice
 private PROBE      = {{ read_file("#{__DIR__}/objects/probe.wasm") }}.to_slice
-private LIMITS     = Objects::Limits.new(instructions: 2_000_000_u64, time: 20.milliseconds)
+private LIMITS     = Objects::Limits.new(instructions: 2_000_000_u64)
 
 private def value_of(pairs) : Tremula::Value
   Tremula::ValueHelpers.coerce(pairs)
@@ -21,6 +21,18 @@ private def batch(requests : Array(Request)) : Request
   operations = [] of Tremula::Value
   requests.each { |request| operations << request.to_value }
   Request.new("batch", value: operations)
+end
+
+# So that a call can take a while, as on a machine that has a lot to do.
+class Tremula::Objects::Invocation
+  class_property stall = Time::Span.zero
+  class_property steps = 0
+
+  def exists(path : Tremula::DottedPath?, result : Result) : Nil
+    @@steps += 1
+    sleep @@stall if @@stall.positive?
+    previous_def
+  end
 end
 
 # Notes what it is asked about, and refuses if that is wanted.
@@ -56,6 +68,13 @@ private class Watcher < Objects::Gate
     @changes.clear
     @accesses.clear
     self
+  end
+end
+
+# Costs as much as 10 million instructions each time.
+private class Greedy < Watcher
+  def overhead : Int64
+    10_000_000_i64
   end
 end
 
@@ -673,6 +692,60 @@ describe "Gates" do
       expect_raises(Objects::Failure, "it takes no settings") { Objects::ObjectClass.new(Objects::Pattern.new("a.*"), PROBE, LIMITS, "x", "nonsense".to_slice) }
     end
 
+    it "are limited by what they do, not by how long that takes" do
+      copy = SlotCopy.new(keeper("hog")).lead
+      copy.write("set", "orders.1.many", value_of((1..1_000).to_h { |i| {"n#{i}", i} }))
+      steps = Hash(String, Array(Int32)).new { |hash, key| hash[key] = Array(Int32).new }
+      3.times do
+        {"exists", "exists many.n1", "before.exists"}.each do |what|
+          Objects::Invocation.steps = 0
+          copy.refused("set", "orders.1.trigger", what).should eq "GATEFAILED"
+          steps[what] << Objects::Invocation.steps
+        end
+      end
+      steps.each_value { |counts| counts.uniq.size.should eq 1 }
+      # Of the 2 million that `LIMITS` allows.
+      steps["exists"][0].should be_close(15_000, 10_000)
+      # What costs more ends sooner.
+      (steps["before.exists"][0] < steps["exists"][0]).should be_true
+
+      begin
+        Objects::Invocation.stall = 400.milliseconds
+        copy = SlotCopy.new(keeper("name")).lead
+        copy.write("set", "orders.1", value_of({"name" => "a"}))
+        sleeper = SlotCopy.new(keeper("accepted")).lead
+        # All of them together take longer than a second.
+        sleeper.write("batch", nil, value_of((1..4).map { |i| ["set", "orders.#{i}.x", 1] }))
+      ensure
+        Objects::Invocation.stall = Time::Span.zero
+      end
+    end
+
+    it "pay for expensive functions" do
+      copy = SlotCopy.new(keeper("hog")).lead
+      copy.write("set", "orders.1.many", value_of((1..10_000).to_h { |i| {"n#{i}", {"a" => i}} }))
+      copy.write("set", "orders.1.text", "x" * 500_000)
+      {"get", "children many", "details", "size many", "get text", "before.get", "random", "clock", "random-id", "print", "set"}.each do |what|
+        # Without that, some of these would take minutes.
+        Time.measure { copy.refused("set", "orders.1.trigger", what).should eq "GATEFAILED" }.should be < 2.seconds
+      end
+    end
+
+    it "have a limit for all of them together" do
+      copy = SlotCopy.new(keeper("hog", limits: Objects::Limits.new(instructions: 200_000_000_u64), report: true)).lead
+      error = copy.try("batch", nil, value_of((1..4).map { |i| ["set", "orders.#{i}.trigger", "exists"] }))
+      # Those that only report don't refuse that either.
+      error.should_not be_a Tremula::ClientError
+      gate = copy.slot.gates[0]
+      {gate.asked.get, gate.failed.get}.should eq({7, 4})
+
+      copy = SlotCopy.new(classes(Greedy.new("orders.*", "greedy"))).lead
+      copy.write("batch", nil, value_of((1..49).map { |i| ["set", "orders.#{i}.x", 1] }))
+      error = copy.try("batch", nil, value_of((1..51).map { |i| ["set", "orders.#{i}.x", 2] })).as(Tremula::ClientError)
+      error.message.not_nil!.should start_with "GATELIMIT The gates have too much to do"
+      copy.get("orders.1.x").should eq 1_i64
+    end
+
     it "refuse if there is too much to look at" do
       copy = SlotCopy.new(classes(gate = Watcher.new("orders.*", authorizing: true))).lead
       many = Hash(String, Tremula::Value).new
@@ -843,7 +916,7 @@ describe "Gates" do
     lax = SlotCopy.new(Objects::Classes::NONE).lead
     25.times { |i| lax.write("set", "orders.o#{i}", value_of(i % 5 == 0 ? {"trigger" => 1} : {"x" => 1})) }
     # A new instance after each trap can take a while on a busy machine.
-    copy = SlotCopy.new(keeper("trap", limits: Objects::Limits.new(time: 2.seconds))).lead(from: lax)
+    copy = SlotCopy.new(keeper("trap")).lead(from: lax)
     before = copy.state
     first = copy.slot.inspect_objects(".", nil, 10, 1, copy.now)
     {first.checked, first.refused, first.last}.should eq({10, 0, "orders.o17"})

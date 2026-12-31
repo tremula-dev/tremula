@@ -19,10 +19,9 @@ module Tremula
       report : Bool = false,
       # How much one call may do. See `Limits`.
       instructions : Int64 = 0_i64,
-      time_ms : Int64 = 0_i64,
       isolated : Bool = false do
       INTERFACES = {"object", "expiry", "change-gate", "access-gate"}
-      FIELDS     = {"pattern", "name", "component", "settings", "interfaces", "mode", "instructions", "time_ms", "isolated"}
+      FIELDS     = {"pattern", "name", "component", "settings", "interfaces", "mode", "instructions", "isolated"}
 
       # There can only be one with this pattern and name.
       def key : {String, String}
@@ -51,7 +50,6 @@ module Tremula
           "interfaces"   => @interfaces.map(&.as(Value)),
           "mode"         => @report ? "report" : "enforce",
           "instructions" => @instructions,
-          "time_ms"      => @time_ms,
           "isolated"     => @isolated,
         }
       end
@@ -67,7 +65,7 @@ module Tremula
         Storage::Format.unknown!("Plugin #{map["name"]} of #{map["pattern"]}", unknown)
         new(
           map["pattern"].as(String), map["name"].as(String), map["component"].as(String?), map["settings"].as(String?), interfaces, mode == "report",
-          map["instructions"].as(Int64), map["time_ms"].as(Int64), map["isolated"].as(Bool)
+          map["instructions"].as(Int64), map["isolated"].as(Bool)
         )
       end
     end

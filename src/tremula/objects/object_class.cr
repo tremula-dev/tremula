@@ -6,10 +6,8 @@ module Tremula
   module Objects
     # How much a call may do.
     record Limits,
-      # In units of awsm, about one for each instruction.
+      # In units of awsm, about one for each instruction. What functions of Tremula do counts, too: see `Work`.
       instructions : UInt64 = 10_000_000_u64,
-      # Checked whenever a call uses the tree. In between, only `instructions` ends it.
-      time : Time::Span = 50.milliseconds,
       # Of 64 KiB.
       memory_pages : UInt64 = 256_u64,
       # Whether each call gets a new instance. It can't find anything then that another one has left in
@@ -22,6 +20,8 @@ module Tremula
 
       # No more than this many instances are kept.
       MAX_IDLE = 64
+      # What it costs to make one, in the units of `Work`.
+      NEW_INSTANCE = 500_000_i64
 
       getter pattern : Pattern
       getter limits : Limits
@@ -80,7 +80,7 @@ module Tremula
         interfaces = {"object" => @methods, "expiry" => @expires, "change-gate" => @checks, "access-gate" => @authorizes}.select { |_, there| there }.keys
         Plugin.new(
           @pattern.text, @name, @component_hash, @settings_hash, interfaces, report,
-          @limits.instructions.to_i64, @limits.time.total_milliseconds.to_i64, @limits.isolated
+          @limits.instructions.to_i64, @limits.isolated
         )
       end
 

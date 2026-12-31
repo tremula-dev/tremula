@@ -693,7 +693,7 @@ These rules are for whoever changes any of this:
 | `settings` | SHA-256 of its settings in hex, or null if there are none |
 | `interfaces` | what it is there for: `object`, `expiry`, `change-gate`, `access-gate` |
 | `mode` | `enforce` or `report` |
-| `instructions`, `time_ms`, `isolated` | the limits of a call |
+| `instructions`, `isolated` | the limits of a call |
 
 It is changed as a whole, with a new manifest. A node takes the new list before it becomes the primary of anything because of
 the same manifest. At the moment, a node that joins puts in what it was started with. That replaces what has the same pattern and name, and leaves the

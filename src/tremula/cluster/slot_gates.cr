@@ -13,10 +13,10 @@ module Tremula
       # A place that a request reads or writes.
       private record Place, segments : Shard::Path, op : String, writes : Bool
 
-      # How many objects a single request may have to do with, and how long all gates together may take.
-      # It holds up everybody else who uses the slot.
-      MAX_OBJECTS    = 10_000
-      MAX_GATES_TIME = 1.second
+      # How many objects a single request may have to do with, and how much all gates together may do for it, in
+      # the units of `Objects::Work`. It holds up everybody else who uses the slot.
+      MAX_OBJECTS =          10_000
+      MAX_WORK    = 500_000_000_i64
 
       private class LimitError < ClientError
         def initialize(message : String)
@@ -24,11 +24,14 @@ module Tremula
         end
       end
 
+      # What the gates may still do for a request.
       private class Effort
-        @until : Time::Instant = Time.instant + MAX_GATES_TIME
+        getter left : Int64 = MAX_WORK
 
-        def check : Nil
-          raise LimitError.new("The gates take longer than #{MAX_GATES_TIME.total_milliseconds.to_i} ms for this. Split it up") if Time.instant > @until
+        # Raises if that was the last of it.
+        def spend(work : Int64) : Nil
+          @left -= work
+          raise LimitError.new("The gates have too much to do for this. Split it up") if @left <= 0
         end
       end
 
@@ -480,9 +483,15 @@ module Tremula
       # but doesn't matter.
       private def ask(gate : Objects::Gate, object : Shard::Path, code : String, caller : Wire::Request::Caller, now : Time, effort : Effort, access : Objects::Invocation::Access, named : Bool = true, enforce : Bool = true, & : Objects::Invocation -> Objects::Refusal?) : Bool
         problem = begin
-          effort.check
+          effort.spend(gate.overhead)
           gate.asked.add(1_i64)
-          refusal = yield Objects::Invocation.new(@shard, object, now, Time.instant + gate.time, caller.name, access)
+          invocation = Objects::Invocation.new(@shard, object, now, caller.name, access, effort.left)
+          refusal = begin
+            yield invocation
+          ensure
+            # If it wasn't allowed more, this is why it has failed.
+            effort.spend(invocation.work)
+          end
           return true unless refusal
           gate.refused.add(1_i64)
           # Who can't see all of something isn't told what it is.
@@ -627,7 +636,7 @@ module Tremula
         return ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
         problem : ClientError? = nil
         @shard.attempt do
-          invocation = Objects::Invocation.new(@shard, object, now, Time.instant + gate.time, nil, :compare)
+          invocation = Objects::Invocation.new(@shard, object, now, nil, :compare)
           refusal = gate.check(invocation, Objects::ChangeOf.new(gate.pattern.name_of(object), "inspect", [""]))
           problem = ClientError.new("REFUSED", "#{refusal.code}: #{refusal.message}") if refusal
           false

@@ -70,7 +70,6 @@ module Tremula
     property dropped_gates : Array(String) = Array(String).new
     # How much each call may do.
     property object_instructions : Int64 = 10_000_000_i64
-    property object_time_ms : Int64 = 50_i64
     # Whether each call gets a memory of its own, which makes sure that classes don't keep anything there.
     property object_isolation : Bool = false
 
@@ -149,8 +148,7 @@ module Tremula
     # Classes and gates, with their components.
     def load_classes : Objects::Classes
       check(object_instructions, "object-instructions", 1_000..100_000_000_000)
-      check(object_time_ms, "object-time", 1..10_000)
-      limits = Objects::Limits.new(instructions: object_instructions.to_u64, time: object_time_ms.milliseconds, isolated: object_isolation)
+      limits = Objects::Limits.new(instructions: object_instructions.to_u64, isolated: object_isolation)
       classes = Objects::Classes.new
       # Gates are asked in this order, the fastest first.
       methods_only.each { |pattern| classes.only_methods(Objects::Pattern.new(pattern)) }

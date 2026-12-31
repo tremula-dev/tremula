@@ -324,7 +324,6 @@ configure do
     parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
     parser.on("--drop-gate=GATE", "Stop asking for a gate that is no longer configured, given as PATTERN=NAME (repeatable)") { |v| config.dropped_gates << v }
     parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
-    parser.on("--object-time=MS", "Milliseconds that it may take (default: #{config.object_time_ms})") { |v| config.object_time_ms = v.to_i64 }
     parser.on("--object-isolation", "Give each call a memory of its own, which is a lot slower") { config.object_isolation = true }
     parser.on("--acl-file=FILE", "File with a token in each line: TOKEN:NAME:PREFIX=rwcsa,... or sha256:HASH:NAME:PREFIX=rwcsa,...") { |v| config.acl_file = v }
     parser.on("--acl=SPEC", "The same for one token (repeatable). Other users of the machine can see it, so better use a file") { |v| config.acls << v }

@@ -101,7 +101,7 @@ module Tremula
           call.push(method)
           call.push { |fields| Values.write_fields(fields, arguments) }
           call.run
-          refusal(call.result) || Values.read_answer(call.result.payload)
+          refusal(call.result) || Values.read_answer(call.result.payload, invocation)
         end
       end
 
@@ -152,7 +152,7 @@ module Tremula
       private def run(invocation : Invocation, function : Awsm::Component::DirectFunction, & : Awsm::Component::DirectCall -> T) : T forall T
         @invocation = invocation
         invocation.buffer = @buffer
-        function.call { |call| yield call }
+        function.call { |call| invocation.working(Awsm::Runtime::Meter.current?.not_nil!) { yield call } }
       rescue ex : ClientError
         raise ex
       rescue ex
@@ -168,6 +168,7 @@ module Tremula
         linker = Awsm::Component::Linker.new
         Awsm::WASI::Preview2.link(linker)
         forbid_waiting(linker)
+        charge_for(linker)
         linker.interface(INTERFACE % "types") { }
         linker.interface(INTERFACE % "context") do |context|
           context.direct_func("now") { |call| call.result.write(current.now.to_unix_ms) }
@@ -194,6 +195,20 @@ module Tremula
         end
       end
 
+      # What standard libraries use can take a lot longer than calling it, too.
+      private def charge_for(linker : Awsm::Component::Linker) : Nil
+        linker.root.items.each do |name, interface|
+          next unless name.starts_with?("wasi:") && interface.is_a?(Awsm::Component::Linker::Interface)
+          interface.items.transform_values! do |function|
+            next function unless function.is_a?(Awsm::Component::HostFunction)
+            Awsm::Component::HostFunction.new(function.name, function.type) do |caller, arguments|
+              Awsm::Runtime::Meter.current?.try(&.pay((Work::WASI + Work.of_random(function.name, arguments)).to_u64))
+              function.invoke(caller, arguments).first?
+            end
+          end
+        end
+      end
+
       private def define_before(before : Awsm::Component::Linker::Interface) : Nil
         before.direct_func("accepted") { |call| call.result.write(current.accepted_before?) }
         {% for name in %w[get exists children kind size ttl details] %}
@@ -206,7 +221,7 @@ module Tremula
           define_reading(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
         {% end %}
         define(tree, "set") do |call, path|
-          value, ttl_ms = Values.read(call[1]), duration(call[2])
+          value, ttl_ms = Values.read(call[1], current), duration(call[2])
           current.set(path, value, ttl_ms, call.result)
         end
         define(tree, "add") do |call, path|
@@ -225,7 +240,7 @@ module Tremula
         tree.direct_func(name) do |call|
           answering(call) do
             # This refers to the guest's memory, but is used before the guest gets anything.
-            path = call[0].read_text { |text| Objects.path_within(text) }
+            path = call[0].read_text { |text| current.path_within(text) }
             block.call(call, path)
           end
         end
@@ -233,13 +248,14 @@ module Tremula
 
       # Defines a function whose first parameter is a path. What the guest did wrong becomes the result.
       private def define(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, String ->) : Nil
-        tree.direct_func(name) { |call| answering(call) { block.call(call, call[0].read(String)) } }
+        tree.direct_func(name) { |call| answering(call) { block.call(call, current.path(call[0].read(String))) } }
       end
 
       private def answering(call : Awsm::Component::DirectHostCall, & : ->) : Nil
-        current.check_time
+        current.pay(Work::CALL)
         yield
       rescue ex : ClientError
+        current.pay(Work::ERROR)
         call.result.write_case(1)
         error = call.result.payload
         error[0].write(ex.code.downcase)

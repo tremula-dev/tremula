@@ -44,9 +44,23 @@ is an example in Rust, built with `cargo build --release --target wasm32-wasip2`
   or exceeds a limit, everything is as before, including versions, expiries, and indexes, and no event is sent.
 - **Runs once.** Replicas and recovery apply the recorded changes and never run the class. A repeated `write_id`
   gets the recorded answer. Calls that were refused aren't recorded, and run again if they are repeated.
-- **Limits.** 10 million instructions and 50 ms, which can be changed, 16 MiB of memory, 10,000 changes, and
-  4 MiB for these. The time is only checked when the class uses the tree. In between, only the number of
-  instructions counts. Nothing else happens in the slot while a method runs.
+- **Limits.** 10 million instructions, which can be changed, 16 MiB of memory, 10,000 changes, and
+  4 MiB for these. Nothing else happens in the slot while a method runs.
+- **Work counts, not time.** A machine that is busy refuses nothing that another one would accept. What a component has done for it
+  counts as instructions, too (see [work.cr](../src/tremula/objects/work.cr)):
+
+  | | |
+  |---|---|
+  | Any function of `tree` and `before` | 50, and 2 for each byte of the path |
+  | `get`, `children`, `details` | 25 for each thing in the maps and lists that they go through, and 1 for each 2 bytes of text |
+  | `details` | 400 for each entry of the result |
+  | `size` of a map | 2 for each thing in it |
+  | `set`, `add`, `delete`, `expire` | 600, and 100 for each thing in the value |
+  | `before.*` | 20 for each node that the change has touched |
+  | An error | 5,000 |
+  | `random-id`, and each function of WASI | 500, and 4 for each random byte |
+
+  With these, 10 million took less than 20 ms on an Apple M5 Max, whatever a component spent them on ([work.cr](../benchmarks/work.cr)).
 - **Consistency.** `durable` unless the call says otherwise.
 
 A call is one change for `version`, whatever it does to how many nodes.

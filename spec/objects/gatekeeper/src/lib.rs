@@ -15,7 +15,7 @@ export!(Gatekeeper);
 
 static MODE: OnceLock<String> = OnceLock::new();
 
-const MODES: [&str; 16] = ["accept", "describe", "sale", "name", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public", "accepted"];
+const MODES: [&str; 17] = ["accept", "describe", "sale", "name", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public", "accepted", "hog"];
 
 fn mode() -> &'static str {
     MODE.get().map_or("", |mode| mode.as_str())
@@ -38,6 +38,41 @@ fn show(value: Value) -> String {
         Value::Integer(number) => number.to_string(),
         Value::Text(text) => text,
         _ => "something".into(),
+    }
+}
+
+extern "C" {
+    fn getentropy(bytes: *mut u8, count: usize) -> i32;
+}
+
+/// Does something again and again: a function and a path, such as `before.get lines`.
+fn hog(what: &str) -> Result<(), Error> {
+    let (function, path) = what.split_once(' ').unwrap_or((what, ""));
+    let mut random = [0; 256];
+    loop {
+        match function {
+            "get" => drop(tree::get(path)),
+            "exists" => drop(tree::exists(path)),
+            "children" => drop(tree::children(path)),
+            "kind" => drop(tree::kind(path)),
+            "size" => drop(tree::size(path)),
+            "ttl" => drop(tree::ttl(path)),
+            "details" => drop(tree::details(path)),
+            "set" => drop(tree::set(path, &Value::Null, None)),
+            "before.get" => drop(before::get(path)),
+            "before.exists" => drop(before::exists(path)),
+            "before.accepted" => drop(before::accepted()),
+            "random-id" => drop(context::random_id()),
+            "now" => drop(context::now()),
+            "caller" => drop(context::caller()),
+            "clock" => drop(std::time::Instant::now()),
+            "date" => drop(std::time::SystemTime::now()),
+            "print" => eprintln!("something"),
+            "file" => drop(std::fs::read("/etc/hosts")),
+            "random" => drop(unsafe { getentropy(random.as_mut_ptr(), random.len()) }),
+            "spin" => drop(std::hint::black_box(function)),
+            _ => return refuse("hog", format!("there is no {function}")),
+        }
     }
 }
 
@@ -68,6 +103,10 @@ fn misbehave() -> Result<(), Error> {
         "network" => match std::net::TcpStream::connect("127.0.0.1:7420") {
             Ok(_) => Ok(()),
             Err(error) => refuse("no-network", error.to_string()),
+        },
+        "hog" => match text(tree::get("trigger")?) {
+            Some(what) => hog(&what),
+            None => Ok(()),
         },
         "meddle" => {
             tree::set("trigger", &Value::Integer(2), None)?;
