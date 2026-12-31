@@ -8,8 +8,8 @@ module Tremula
     # What is attached to the objects at a pattern, as all nodes of a cluster know it
     # (`Cluster::Manifest#plugins`), whether they have it or not.
     #
-    # `component` and `settings` are SHA-256 hashes in hex, so it is certain what is meant, and the object store has
-    # both under these names (`Storage::PluginStore`). What is part of Tremula has no component, and what gets no
+    # `component` and `settings` are SHA-256 hashes in hex, so it is certain what is meant. The manifest
+    # knows where the object store has them (`Cluster::Manifest#uploads`). What is part of Tremula has no component, and what gets no
     # settings has none.
     record Plugin,
       pattern : String,

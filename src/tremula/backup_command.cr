@@ -87,6 +87,7 @@ module Tremula
       backups = Storage::Backup.new(open(source, "--from"))
       info = at ? backups.latest(at) : find(backups, chosen || "latest")
       Log.warn { "Backup #{info.name} lacks the slots #{info.skipped.join(", ")}, which were damaged" } unless info.skipped.empty?
+      Log.warn { "Backup #{info.name} lacks components or settings of plugins, which were damaged or missing: #{info.lacking.join(", ")}" } unless info.lacking.empty?
       target = open(store, "--store")
       manifest = backups.restore(info, target, slots, depth, rules.empty? ? nil : rules, newest)
       output.puts "Restored #{describe(info)} into #{manifest.slot_count} slots. Start nodes with --store=#{store} to use it"
@@ -122,7 +123,7 @@ module Tremula
 
     private def self.describe(info : Storage::Backup::Info) : String
       damaged = ", without #{info.skipped.size} damaged slots" unless info.skipped.empty?
-      "#{info.name}  #{info.created_at.to_rfc3339}  #{info.bytes.humanize_bytes}  #{info.slots.size} of #{info.manifest.slot_count} slots in use#{damaged}"
+      "#{info.name}  #{info.created_at.to_rfc3339}  #{info.bytes.humanize_bytes}  #{info.slots.size} of #{info.manifest.slot_count} slots in use#{damaged}#{", without #{info.lacking.size} files of plugins" unless info.lacking.empty?}"
     end
 
     private def self.open(uri : String?, option : String) : Storage::ObjectStorage

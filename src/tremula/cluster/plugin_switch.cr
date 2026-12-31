@@ -40,11 +40,10 @@ module Tremula
       private def put_plugin(value : Value) : Value
         check_plugin_format
         bytes = value.as?(Bytes) || value.as?(String).try(&.to_slice) || raise ClientError.new("BADREQUEST", "plugin.put needs bytes or text")
-        digest = Digest::SHA256.hexdigest(bytes)
-        if refresh_manifest.cleanup.try(&.blobs.includes?(digest))
-          raise ClientError.new("SWITCHING", "Somebody is just deleting this. Try again in a moment")
-        end
-        Hash(String, Value){"digest" => @plugin_store.put(bytes), "bytes" => bytes.size.to_i64}
+        digest = Storage::PluginStore.digest(bytes)
+        manifest = refresh_manifest
+        @plugin_store.put(bytes, manifest.uploads[digest]?, manifest.cleanup.try(&.blobs))
+        Hash(String, Value){"digest" => digest, "bytes" => bytes.size.to_i64}
       rescue ex : ArgumentError
         raise ClientError.new("TOOBIG", ex.message || "")
       rescue ex : IO::Error | ObjectStore::Error
@@ -63,7 +62,8 @@ module Tremula
 
       private def attach_plugin(opts : Hash(String, Value)) : Value
         check_plugin_format
-        plugin = describe_plugin(opts, refresh_manifest)
+        manifest = refresh_manifest
+        plugin = describe_plugin(opts, manifest)
         force = opts["force"]? == true
         return result_of(plugin, false) if @manifest.plugins.includes?(plugin) && @manifest.pending.nil?
 
@@ -78,9 +78,17 @@ module Tremula
           @on_switch.try(&.call("active"))
           unconfirmed = await_effect(epoch)
           # What has changed between the check and that wasn't judged by this plugin.
-          late = check_slots(@slots, ".", SWITCH_EXAMPLES, digests, before) if digests && before
+          late = check_late(digests, before) if digests && before
           result_of(plugin, true, before, late, unconfirmed)
         end
+      end
+
+      # The switch has happened, so nothing that goes wrong here may look as if it hadn't.
+      private def check_late(digests : Array(String), before : Summary) : Summary
+        late = Summary.new
+        check_slots(@slots, ".", SWITCH_EXAMPLES, digests, before, late)
+      rescue ex : ClientError | IO::Error | ObjectStore::Error
+        late.not_nil!.tap(&.problem = ex.message || ex.class.name)
       end
 
       # What the options of a command stand for. What they don't say stays as it is.
@@ -90,26 +98,36 @@ module Tremula
         if opts["former"]? == true
           return manifest.former.find(&.key.==(key)) || raise ClientError.new("BADPLUGIN", "There was no other version of #{key[1]} for #{key[0]} before")
         end
-        component, settings = hash_of(opts, "component"), hash_of(opts, "settings")
+        component, settings = hash_of(opts, "component"), hash_of(opts, "settings", removable: true)
         if component.nil? && current.nil?
           return Objects::MethodsGate.new(pattern_of(key[0])).plugin if key[1] == Objects::MethodsGate::NAME
           raise ClientError.new("BADPLUGIN", "#{key[1]} isn't attached to #{key[0]} yet, so it needs a component")
         end
         mode = opts["mode"]?.as?(String)
         raise ClientError.new("BADREQUEST", "The mode must be enforce or report, not #{mode}") unless mode.in?(nil, "enforce", "report")
-        base = current if component.nil?
-        return base if base && base.component.nil?
+        return current if current && current.component.nil? && component.nil?
+        # What is part of Tremula has none of these.
+        base = current if current.try(&.component)
         instructions = opts["instructions"]?.as?(Int64) || base.try(&.instructions) || Objects::Limits.new.instructions.to_i64
         raise ClientError.new("BADREQUEST", "instructions must be from 1000 to 100000000000, not #{instructions}") unless 1_000 <= instructions <= 100_000_000_000
         isolated = opts["isolated"]?.as?(Bool)
         isolated = base.try(&.isolated) || false if isolated.nil?
         report = mode ? mode == "report" : base.try(&.report) || false
-        plugin = Objects::Plugin.new(key[0], key[1], component || base.try(&.component), settings || base.try(&.settings), report: report, instructions: instructions, isolated: isolated)
-        inspect_component(plugin)
+        kept = settings.nil?
+        settings = kept ? base.try(&.settings) : settings.presence
+        plugin = Objects::Plugin.new(key[0], key[1], component || base.try(&.component), settings, report: report, instructions: instructions, isolated: isolated)
+        begin
+          inspect_component(plugin, manifest)
+        rescue ex : ClientError
+          raise ex unless ex.code == "BADPLUGIN" && settings && kept && component
+          raise ClientError.new(ex.code, "#{ex.detail}. It got the settings that were there before. Give others, or none with settings=\"\"")
+        end
       end
 
-      private def hash_of(opts : Hash(String, Value), name : String) : String?
+      # Something that can be removed is an empty text then.
+      private def hash_of(opts : Hash(String, Value), name : String, removable : Bool = false) : String?
         hash = opts[name]?.as?(String) || return
+        return hash if removable && hash.empty?
         raise ClientError.new("BADREQUEST", "#{name} must be a hash from plugin.put") unless hash.matches?(/\A[0-9a-f]{64}\z/)
         hash
       end
@@ -121,10 +139,10 @@ module Tremula
       end
 
       # Finds out what a component is for, and whether it can be used at all.
-      private def inspect_component(plugin : Objects::Plugin) : Objects::Plugin
+      private def inspect_component(plugin : Objects::Plugin, manifest : Manifest) : Objects::Plugin
         limits = Objects::Limits.new(instructions: plugin.instructions.to_u64, isolated: plugin.isolated)
-        component = stored_blob(plugin.component.not_nil!)
-        settings = plugin.settings.try { |hash| stored_blob(hash) }
+        component = stored_blob(name_of_blob(plugin.component.not_nil!, manifest))
+        settings = plugin.settings.try { |hash| stored_blob(name_of_blob(hash, manifest)) }
         pattern = pattern_of(plugin.pattern)
         found = compile { Objects::ObjectClass.new(pattern, component, limits, plugin.name, settings) }
         plugin.copy_with(interfaces: found.plugin.interfaces)
@@ -132,8 +150,16 @@ module Tremula
         raise ClientError.new("BADPLUGIN", "#{plugin.name} can't be used for #{plugin.pattern}: #{ex.message}")
       end
 
-      private def stored_blob(hash : String) : Bytes
-        @plugin_store.get(hash)
+      # What plugins refer to with this hash, or something that was uploaded and isn't about to be deleted.
+      private def name_of_blob(hash : String, manifest : Manifest) : String
+        manifest.uploads[hash]? || @plugin_store.find(hash, manifest.cleanup.try(&.blobs)) ||
+          raise ClientError.new("BADPLUGIN", "The object store has no component or settings with the hash #{hash}. Use plugin.put")
+      rescue ex : IO::Error | ObjectStore::Error
+        raise ClientError.new("NOSTORE", "The object store can't be reached: #{ex.message}")
+      end
+
+      private def stored_blob(name : String) : Bytes
+        @plugin_store.get(name)
       rescue ex : Storage::DamagedError | Storage::PluginStore::MissingError
         raise ClientError.new("BADPLUGIN", "#{ex.message}. Use plugin.put")
       rescue ex : IO::Error | ObjectStore::Error
@@ -177,18 +203,25 @@ module Tremula
       private def switch(plugin : Objects::Plugin, & : String -> Value) : Value
         id = Random::Secure.hex(8)
         own_change(id) do
+          names = plugin.blobs.to_h { |hash| {hash, name_of_blob(hash, @manifest)} }
           decide do |draft|
             next false if draft.pending.try(&.id) == id
             draft.pending.try { |other| raise busy(other) }
-            if draft.cleanup.try(&.blobs.any? { |hash| plugin.blobs.includes?(hash) })
-              raise ClientError.new("SWITCHING", "Somebody is just deleting its component or settings. Use plugin.put again")
+            names.each do |hash, name|
+              name = draft.uploads[hash] ||= name
+              if draft.cleanup.try(&.blobs.includes?(name))
+                raise ClientError.new("SWITCHING", "Somebody is just deleting its component or settings. Use plugin.put again")
+              end
             end
             draft.pending = PluginSwitch.new(id, @id, with_plugin(draft.plugins, plugin))
             true
           end
           @on_switch.try(&.call("pending"))
           # Nobody deletes them from here on, but somebody may have before. The nodes that have them loaded wouldn't notice.
-          plugin.blobs.each { |hash| stored_blob(hash) }
+          # Once they are there now, they stay: a cleanup is only over when all that it was about is gone, and nothing ever
+          # gets one of these names again.
+          pending = still_pending(@manifest, id)
+          plugin.blobs.each { |hash| stored_blob(@manifest.uploads[hash]? || raise busy(pending)) }
           yield id
         ensure
           cancel_switch(id)
@@ -350,8 +383,10 @@ module Tremula
 
       private def list_plugins : Value
         manifest = refresh_manifest
-        used = manifest.blobs
-        stored = @plugin_store.list.map { |hash| Hash(String, Value){"digest" => hash, "used" => used.includes?(hash)}.as(Value) }
+        used = manifest.uploads.values.to_set
+        stored = @plugin_store.list.group_by { |name| Storage::PluginStore.digest_of(name) }.map do |hash, names|
+          Hash(String, Value){"digest" => hash, "used" => names.any? { |name| used.includes?(name) }}.as(Value)
+        end
         result = Hash(String, Value){
           "plugins" => manifest.plugins.map { |plugin| describe(plugin, manifest).as(Value) },
           "stored"  => stored,
@@ -391,7 +426,7 @@ module Tremula
         id = Random::Secure.hex(8)
         own_change("cleanup") do
           decide do |draft|
-            unused = stored - draft.blobs.to_a
+            unused = stored - draft.uploads.values
             next false if unused.empty?
             if cleanup = draft.cleanup
               next false if cleanup.node == "#{@id}/#{id}"
@@ -403,7 +438,8 @@ module Tremula
           @on_switch.try(&.call("cleanup"))
           finish_cleanup(PluginCleanup.new("#{@id}/#{id}", unused)) unless unused.empty?
         end
-        Hash(String, Value){"deleted" => unused.map(&.as(Value))}
+        left = (stored - unused).map { |name| Storage::PluginStore.digest_of(name) }
+        Hash(String, Value){"deleted" => (unused.map { |name| Storage::PluginStore.digest_of(name) }.uniq! - left).map(&.as(Value))}
       end
 
       private def finish_cleanup(cleanup : PluginCleanup) : Nil

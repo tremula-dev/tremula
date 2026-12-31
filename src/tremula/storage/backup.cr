@@ -27,7 +27,12 @@ module Tremula
       TIME      = "%Y%m%dT%H%M%SZ"
 
       # What there is to know about a backup.
-      record Info, name : String, created_at : Time, version : String, manifest : Cluster::Manifest, slots : Hash(Int32, Int64), skipped : Array(Int32) do
+      record Info, name : String, created_at : Time, version : String, manifest : Cluster::Manifest, slots : Hash(Int32, Int64), skipped : Array(Int32), lacking : Array(String) = Array(String).new do
+        # Whether it has everything. `lacking` are the hashes of components and settings of plugins.
+        def complete? : Bool
+          @skipped.empty? && @lacking.empty?
+        end
+
         # How large the data is, encoded.
         def bytes : Int64
           @slots.each_value.sum(0_i64)
@@ -35,17 +40,20 @@ module Tremula
 
         def to_value : Value
           slots = @slots.map { |id, size| ([id.to_i64, size] of Value).as(Value) }
-          [@created_at, @version, @manifest.encode, slots, @skipped.map(&.to_i64.as(Value))] of Value
+          parts = [@created_at, @version, @manifest.encode, slots, @skipped.map(&.to_i64.as(Value))] of Value
+          parts << @lacking.map(&.as(Value)) unless @lacking.empty?
+          parts
         end
 
         def self.from_value(name : String, value : Value) : Info
           created_at, version, manifest, slots, skipped = parts = value.as(Array(Value))
-          Format.limit!("The index of backup #{name}", parts.size, 5)
+          Format.limit!("The index of backup #{name}", parts.size, 6)
+          lacking = parts[5]?.as?(Array(Value)).try(&.map(&.as(String))) || Array(String).new
           sizes = slots.as(Array(Value)).to_h do |item|
             id, size = item.as(Array(Value))
             {id.as(Int64).to_i32, size.as(Int64)}
           end
-          new(name, created_at.as(Time), version.as(String), Cluster::Manifest.decode(manifest.as(Bytes)), sizes, skipped.as(Array(Value)).map(&.as(Int64).to_i32))
+          new(name, created_at.as(Time), version.as(String), Cluster::Manifest.decode(manifest.as(Bytes)), sizes, skipped.as(Array(Value)).map(&.as(Int64).to_i32), lacking)
         end
       end
 
@@ -99,18 +107,37 @@ module Tremula
         format, manifest = manifest.format, Cluster::Control.latest(source) || manifest
         # Something new may be in what was just stored as something old.
         raise ArgumentError.new("The cluster was upgraded to format #{manifest.format} in the meantime. Start the backup again") unless manifest.format == format
-        copy_plugins(manifest, PluginStore.new(source), plugins_of(name), skip_damaged)
-        info = Info.new(name, started, VERSION, portable(manifest), sizes, skipped)
+        manifest, lacking = collect_plugins(source, manifest, plugins_of(name), skip_damaged)
+        info = Info.new(name, started, VERSION, portable(manifest), sizes, skipped, lacking)
         @target.create(index_name(name), Wire::Codec.encode_value(info.to_value))
         info
       end
 
-      private def copy_plugins(manifest : Cluster::Manifest, from : PluginStore, to : PluginStore, skip_damaged : Bool) : Nil
-        manifest.blobs.each do |digest|
-          to.put(from.get(digest))
+      # Copies what the plugins need. They may be changed or detached meanwhile, so that some of it is deleted. Then it is what
+      # there is now that counts. Returns the manifest that the copies belong to, and the hashes of what is missing.
+      private def collect_plugins(source : ObjectStorage, manifest : Cluster::Manifest, to : PluginStore, skip_damaged : Bool) : {Cluster::Manifest, Array(String)}
+        loop do
+          lacking = Hash(String, String).new
+          copy_plugins(manifest, PluginStore.new(source), to) { |hash, problem| lacking[hash] = problem }
+          return {manifest, Array(String).new} if lacking.empty?
+          latest = Cluster::Control.latest(source) || manifest
+          if lacking.each_key.all? { |hash| latest.uploads[hash]? == manifest.uploads[hash]? }
+            raise DamagedError.new("A plugin can't be copied: #{lacking.first_value}") unless skip_damaged
+            lacking.each_value { |problem| Log.warn { "A plugin is left out: #{problem}" } }
+            return {manifest, lacking.keys}
+          end
+          raise ArgumentError.new("The cluster was upgraded to format #{latest.format} in the meantime. Start the backup again") unless latest.format == manifest.format
+          manifest = latest
+        end
+      end
+
+      # Yields the hashes of what can't be copied, and why not.
+      private def copy_plugins(manifest : Cluster::Manifest, from : PluginStore, to : PluginStore, & : String, String ->) : Nil
+        manifest.blobs.each do |hash|
+          name = manifest.uploads[hash]? || raise PluginStore::MissingError.new("The cluster doesn't know where #{hash} is")
+          to.write(name, from.get(name))
         rescue ex : DamagedError | PluginStore::MissingError
-          raise DamagedError.new("A plugin can't be copied: #{ex.message}") unless skip_damaged
-          Log.warn { "A plugin is left out: #{ex.message}" }
+          yield hash, ex.message || ""
         end
       end
 
@@ -119,7 +146,7 @@ module Tremula
         Cluster::Manifest.new(
           Array.new(manifest.slot_count) { Cluster::Assignment.new }, manifest.replication_factor, manifest.default_depth, manifest.lease_ttl_ms,
           manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format, plugins: manifest.plugins,
-          former: manifest.former, sole: manifest.plugins.empty? ? "" : nil
+          former: manifest.former, sole: manifest.plugins.empty? ? "" : nil, uploads: manifest.uploads
         )
       end
 
@@ -175,7 +202,9 @@ module Tremula
       # come after the snapshots.
       def verify(info : Info) : Int64
         plugins = plugins_of(info.name)
-        info.manifest.blobs.each { |digest| plugins.get(digest) }
+        info.manifest.blobs.each do |hash|
+          plugins.get(info.manifest.uploads[hash]? || raise DamagedError.new("Backup #{info.name} lacks #{hash}")) unless info.lacking.includes?(hash)
+        end
         info.slots.keys.sum(0_i64) { |id| read_slot(info.name, id).entries.size.to_i64 }
       end
 
@@ -184,14 +213,14 @@ module Tremula
       def prune(keep : Int32, now : Time = Time.utc) : Array(String)
         raise ArgumentError.new("At least one backup has to be kept") if keep < 1
         all_indexed = list
-        full = all_indexed.select(&.skipped.empty?)
+        full = all_indexed.select(&.complete?)
         kept = if full.empty?
                  all_indexed.last(keep).map(&.name).to_set
                else
                  retained = full.last(keep)
                  oldest_kept = retained.first.created_at
                  names = retained.map(&.name).to_set
-                 all_indexed.each { |info| names << info.name if !info.skipped.empty? && info.created_at >= oldest_kept }
+                 all_indexed.each { |info| names << info.name if !info.complete? && info.created_at >= oldest_kept }
                  names
                end
         gone = all_indexed.reject { |info| kept.includes?(info.name) }.map(&.name)
@@ -228,7 +257,7 @@ module Tremula
         raise ArgumentError.new("slots must be from 1 to 65536, not #{count}") unless 1 <= count <= 65_536
         # Until someone upgrades the cluster, it is still possible to use an older version.
         into.format = newest_format ? into.formats.end : source.format.clamp(into.formats)
-        copy_plugins(source, plugins_of(info.name), PluginStore.new(into), skip_damaged: true)
+        copy_plugins(source, plugins_of(info.name), PluginStore.new(into)) { |_, problem| Log.warn { "A plugin is left out: #{problem}" } }
         router = ShardRouter.new(count, default_depth || source.default_depth, rules || source.rules)
         same_roots = router.default_depth == source.default_depth && router.rules == source.rules
         store = SlotStore.new(into)
@@ -251,7 +280,7 @@ module Tremula
         manifest = Cluster::Manifest.new(
           assignments, source.replication_factor, router.default_depth, source.lease_ttl_ms, router.rules, indexes: source.indexes,
           epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: source.plugins,
-          former: source.former, sole: source.sole
+          former: source.former, sole: source.sole, uploads: source.uploads
         )
         # Before this, there is no cluster.
         raise ArgumentError.new("Someone else has made a cluster in #{into.label}") unless into.create(Cluster::Control.name(1_i64), manifest.encode)
@@ -297,7 +326,8 @@ module Tremula
         loaded = Hash(String, Objects::Loaded).new
         manifest.plugins.each do |plugin|
           component = plugin.component || next
-          loaded[plugin.digest] = Objects::Loaded.new(plugin, blobs.get(component), plugin.settings.try { |hash| blobs.get(hash) })
+          read = ->(hash : String) { blobs.get(manifest.uploads[hash]? || raise PluginStore::MissingError.new("the cluster doesn't know where #{hash} is")) }
+          loaded[plugin.digest] = Objects::Loaded.new(plugin, read.call(component), plugin.settings.try(&read))
         rescue ex : ArgumentError | DamagedError | PluginStore::MissingError
           yield plugin, ex.message || "it can't be loaded"
         end

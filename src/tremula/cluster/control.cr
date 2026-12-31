@@ -64,7 +64,7 @@ module Tremula
             plugins: settings.classes.plugins,
           )
           store = Storage::PluginStore.new(storage)
-          settings.classes.each_blob { |bytes| store.put(bytes) }
+          settings.classes.each_blob { |bytes| first.uploads[Storage::PluginStore.digest(bytes)] = store.put(bytes) }
           return new(storage, first) if storage.create(name(1_i64), first.encode)
         end
       end

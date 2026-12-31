@@ -230,7 +230,8 @@ describe "Gates in a cluster" do
       # If it can't have them, it doesn't get any data.
       component = classes.plugins.find!(&.component).component.not_nil!
       store = Tremula::Storage::PluginStore.new(Tremula::Storage::ObjectStorage.new(cluster.store))
-      store.delete([component])
+      name = cluster.manifest.uploads[component]
+      store.delete([name])
       later = cluster.add
       eventually { cluster.manifest.nodes.size == cluster.alive.size }
       cluster.node(later).ready?.should be_false
@@ -240,7 +241,7 @@ describe "Gates in a cluster" do
       code { cluster.client(later).incr("users.u1.total", 1_i64) }.should eq "REFUSED"
       cluster.client(later).set("free", 1_i64)
       # As soon as it has them, it takes its share.
-      store.put(File.read("#{__DIR__}/../examples/objects/order/order.wasm").to_slice).should eq component
+      store.put(File.read("#{__DIR__}/../examples/objects/order/order.wasm").to_slice, name)
       eventually { cluster.node(later).ready? }
       cluster.settle
       cluster.node(later).ready?.should be_true

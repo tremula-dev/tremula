@@ -80,6 +80,8 @@ module Tremula
         getter problems = Array(Value).new
         # The term and version of each slot before it was checked.
         getter seen = Hash(Int32, {Int64, UInt64}).new
+        # Why there is more that couldn't be checked.
+        property problem : String?
 
         def add(part : Hash(String, Value)) : Nil
           @checked += part["checked"].as(Int64)
@@ -93,14 +95,15 @@ module Tremula
         end
 
         def to_value : Value
-          Hash(String, Value){"checked" => @checked, "refused" => @refused, "failed" => @failed, "problems" => @problems}
+          result = Hash(String, Value){"checked" => @checked, "refused" => @refused, "failed" => @failed, "problems" => @problems}
+          @problem.try { |problem| result["incomplete"] = problem }
+          result
         end
       end
 
       # With `plugins`, these are asked, whether they are attached or not. With `before`, only what has changed since then
       # is checked.
-      private def check_slots(slots : Array(Slot), path : String, examples : Int64, plugins : Array(String)? = nil, before : Summary? = nil) : Summary
-        summary = Summary.new
+      private def check_slots(slots : Array(Slot), path : String, examples : Int64, plugins : Array(String)? = nil, before : Summary? = nil, summary = Summary.new) : Summary
         slots.each do |slot|
           after : String? = nil
           loop do

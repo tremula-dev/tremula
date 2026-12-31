@@ -120,9 +120,9 @@ describe "Restoring a backup with gates" do
       with_node(storage, ready: false) do |client|
         eventually { (client.get("orders.o1") rescue nil) == order }
         expect_raises(Tremula::ClientError, "NOGATE") { client.set("orders.o1.note", "x") }
+        # It is enough to put it back.
+        client.plugin_put(File.read(ORDER.partition('=')[2]).to_slice)
       end
-      # It is enough to put it back.
-      Tremula::Storage::PluginStore.new(storage).put(File.read(ORDER.partition('=')[2]).to_slice)
       with_node(storage) { |client| client.set("orders.o1.note", "x") }
 
       # A backup isn't made without it, unless somebody wants that.

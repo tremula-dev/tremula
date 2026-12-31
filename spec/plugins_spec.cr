@@ -32,7 +32,7 @@ end
 # The gate that wants names to be texts. `other` makes it another version.
 private def attach_names(client : Tremula::Client, other = false, force = false, report : Bool? = nil) : Fields
   component, settings = client.plugin_put(KEEPER), client.plugin_put("name".to_slice)
-  client.plugin_attach("users.*", "names", component, settings, report: report, instructions: other ? 5_000_000_i64 : nil, force: force)
+  client.plugin_attach("users.*", "names", component, settings, report: report, instructions: other ? 5_000_000_i64 : 10_000_000_i64, force: force)
 end
 
 private def attached(cluster : TestCluster) : Array(String)
