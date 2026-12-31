@@ -67,14 +67,13 @@ Run `tremula [options]` to start a standalone cache or a cluster node. Options c
 
 ### Objects with behaviour (prototype)
 
-All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.md) and [Gates](GATES.md).
+What is attached to objects belongs to the cluster, and [`plugin`](#shell-commands) changes it. These options are only for a new cluster, or for a single node that is and always was the only one, and where nobody has used that command. Elsewhere, they have no effect but a warning. See [Objects with Behaviour](OBJECTS.md) and [Gates](GATES.md#options-of-the-server).
 
 | Flag | YAML key | Default | Type | Description |
 |---|---|---|---|---|
 | `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component with methods, validation, or access rules for the objects that match, e.g. `sales.*=flash_sale.wasm`. Can be followed by `,settings=FILE` (content of any format for the component), `,mode=report`, and `,name=NAME`. Repeatable. Needs `--store`. |
 | `--methods-only=PATTERN` | `methods_only` | `[]` | list of text | Objects that only `call` can change. Repeatable. Needs `--store`. |
-| `--drop-gate=PATTERN=NAME` | `dropped_gates` | `[]` | list of text | A gate that is no longer configured and that slots shouldn't ask for any more. Repeatable. |
-| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call, or one decision of a gate, may take. What it has Tremula do counts, too. |
+| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call of these components, or one decision, may take. What it has Tremula do counts, too. |
 | `--object-isolation` | `object_isolation` | `false` | bool | A fresh memory for each call, which takes about 1 ms more. |
 
 ### Security and TLS
@@ -137,6 +136,13 @@ tremula shell [options]
 | `cluster` | Print `cluster.topology`. |
 | `drain [node]` | Drain `node` (or the connected node) via `cluster.drain`. |
 | `upgrade` | Advance cluster format via `cluster.upgrade`. |
+| `gates [path]` | Ask the gates about what is there, via `gate.check`. |
+| `plugin list` | What is attached to objects, on which nodes it is missing, and what is stored. |
+| `plugin put FILE` | Upload a component or settings, and print the hash. |
+| `plugin attach PATTERN NAME [COMPONENT] [settings=…] [mode=report\|enforce] [instructions=N] [isolated=true] [force]` | [Attach](GATES.md#attaching-one) a plugin, or change one. `COMPONENT` and `settings` are files or hashes. What isn't given stays as it is. |
+| `plugin rollback PATTERN NAME [force]` | Go back to the version before the last change. |
+| `plugin detach PATTERN NAME` | Remove one. |
+| `plugin prune` | Delete components and settings that aren't in use, nor former versions. |
 | `save [all]` | Trigger `save` (`save all` checks and repairs all slots). |
 | `follow <path> [after]` | Follow stream at `<path>` (default `after = "0-0"`), printing events until `Ctrl+C`. |
 | `watch [path]` | Watch subtree at `path` (default `.`), printing change/expiry events until `Ctrl+C`. |
@@ -171,7 +177,7 @@ tremula backup --to=URI --verify=NAME
 
 ```shell
 tremula restore --from=URI --store=URI [--name=NAME | --at=TIME] [--slots=N] [--default-depth=N] [--shard-depth=PREFIX=N ...]
-                [--newest-format] [--config=FILE] [--object-class=PATTERN=FILE ...] [--strict]
+                [--newest-format] [--examples=N] [--strict]
 ```
 
 | Flag | Description |
@@ -184,10 +190,8 @@ tremula restore --from=URI --store=URI [--name=NAME | --at=TIME] [--slots=N] [--
 | `--default-depth=N` | Change default ownership-root depth on restore. |
 | `--shard-depth=PREFIX=N` | Repeatable rule replacing all previous shard-depth rules on restore. |
 | `--newest-format` | Use the newest storage format, which older versions can't read (default: that of the backup). |
-| `--object-class`, `--methods-only`, `--drop-gate`, `--object-instructions` | As for the server: the gates of the new cluster, which are [asked about everything](GATES.md#restoring) after it has been restored. |
-| `--config=FILE` | Take these five from the configuration file of the server. |
 | `--examples=N` | How many objects with problems are shown (default `20`). |
-| `--strict` | Exit with status `3` if gates object to anything. It is restored nevertheless. |
+| `--strict` | Exit with status `3` if the [gates](GATES.md#restoring) of the backup object to anything. It is restored nevertheless. |
 
 ---
 

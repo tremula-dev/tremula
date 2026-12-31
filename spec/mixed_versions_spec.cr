@@ -348,7 +348,7 @@ describe "Nodes of different versions" do
         settle(programs)
         client = programs[0].client
         client.plugin_list["plugins"].should eq [] of String
-        client.plugin_attach("orders.*", "order", client.plugin_put(File.read("#{ROOT}/examples/objects/order/order.wasm").to_slice))
+        client.plugin_attach("orders.*", "order", client.plugin_put(File.read("#{__DIR__}/../examples/objects/order/order.wasm").to_slice))
         client.set("orders.o1", order)
         programs.each do |program|
           expect_raises(Tremula::ClientError, "REFUSED") { program.client.set("orders.o1.total", 1_i64) }

@@ -227,7 +227,11 @@ usable.
 | `DENIED` | A gate doesn't let the user with this identity do this with this object |
 | `GATEFAILED` | A gate couldn't decide, so nothing has happened |
 | `GATELIMIT` | The request is about more objects than gates can look at. It has to be split up |
-| `NOGATE` | The node doesn't have a gate that the data needs |
+| `NOGATE` | The node doesn't have a gate or a class that the data needs |
+| `BADPLUGIN` | A component or its settings can't be used, or there is no such plugin. Nothing has changed |
+| `INVALIDDATA` | A new gate would refuse what is there already. Nothing has changed |
+| `NOTREADY` | A node couldn't load a new plugin in time. Nothing has changed |
+| `SWITCHING` | Somebody else is changing the plugins, or this change was cancelled |
 | `OOM` | The memory limit was reached |
 | `CROSSSLOT` | The paths of one request belong to different slots |
 | `BUSYGROUP` | The consumer group already exists |
@@ -464,7 +468,12 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 | `metrics` | - | - | - | map of request metrics. In a cluster, it has `salvaged_writes`, `conflicting_writes`, and `abandoned_writes`, too: see [Writes that were left behind](#writes-that-were-left-behind) |
 | `dbsize` | - | - | - | int: number of root keys |
 | `flush` | - | - | - | true. Removes everything |
-| `gate.check` | optional | - | `examples` int, `slot` int, `after` text | `{checked, refused, failed, problems}`. Asks the gates whether they would accept the objects at or below the path as they are, and changes nothing. `problems` describes up to `examples` of them, by default 20, as `{path, gate, code, problem}`. `slot` and `after` are for nodes among each other. See [Gates](GATES.md) |
+| `gate.check` | optional | - | `examples` int, `slot` int, `after` text, `plugins` array, `term` int, `since` int | `{checked, refused, failed, problems}`. Asks the gates whether they would accept the objects at or below the path as they are, and changes nothing. `problems` describes up to `examples` of them, by default 20, as `{path, gate, code, problem}`. All but `examples` are for nodes among each other. See [Gates](GATES.md) |
+| `plugin.put` | - | bytes or text | - | `{digest, bytes}`. Stores a component or settings, at most 16 MiB |
+| `plugin.attach` | - | - | `pattern` text, `name` text (both required), `component` text, `settings` text, `mode` text, `instructions` int, `isolated` bool, `former` bool, `force` bool | `{digest, changed, unconfirmed}`, and `before` and `late` if there was something to check. What isn't given stays as it is, and `former` takes the version before the last change. See [Gates](GATES.md#attaching-one) |
+| `plugin.detach` | - | - | `pattern` text, `name` text (both required) | `{changed, unconfirmed}` |
+| `plugin.list` | - | - | - | `{plugins, stored, pending}`. The last one is only there during a change |
+| `plugin.prune` | - | - | - | `{deleted}`: the hashes of what was neither attached, nor a former version, nor pending |
 | `save` | - | - | `all` bool | int: slots saved. Writes complete copies of the slots that have changed to the object store. This happens by itself from time to time. With `all`, it writes or checks all of them, and replaces what is damaged there |
 | `memory.usage` | yes | - | - | int: approximate bytes, or null |
 | `memory.stats` | - | - | - | `{used_bytes, expiry_entries}` |
@@ -680,7 +689,7 @@ too old, `tremula backup` and `tremula restore --newest-format` of a version in 
 | Format | What is new |
 |---|---|
 | 1 | |
-| 2 | [Objects](OBJECTS.md) and [gates](GATES.md): `plugins` in the manifest, the operations `object.apply` and `object.guard` in the log, a fourth part of the state of a slot, and between nodes the option `caller`, the caller in `cluster.write`, `call`, and `gate.check` |
+| 2 | [Objects](OBJECTS.md) and [gates](GATES.md): `plugins` and [what goes with it](#what-the-manifest-knows-about-plugins) in the manifest, components in the object store, the operations `plugin.*`, the operations `object.apply` and `object.guard` in the log, a fourth part of the state of a slot, and between nodes the option `caller`, the caller in `cluster.write`, `call`, and `gate.check` |
 
 These rules are for whoever changes any of this:
 
@@ -711,9 +720,27 @@ These rules are for whoever changes any of this:
 | `mode` | `enforce` or `report` |
 | `instructions`, `isolated` | the limits of a call |
 
-It is changed as a whole, with a new manifest. A node takes the new list before it becomes the primary of anything because of
-the same manifest. At the moment, a node that joins puts in what it was started with. That replaces what has the same pattern and name, and leaves the
-rest. `--drop-gate` removes one. If a primary doesn't have a gate of the list that enforces something, it refuses what the gate is about (`NOGATE`).
+The SHA-256 of this map in CBOR is the *digest* of the plugin. The components and settings are in `plugins/HASH` of the object store, without a header, because the hash says whether they are unharmed.
+
+There are other keys along with it:
+
+| Key | Meaning |
+|---|---|
+| `former_plugins` | the version before the last change of those in `plugins` that had one |
+| `ready` | a map from the id of each node to the digests of what it can use, of those in `plugins` and `pending` |
+| `pending` | a change that is going on, or null: its `id`, the `node` that takes care of it, all `plugins` as they are to be, and `problems`, a map from ids of nodes to why they can't use them |
+| `cleanup` | what is just being deleted, or null: `node`, and `blobs`, a list of hashes. No change may refer to these |
+| `sole` | the name of the only node that the cluster has ever had, whose options are followed. Empty if there was none yet, and null if only commands count |
+
+- `plugins` is only ever changed as a whole, by one manifest. A node takes the new list before it becomes the primary of anything because of
+  the same manifest.
+- **A change takes two manifests.** The first has it as `pending`, and each node puts in `ready` what it has loaded. The second replaces `plugins`, removes `pending`, and is only
+  allowed if all nodes with slots are ready for all of it. An answer to `cluster.manifest` has the epoch that is in effect on that node, by which the change knows that a node goes by the second one.
+- If the node with the change gives up, it removes `pending`. If it isn't in the manifest any more, or was silent for 30 seconds, the first voter does that. The same goes for `cleanup`, which is carried out first.
+- **Only nodes that are ready for all `plugins` get slots**, unless there is none.
+- A primary without exactly the version in the list refuses what an enforced plugin is about (`NOGATE`).
+- A node checks what is there with `gate.check` and the option `plugins`, a list of digests, which may be of pending ones. The answer to that has the terms and versions of the slot, and with `term` and `since`,
+  only what has changed after that is checked.
 
 #### The state of a slot
 

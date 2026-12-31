@@ -107,7 +107,7 @@ tremula restore --from=s3://backups/cache --store=s3://bucket/cache-2
 tremula restore --from=s3://backups/cache --store=s3://bucket/cache-2 --at=2026-01-31T12:00:00Z
 ```
 
-If the cluster had [gates](GATES.md#restoring), add `--config` with the configuration of its nodes, so that everything is checked.
+If the cluster had [classes or gates](GATES.md#restoring), their components and settings are in the backup, and the new cluster has them as well. Everything is checked with them after it has been restored.
 
 The first one uses the latest backup, the second the last one from that time or before. After that, start nodes with the new `--store`. **Nodes with the old and the new store must not serve clients at the same time**, or some writes go to the one and some to the other. In Kubernetes:
 
@@ -173,13 +173,24 @@ Nothing urges you to do that. New clusters start with the first format, too, so 
 
 1. Replace all nodes with the new version, without `--object-class` and `--methods-only`. With them, a node refuses to start.
 2. Run `upgrade`.
-3. Restart one node after the other with the options for objects and gates.
+3. [Attach](GATES.md#attaching-one) what you need with `plugin attach`. No node has to restart for that.
 
 If a node stops with "Use a newer version of Tremula", it has found something in the object store, in its journal, or from another node that it can't read. It hasn't changed anything. Start it with the version that the others have.
 
 Every version reads all formats since the one that its release notes name as the oldest. To skip so many versions that this isn't enough, make a backup with a version in between: `restore --newest-format` writes the newest one that it knows. Without that option, the new cluster has the format of the backup.
 
 Make a [backup](#backups) before each upgrade.
+
+## Classes and gates
+
+[Attaching, replacing, and detaching](GATES.md#attaching-one) them needs no restart. What to know when you operate a cluster with them:
+
+- Components are in `plugins/` of the object store, and each node loads them from there when it starts. Until then, it gets no slots, so a restart takes longer by the time that this and compiling take.
+- `plugin list` shows in `missing_on` which nodes lack something, and `pending` if a change is going on. A node that can't load something logs `Can't load NAME of PATTERN`, and tries again: after a second if it is missing or damaged, and after 30 seconds if it can't be used.
+- If a component is missing or damaged in the object store, nodes that have it go on. Upload the same file again with `plugin put`, before they restart.
+- Don't change plugins while you replace nodes. Nothing breaks, but each change waits for the nodes that are just starting, for up to 30 seconds, and may be cancelled.
+- After a change that you are happy with, `plugin prune` gives back the space in the object store. It keeps one former version of each.
+- Whoever has a token with `a` on `*` can attach code. Other rights don't suffice, and neither do requests with an identity.
 
 ## Tokens, certificates, and secrets
 
