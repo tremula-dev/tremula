@@ -219,8 +219,9 @@ describe "Limits" do
       # Too much for one frame, though each part fits.
       parts = Bytes.new(40 * 1024 * 1024)
       2.times { |i| cluster.client(alive).set("both.p#{i}", parts, consistency: "eventual") }
-      expect_raises(Tremula::ClientError, /TOOBIG/) { cluster.client(alive).get("both") }
-      cluster.client(alive).get("both.p1").as(Bytes).size.should eq parts.size
+      # Copies may still wait for the second part.
+      expect_raises(Tremula::ClientError, /TOOBIG/) { cluster.client(alive).get("both", consistency: "primary") }
+      cluster.client(alive).get("both.p1", consistency: "primary").as(Bytes).size.should eq parts.size
     end
   end
 
