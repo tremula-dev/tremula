@@ -12,6 +12,8 @@ module Tremula
       @loaded : Hash(String, Objects::Loaded)
       # What can't be used, why not, and when to try again.
       @unusable = Hash(String, {String, Int64}).new
+      # The switch that this is about, if there was one. The next one starts anew: what was missing may be there by then.
+      @tried : String?
       # Held while something is loaded, so that this happens only once.
       @loading = Sync::Mutex.new
       # Compiling takes a while, in which its thread does nothing else. Everything that answers other nodes has to go on.
@@ -37,6 +39,11 @@ module Tremula
       # Loads all that is attached, or is about to be, and isn't here yet. Raises if the object store can't be reached.
       private def load_plugins(manifest : Manifest) : Nil
         found = false
+        pending = manifest.pending.try(&.id)
+        if pending && pending != @tried
+          @unusable.clear
+          @tried = pending
+        end
         manifest.all_plugins.each do |plugin|
           next if plugin.component.nil? || @loaded.has_key?(plugin.digest)
           _, again_at = @unusable[plugin.digest]? || {"", 0_i64}
@@ -131,7 +138,9 @@ module Tremula
       end
 
       private def pending_problem(manifest : Manifest) : String?
-        manifest.pending.try(&.plugins.each { |plugin| @unusable[plugin.digest]?.try { |problem, _| return "#{plugin.name} of #{plugin.pattern}: #{problem}" } })
+        pending = manifest.pending
+        return unless pending && pending.id == @tried
+        pending.plugins.each { |plugin| @unusable[plugin.digest]?.try { |problem, _| return "#{plugin.name} of #{plugin.pattern}: #{problem}" } }
         nil
       end
 
