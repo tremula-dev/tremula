@@ -15,7 +15,7 @@ module Tremula
         grown = nil.as(Int64?)
         if trace(segments, now)
           %node = @trail.last
-          {{block.args.first}} = writable(%node, %node.value.as?({{type}}) || raise wrong_type(%node, {{label}}))
+          {{ block.args.first }} = writable(%node, %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }}))
           %result = begin
             {{ block.body }}
           end
@@ -44,7 +44,7 @@ module Tremula
         validate_concrete_path!(segments)
         if trace(segments, now)
           %node = @trail.last
-          {{block.args.first}} = writable(%node, %node.value.as?({{type}}) || raise wrong_type(%node, {{label}}))
+          {{ block.args.first }} = writable(%node, %node.value.as?({{ type }}) || raise wrong_type(%node, {{ label }}))
           changed = true
           grown = nil.as(Int64?)
           %result = begin

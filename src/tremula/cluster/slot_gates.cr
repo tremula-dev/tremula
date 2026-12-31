@@ -479,7 +479,7 @@ module Tremula
         rescue ex : LimitError
           gate.failed.add(1_i64)
           ex
-        rescue ex : Objects::Gate::MissingError
+        rescue Objects::Gate::MissingError
           gate.failed.add(1_i64)
           ClientError.new("NOGATE", "Gate #{gate.name} of #{gate.pattern.text} is missing on this node, so this can't be checked")
         rescue ex : Objects::Failure | ClientError

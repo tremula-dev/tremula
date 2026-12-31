@@ -104,7 +104,7 @@ describe "Objects" do
     paths = {"a", "b", "a.x", "a.y", "b.z.w", "c", "c.d.e.f", ""}
     shard = copy.slot.shard
     base = [Pathological::KeySegment.new("probe").as(Pathological::PathSegment), Pathological::KeySegment.new("r").as(Pathological::PathSegment)]
-    2_000.times do |i|
+    2_000.times do |_|
       copy.after(rng.rand(20).milliseconds)
       copy.write("set", "probe.r", map(a: 1_i64, s: "text")) if copy.get("probe.r").nil?
       copy.try("set", "probe.r.b", map(q: "text" * rng.rand(50)), {idle_ttl_ms: 50_i64}) if rng.rand(20) == 0

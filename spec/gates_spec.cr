@@ -191,7 +191,8 @@ describe "Gates" do
     end
 
     it "see every way to change objects from above" do
-      copy = SlotCopy.new(classes(gate = Watcher.new("shops.*.orders.*"))).lead
+      gate = Watcher.new("shops.*.orders.*")
+      copy = SlotCopy.new(classes(gate)).lead
       copy.write("set", "shops.a.orders", value_of({"1" => {"x" => 1}, "2" => {"x" => 2}}), {ttl_ms: 1_000_000_i64})
       gate.clear.strict = true
       {
@@ -767,7 +768,8 @@ describe "Gates" do
     end
 
     it "refuse if there is too much to look at" do
-      copy = SlotCopy.new(classes(gate = Watcher.new("orders.*", authorizing: true))).lead
+      gate = Watcher.new("orders.*", authorizing: true)
+      copy = SlotCopy.new(classes(gate)).lead
       copy.user = "ann"
       many = Hash(String, Tremula::Value).new
       10_001.times { |i| many["o#{i}"] = 1_i64 }
@@ -814,7 +816,8 @@ describe "Gates" do
       later.write("set", "orders.1.x", 2_i64)
       SlotCopy.new(Objects::Classes::NONE).lead(3, from: later).write("set", "orders.1.x", 3_i64)
 
-      reporting = SlotCopy.new(Objects::Classes::NONE).lead(2, from: copy).attach(classes(gate = Watcher.new("orders.*", report: true)))
+      gate = Watcher.new("orders.*", report: true)
+      reporting = SlotCopy.new(Objects::Classes::NONE).lead(2, from: copy).attach(classes(gate))
       gate.strict = true
       reporting.write("set", "orders.1.x", 2_i64)
       {gate.asked.get, gate.refused.get, gate.failed.get}.should eq({1, 1, 0})

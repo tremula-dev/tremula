@@ -166,7 +166,7 @@ end
 
 # What is wrong with an order, by rules of its own.
 private def flaw(order : Tremula::Value) : String?
-  return nil if order.nil?
+  return if order.nil?
   fields = order.as?(Fields) || return "no map"
   lines = fields["lines"]?.as?(Fields)
   return "fields #{fields.keys}" unless (fields.keys - ["note"]).sort! == ["customer", "lines", "state", "total"]

@@ -28,7 +28,7 @@ end
 # What the gate says about a write, or nil. That shouldn't leave anything.
 private def problem(copy : SlotCopy, op : String, path : String?, value : Tremula::Value = nil, opts = nil) : String?
   before = copy.state
-  error = copy.try(op, path, value, opts).as?(Tremula::ClientError) || return nil
+  error = copy.try(op, path, value, opts).as?(Tremula::ClientError) || return
   copy.state.should eq before
   fail "#{op} #{path}: #{error.message}" unless error.code == "REFUSED"
   error.message.not_nil!.lchop("REFUSED ").partition(" (gate")[0]
