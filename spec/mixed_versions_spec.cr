@@ -103,6 +103,14 @@ private class Program
     process.wait
   end
 
+  def freeze(& : ->) : Nil
+    process = @process.not_nil!
+    process.signal(:stop)
+    yield
+  ensure
+    process.try(&.signal(:cont))
+  end
+
   def client : Tremula::Client
     client : Tremula::Client? = nil
     eventually(20.seconds) do
@@ -371,6 +379,49 @@ describe "Nodes of different versions" do
         settle(programs)
         programs.each { |program| eventually { program.client.set("orders.o1.total", 1_i64) rescue false } }
         puts "#{writers.count} writes confirmed, not: #{writers.codes}"
+      end
+    end
+
+    it "don't wait forever for an old one that has frozen, and are safe from it when it comes back" do
+      with_programs(3) do |programs, directory|
+        old, a, b = programs
+        old.start(true)
+        [a, b].each(&.start(false))
+        settle(programs)
+        12.times { |i| a.client.set("k#{i}", 0_i64) }
+        client = old.client
+        old.freeze do
+          # It could still come back in time.
+          a.client.cluster_upgrade["format"].should eq 1
+          eventually(30.seconds) { a.client.cluster_upgrade["format"] == 2 }
+          settle([a, b])
+          12.times { |i| a.client.incr("k#{i}", 1_i64) }
+        end
+        # Whatever it is told is either done by the others, or not done. It may not answer at all.
+        done = Array(Int32).new
+        12.times do |i|
+          spawn do
+            client.set("late#{i}", 1_i64, consistency: "replicated")
+            done << i
+          rescue Tremula::ClientError | IO::Error
+          end
+        end
+        sleep 3.seconds
+        done.dup.each { |i| a.client.get("late#{i}", consistency: "primary").should eq 1 }
+        a.client.cluster_topology["nodes"].as(Fields).size.should eq 2
+        12.times { |i| a.client.incr("k#{i}", 1_i64) }
+        12.times { |i| b.client.get("k#{i}", consistency: "primary").should eq 2 }
+        # Nor has it written anything of its own since.
+        last = Dir.children("#{directory}/store/manifest").max
+        File.open("#{directory}/store/manifest/#{last}") do |file|
+          head = Bytes.new(6)
+          file.read_fully(head)
+          IO::ByteFormat::BigEndian.decode(UInt16, head[4, 2]).should eq 2
+        end
+        [a, b].each(&.kill)
+        [a, b].each(&.start(false))
+        settle([a, b])
+        12.times { |i| a.client.get("k#{i}", consistency: "primary").should eq 2 }
       end
     end
   end

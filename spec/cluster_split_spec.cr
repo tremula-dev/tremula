@@ -39,6 +39,23 @@ private def progress_in_one(load : Workload, groups : Array(Array(Tremula::Serve
 end
 
 describe "A network split" do
+  it "lets only the majority use a newer format, and the rest follows" do
+    with_split_cluster(5, lease_ttl: 10.seconds) do |cluster|
+      a, b, c, d, e = cluster.servers
+      under_workload(cluster) do |load|
+        cluster.split([a, b, c], [d, e])
+        sleep 600.milliseconds
+        expect_raises(Tremula::Error) { cluster.node(d).upgrade }
+        cluster.manifest.format.should eq 1
+        cluster.client(a).cluster_upgrade["format"].should eq 2
+        load.progress([a, b, c])
+        cluster.heal
+        eventually { cluster.alive.all? { |server| cluster.node(server).manifest.format == 2 } }
+        load.progress([a, b, c, d, e])
+      end
+    end
+  end
+
   {TestLink::State::Dropping, TestLink::State::Refusing}.each do |state|
     it "doesn't stop the majority, and keeps everything (#{state})" do
       with_split_cluster(3, lease_ttl: 10.seconds) do |cluster|
