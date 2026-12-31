@@ -2,7 +2,7 @@
 #
 #   load HOST[:PORT] SECONDS [TOKEN]       LOAD_TLS=1 to connect with TLS
 #                                          LOAD_LIMIT_MS=N to fail if a write takes longer
-require "../../src/tremula"
+require "tremula"
 
 host, _, port = ARGV[0].partition(':')
 seconds = ARGV[1].to_i

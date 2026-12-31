@@ -1,6 +1,5 @@
 *
 !shard.yml
 !shard.lock
-!vendor
 !src
 !deploy/test/load.cr

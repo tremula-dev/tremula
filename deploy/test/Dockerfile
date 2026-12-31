@@ -3,7 +3,6 @@ ARG IMAGE=tremula:test
 FROM crystallang/crystal:1.22.3 AS build
 WORKDIR /src
 COPY shard.yml shard.lock ./
-COPY vendor vendor
 RUN shards install --production --frozen
 COPY src src
 COPY deploy/test/load.cr deploy/test/load.cr
