@@ -29,6 +29,28 @@ private class Copy < SlotCopy
   end
 end
 
+# Refuses one change, and accepts all others.
+private class Once < Objects::Gate
+  @done = false
+
+  def checks? : Bool
+    true
+  end
+
+  def authorizes? : Bool
+    false
+  end
+
+  def check(invocation : Objects::Invocation, change : Objects::ChangeOf) : Objects::Refusal?
+    return if @done
+    @done = true
+    Objects::Refusal.new("once", "not this one")
+  end
+
+  def authorize(invocation : Objects::Invocation, access : Objects::AccessTo) : Objects::Refusal?
+  end
+end
+
 describe "Objects" do
   it "do what a flash sale needs" do
     copy = Copy.new.lead
@@ -452,6 +474,112 @@ describe "Objects" do
       result = current.slot.salvage(old.slot.log.after(common).not_nil!, current.now, 0_i64)
       {result.applied, result.conflicts, result.abandoned}.should eq({2, 1, 1})
       current.balance("sales.shoes").should eq 3
+    end
+
+    it "count what has expired only once if later calls have seen that" do
+      old = Copy.new.lead
+      old.call("sales.shoes.open", stock: 3_i64)
+      old.call("sales.shoes.reserve", hold: "a", ttl_ms: 1_000_i64)
+      common = old.last_seq
+      old.after(2.seconds).sweep
+      old.call("sales.shoes.reserve", hold: "b")
+      current = Copy.new.lead(2_i64, old, common)
+      result = current.slot.salvage(old.slot.log.after(common).not_nil!, current.now, old.last_seq)
+      {result.applied, result.conflicts}.should eq({2, 0})
+      current.sweep
+      current.get("sales.shoes.holds").as(Fields).keys.should eq ["b"]
+      current.get("sales.shoes.stock").should eq 2
+      current.balance("sales.shoes").should eq 3
+      current.check_copies
+
+      # Here, someone else was faster.
+      current = Copy.new.lead(2_i64, old, common)
+      current.call("sales.shoes.reserve", hold: "c")
+      current.slot.salvage(old.slot.log.after(common).not_nil!, current.now, old.last_seq).conflicts.should eq 1
+      current.sweep
+      current.get("sales.shoes.holds").as(Fields).keys.should eq ["c"]
+      current.balance("sales.shoes").should eq 3
+      current.check_copies
+    end
+
+    it "never count anything twice, whatever happened on both sides" do
+      rng = Random.new(ENV["SALVAGE_SEED"]?.try(&.to_u64) || 1_u64)
+      items = %w[sales.a sales.b sales.c]
+      (ENV["SALVAGE_ROUNDS"]?.try(&.to_i) || 150).times do |round|
+        holds = 0
+        use = ->(copy : Copy, name : String, times : Int32) do
+          times.times do
+            item, hold = items.sample(rng), "#{name}#{rng.rand(holds + 1)}"
+            hold = "o#{rng.rand(holds + 1)}" if rng.rand(3) == 0
+            case rng.rand(8)
+            when 0..2
+              holds += 1
+              copy.try("call", "#{item}.reserve", map(hold: "#{name}#{holds}", quantity: rng.rand(1..2).to_i64, ttl_ms: rng.rand(500..4_000).to_i64))
+            when 3 then copy.try("call", "#{item}.cancel", map(hold: hold))
+            when 4 then copy.try("call", "#{item}.confirm", map(hold: hold))
+            when 5 then copy.write("set", "#{item}.note", rng.rand(9).to_i64)
+            when 6 then copy.after(rng.rand(1_500).milliseconds)
+            else        copy.sweep
+            end
+          end
+        end
+        old = Copy.new.lead
+        items.each { |item| old.call("#{item}.open", stock: 9_i64) }
+        use.call(old, "o", rng.rand(12))
+        common = old.last_seq
+        current = Copy.new.lead(2_i64, old, common)
+        use.call(old, "o", rng.rand(1..12))
+        use.call(current, "c", rng.rand(8))
+        current.now = {old.now, current.now}.max if rng.rand(2) == 0
+        next if old.last_seq == common
+        waiting = [{old, old.slot.log.after(common).not_nil!}]
+        term = 2_i64
+        until waiting.empty?
+          from, lost = waiting.sample(rng)
+          part = lost.shift(rng.rand(1..lost.size))
+          waiting.reject!(&.[1].empty?)
+          current.slot.salvage(part, current.now, from.last_seq)
+          use.call(current, "c", rng.rand(3))
+          if term < 5 && rng.rand(4) == 0
+            # The next one lacks some of it, and gets everything once more.
+            term += 1
+            former, kept = current, rng.rand(common..current.last_seq)
+            current = Copy.new.lead(term, former, kept)
+            waiting = [{old, old.slot.log.after(common).not_nil!}]
+            left = former.slot.log.after(kept).not_nil!
+            waiting << {former, left} unless left.empty?
+            use.call(current, "c", rng.rand(3))
+          end
+          next if rng.rand(2) == 0
+          # What has expired is returned with that.
+          current.sweep
+          items.each { |item| current.balance(item).should eq(9), "#{item} in round #{round}" }
+        end
+        current.now = {old.now, current.now}.max
+        current.after(5.seconds).sweep
+        items.each do |item|
+          current.balance(item).should eq(9), "#{item} at the end of round #{round}"
+          current.get("#{item}.holds").as?(Fields).try(&.empty?).should_not be_false
+        end
+        current.check_copies
+      end
+    end
+
+    it "are left out if they have seen something that a gate doesn't accept any more" do
+      old = Copy.new.lead
+      old.call("sales.shoes.open", stock: 3_i64)
+      common = old.last_seq
+      old.call("sales.shoes.reserve", hold: "a")
+      old.call("sales.shoes.reserve", hold: "b")
+      all = Objects::Classes.new.tap { |classes| classes.add(FLASH_SALE) }
+      all.gates << Once.new(Objects::Pattern.new("sales.*"), "once")
+      current = Copy.new(all).lead(2_i64, old, common)
+      current.attach(all)
+      lost = old.slot.log.after(common).not_nil!
+      current.slot.salvage(lost, current.now, old.last_seq).conflicts.should eq 2
+      current.get("sales.shoes.stock").should eq 3
+      current.balance("sales.shoes").should eq 3
+      current.slot.salvage(lost, current.now, old.last_seq).applied.should eq 0
     end
 
     it "leave expiries to the current primary" do
