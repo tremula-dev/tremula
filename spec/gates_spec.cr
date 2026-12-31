@@ -947,6 +947,20 @@ describe "Gates" do
       copy.check_copies
     end
 
+    it "don't take back everything because of something that isn't above the objects" do
+      copy = SlotCopy.new(keeper("rules", "o.*.items.*")).lead
+      copy.user = "ann"
+      copy.write("set", "o.x.meta", 5_i64)
+      copy.write("set", "o.y", 5_i64)
+      Tremula::Shard.went_back = 0
+      # What `o.y` was before has nothing to do with `o.x`, either.
+      changed = [["merge", "o.x.meta", {"a" => 1}], ["merge", "o.y", {"items" => {"n" => {"owner" => "ann", "state" => "new"}}}]].map { |operation| value_of(operation) }
+      items = (0...2_000).map { |i| value_of(["set", "o.x.items.n#{i}", {"owner" => "ann", "state" => "new"}]) }
+      copy.write("batch", nil, value_of(changed + items))
+      Tremula::Shard.went_back.should be <= 4
+      copy.check_copies
+    end
+
     it "have a limit for looking around, too" do
       copy = SlotCopy.new(classes(Watcher.new("orders.*"))).lead
       copy.write("set", "orders", value_of((0...5_000).to_h { |i| {"o#{i}", 1} }))
