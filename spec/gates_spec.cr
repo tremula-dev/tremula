@@ -33,6 +33,11 @@ class Tremula::Objects::Invocation
     sleep @@stall if @@stall.positive?
     previous_def
   end
+
+  def check_writable : Nil
+    @@steps += 1
+    previous_def
+  end
 end
 
 # Going back to what was there before takes as long as all that a write has done.
@@ -669,11 +674,6 @@ describe "Gates" do
       known.call("1").should be_true
     end
 
-    it "know that something has expired in a list, wherever that has moved" do
-      copy = SlotCopy.new(keeper("accepted")).lead
-      known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
-      accept = -> { copy.write("incr", "orders.1.n"); known.call }
-      prepare = -> do
     it "know that something has expired that had more time than its idle expiry gives it" do
       copy = SlotCopy.new(keeper("accepted")).lead
       known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
@@ -698,6 +698,11 @@ describe "Gates" do
       copy.check_copies
     end
 
+    it "know that something has expired in a list, wherever that has moved" do
+      copy = SlotCopy.new(keeper("accepted")).lead
+      known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
+      accept = -> { copy.write("incr", "orders.1.n"); known.call }
+      prepare = -> do
         copy.write("set", "orders.1", value_of({"list" => [1, {"a" => 1}, 3]}))
         accept.call
         accept.call.should be_true
@@ -899,6 +904,18 @@ describe "Gates" do
       copy.write("set", "probe.a.text", "text")
       {"not a path", "text.in", "x" * 1_000_000 + " "}.each do |path|
         copied.call(-> { copy.refused("call", "probe.a.hog", {"what" => "set", "path" => path, "value" => "x" * 4_000_000}.transform_values(&.as(Tremula::Value))).should eq "FAILED" }).should be < 100_000_000
+      end
+    end
+
+    it "pay for text that nobody has read, because the path is wrong" do
+      all = Objects::Classes.new
+      all.add(Objects::ObjectClass.new(Objects::Pattern.new("probe.*"), PROBE, Objects::Limits.new(instructions: 10_000_000_u64)))
+      copy = SlotCopy.new(all).lead
+      copy.write("set", "probe.a.text", "text")
+      {"not a path", "text.in"}.each do |path|
+        Objects::Invocation.steps = 0
+        copy.refused("call", "probe.a.hog", {"what" => "set", "path" => path, "value" => "x" * 4_000_000}.transform_values(&.as(Tremula::Value))).should eq "FAILED"
+        Objects::Invocation.steps.should be_close(2, 1)
       end
     end
 
