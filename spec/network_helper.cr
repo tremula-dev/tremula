@@ -156,10 +156,9 @@ class SplitCluster < TestCluster
     split([@servers])
   end
 
-  # Also waits for nodes that still carry out what they have planned with an earlier manifest: without
-  # the object store, that can't end. Says what is still going on if it takes too long.
+  # Says what is still going on if that takes too long.
   def settle(timeout : Time::Span = 20.seconds) : Nil
-    eventually(timeout) { settled? && alive.all? { |server| idle?(node(server)) } && settled? }
+    super
   rescue ex
     alive.each { |server| STDERR.puts describe(node(server)) }
     raise ex
@@ -181,15 +180,6 @@ class SplitCluster < TestCluster
     slots.concat(replicas)
     slots << "joining #{node.@joining}, unsettled #{node.@unsettled}, blocked #{node.@blocked.size}, #{idle?(node) ? "idle" : "managing slots"}"
     "#{node.id}: epoch #{manifest.epoch}, ready #{node.ready?}, leased #{node.leased?}, monitor #{standing(node.@council)}, voters #{manifest.voters}, nodes #{manifest.nodes.keys}\n  #{copies.join(" ")}\n  #{slots.join("\n  ")}"
-  end
-
-  private def idle?(node : Tremula::Cluster::Node) : Bool
-    free = Channel(Nil).new(1)
-    spawn { node.@managing.synchronize { free.send(nil) } }
-    select
-    when free.receive then true
-    when timeout(1.second) then false
-    end
   end
 
   # Why a node may not come back.
