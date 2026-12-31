@@ -146,7 +146,13 @@ module Tremula
       private def refusal(result : Awsm::Component::DirectValue) : Refusal?
         return if result.case_index == 0
         error = result.payload
-        Refusal.new(error[0].read(String), error[1].read(String))
+        Refusal.new(error[0].read_text { |text| paid(text) }, error[1].read_text { |text| paid(text) })
+      end
+
+      # A copy of text of the guest, which can be long.
+      private def paid(text : Bytes, units : Int32 = 1) : String
+        current.pay(text.size.to_i64 * units)
+        String.new(text)
       end
 
       private def run(invocation : Invocation, function : Awsm::Component::DirectFunction, & : Awsm::Component::DirectCall -> T) : T forall T
@@ -222,8 +228,7 @@ module Tremula
           define_reading(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
         {% end %}
         define(tree, "set") do |call, path|
-          value, ttl_ms = Values.read(call[1], current), duration(call[2])
-          current.set(path, value, ttl_ms, call.result)
+          current.set(path, duration(call[2]), call.result) { Values.read(call[1], current) }
         end
         define(tree, "add") do |call, path|
           delta = call[1].read(Int64)
@@ -249,7 +254,12 @@ module Tremula
 
       # Defines a function whose first parameter is a path. What the guest did wrong becomes the result.
       private def define(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, String ->) : Nil
-        tree.direct_func(name) { |call| answering(call) { block.call(call, current.path(call[0].read(String))) } }
+        tree.direct_func(name) do |call|
+          answering(call) do
+            current.check_writable
+            block.call(call, call[0].read_text { |text| paid(text, Work::PATH) })
+          end
+        end
       end
 
       private def answering(call : Awsm::Component::DirectHostCall, & : ->) : Nil
@@ -259,6 +269,7 @@ module Tremula
         current.pay(Work::ERROR)
         call.result.write_case(1)
         error = call.result.payload
+        current.pay(ex.detail.bytesize // Work::BYTES)
         error[0].write(ex.code.downcase)
         error[1].write(ex.detail)
       end

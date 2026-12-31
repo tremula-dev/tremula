@@ -21,19 +21,32 @@ module Tremula
         slot_of(path).try { |id| @slots[id].admit_follower(path, op, caller, FastClock.now) }
       end
 
-      # Whether `caller` may know what is at `path` now.
-      def visible?(path : String, op : String, caller : Wire::Request::Caller) : Bool
-        id = slot_of(path) || return true
-        @slots[id].visible?(path, op, caller, FastClock.now)
-      end
-
-      # The part of an event that somebody who watches `watched` may see, or nil.
+      # The part of an event that somebody who watches `watched` may see, or nil. Raises `Slot::Ended` if they can't go on.
       def visible_change(watched : String, event : Value, caller : Wire::Request::Caller) : Value
+        return event unless (caller.user? || caller.unknown?) && watchful?
+        # Another node doesn't have to say who follows before there are gates. Now it has to.
+        raise Slot::Ended.new("node_lost") if caller.unknown?
         fields = event.as?(Hash(String, Value))
         path = fields["path"]?.as?(String) if fields && fields["event"]? == "change"
-        return event if fields.nil? || path.nil? || visible?(path, "watch", caller)
-        # It has replaced what they watch, along with other things.
-        fields.reject("value") if watched.starts_with?("#{path}.") && visible?(watched, "watch", caller)
+        return event if fields.nil? || path.nil?
+        # Above the slots, there is nobody who could say whether all of it may be seen.
+        id = slot_of(path) || return fields.reject("value")
+        @slots[id].visible_change(watched, path, fields, caller, FastClock.now)
+      end
+
+      # Raises `Slot::Ended` if somebody who follows a stream may not see this any more.
+      def check_entry(path : String, event : Value, caller : Wire::Request::Caller) : Nil
+        return unless (caller.user? || caller.unknown?) && watchful?
+        fields = event.as(Hash(String, Value))
+        return unless fields["event"]? == "entry"
+        slot_of(path).try { |id| @slots[id].visible_entry?(path, Data::StreamId.parse(fields["id"].as(String)), fields["payload"]?, caller, FastClock.now) }
+      end
+
+      # Raises unless `caller` may follow a stream. Returns the entries after `after`.
+      def follow_stream(path : String, after : Data::StreamId?, caller : Wire::Request::Caller) : Array(Data::StreamEntry)
+        id = slot_of(path)
+        return @slots[id].follow_stream(path, after, caller, FastClock.now) if id
+        after ? @engine.stream_after(path, after) : Array(Data::StreamEntry).new
       end
 
       # --- What is there already ---

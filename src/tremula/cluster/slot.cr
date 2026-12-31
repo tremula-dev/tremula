@@ -319,14 +319,12 @@ module Tremula
           guard_objects
           changed = expire_objects(now, max)
           version = @shard.version
-          hidden = @shard.hidden_items
           freed = @shard.record(now) do |time|
             @shard.sweep(time, max) do |segments|
               forget_accepted(segments)
               yield Paths.join(segments)
             end
           end
-          @accepted.clear if @shard.hidden_items != hidden
           return changed if freed == 0
           # Without this, replicas wouldn't know that time has passed.
           log_write(Wire::Request.new("sweep"), version)

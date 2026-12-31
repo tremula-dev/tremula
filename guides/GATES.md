@@ -326,8 +326,8 @@ This is about requests with an identity. A read is allowed or refused as a whole
 | `exists`, `type`, `pttl`, `children`, `get_meta`, `memory.usage`, and all other reads of a path | like `get` |
 | Conditions of a batch, `sources` of `hll.merge` and `bit.op` | like `get` |
 | `memory.top` | refused if any object is |
-| `index.query` | leaves out what the user may not read, because its result is a list of single objects |
-| `watch` of an object | asked at the start, and again for each change. Changes that the user may not see are left out |
+| `index.query` | leaves out what the user may not read, because its result is a list of single objects. If a gate can't say that, the query fails like `get` |
+| `watch` of an object | asked at the start, and again for each change. Changes that the user may not see are left out. If a gate can't say that, because it fails or is missing, the `watch` ends with the reason `failed` |
 | `watch` of something above | each change is decided about. If the user may see what they watch, but not all that a write has replaced, they get the event without its value |
 | `live_query` | asked each time. Once it is refused, it ends with the reason `refused` |
 | `stream.follow` | asked at the start and for each entry. Once it is refused, it ends with the reason `refused`, so that there are no gaps |
@@ -336,7 +336,11 @@ This is about requests with an identity. A read is allowed or refused as a whole
 
 - Replicas ask as well, with their own copy. If what a decision depends on has changed a moment ago, they may still
   decide by what was there before. `consistency: primary` avoids that.
-- The same goes for events: they are decided by what is there when they are sent.
+- The same goes for events: they are decided by what is there when they are sent. A user never gets a value that they couldn't read at that
+  moment. If something else is there by then, the event of a `watch` has no value.
+- **A method can return what `authorize` would deny.** Methods are trusted code of the application. A `call` is authorized by the gates of the
+  object that has the method, and of those that this object is in, with the name of the method in `path`. Gates of objects within it aren't asked about what the
+  method reads. It gets [the identity](#who-somebody-is), so it has to decide itself what it returns to whom. What it changes is judged by all gates.
 - That something was refused tells that there could be something. If even that is a secret, `authorize` has to refuse for objects that
   don't exist, too.
 - An index on a field tells whoever may query it only about objects that they may read. An error of a write
@@ -351,7 +355,7 @@ Gates fail closed:
 | `REFUSED` | `check-change` has refused it. The message starts with the code of the gate |
 | `DENIED` | `authorize` has refused it |
 | `GATEFAILED` | The gate has crashed, or exceeded its limits |
-| `GATELIMIT` | The request is about too many objects |
+| `GATELIMIT` | The request is about too many objects, or gates have too much to do for it |
 | `NOGATE` | This node doesn't have a gate or a class that the data needs |
 
 - **Replicas and recovery don't ask gates** about writes that were accepted once, so a broken gate can't stop them. Failover works

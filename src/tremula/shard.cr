@@ -50,6 +50,8 @@ module Tremula
     @lock = Sync::RWLock.new(:reentrant)
     @writer = Atomic(Fiber?).new(nil)
     @has_idle_ttl = Atomic(Bool).new(false)
+    # When something in a list expires for the first and for the last time. See `hides_something?`.
+    @hides : {Time, Time}?
     @recording = false
     @touch_due = false
     # What `@heap` and `@access` were last counted as.
@@ -613,9 +615,6 @@ module Tremula
 
     # --- Maintenance ---
 
-    # How many list elements a sweep has found to be expired. It doesn't yield these.
-    getter hidden_items = 0_i64
-
     # Frees up to `max` nodes that expired by `now`, and yields their paths. Whether a
     # node was already freed makes no difference to any other operation, as long as none
     # uses an earlier time afterwards.
@@ -640,7 +639,6 @@ module Tremula
             yield entry.segments
           else
             # Expired list elements stay, because removing one would renumber the others.
-            @hidden_items += 1
           end
         end
         count_bookkeeping
@@ -1206,6 +1204,12 @@ module Tremula
     private def schedule(node : Node, segments : Path) : Nil
       @has_idle_ttl.set(true, :release) if node.idle_ttl_ms
       at = node.expires_at || return
+      if segments.any?(Pathological::IndexSegment)
+        hides = @hides
+        # With an idle expiry, this can be put off again and again.
+        last = node.idle_ttl_ms ? Time::UNIX_EPOCH + 200_000.days : at
+        @hides = hides ? {Math.min(hides[0], at), Math.max(hides[1], last)} : {at, last}
+      end
       if undo = @undo
         # Whether it stays is only known at the end.
         undo.reminders << {node, segments}

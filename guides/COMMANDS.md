@@ -530,7 +530,7 @@ Cancels an active subscription on the current connection. No further `Push` fram
 When the server closes a subscription, it sends a final `Push` frame with `END_OF_STREAM` (`0x08`):
 `{"kind" => "stream" | "watch" | "live_query", "event" => "closed", "path" => String, "reason" => String}`
 
-Close reasons: `"del"`, `"flush"`, `"expired"`, `"moved"` (slot primary moved), `"lagged"` (slow consumer dropped events), `"failed"` (`live_query` re-evaluation failed), `"node_lost"` (relayed peer connection lost).
+Close reasons: `"del"`, `"flush"`, `"expired"`, `"moved"` (slot primary moved), `"lagged"` (slow consumer dropped events), `"failed"` (`live_query` re-evaluation failed, or a gate couldn't decide what the user may see), `"refused"` (a gate no longer lets the user follow this), `"node_lost"` (relayed peer connection lost).
 
 ---
 

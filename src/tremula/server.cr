@@ -789,9 +789,8 @@ module Tremula
     # with that id are always sent in this order: Response, history (or the initial
     # value), then live events. Live events queue behind `gate` until it opens.
     private def subscribe(frame : Wire::Frame, request : Wire::Request, connection : ClientConnection) : Nil
-      id = frame.id
       path = request.path || "."
-      connection.reserve_subscription(id)
+      following = connection.reserve_subscription(frame.id)
       gate = Channel(Nil).new
 
       begin
@@ -800,51 +799,54 @@ module Tremula
         forwarded = frame.flags.forwarded?
         remote = @cluster.try { |cluster| forwarded ? cluster.followed_node(request) : cluster.remote_primary(source) }
         if remote
-          relay_subscription(id, remote, request, connection, forwarded)
+          relay_subscription(following, remote, request, connection, forwarded)
         else
           others = forwarded ? nil : @cluster.try(&.other_primaries(source))
           others ||= Array(Cluster::NodeInfo).new
           case request.op
-          when "stream.follow" then follow_stream(id, path, request, connection, gate)
-          when "live_query"    then follow_query(id, path, source, connection, gate, others, request.caller)
-          else                      watch_subtree(id, path, connection, gate, others, request.caller)
+          when "stream.follow" then follow_stream(following, path, request, connection, gate)
+          when "live_query"    then follow_query(following, path, source, connection, gate, others, request.caller)
+          else                      watch_subtree(following, path, connection, gate, others, request.caller)
           end
         end
       rescue ex
-        connection.cancel_subscription(id)
+        connection.cancel_subscription(frame.id)
         raise ex
       ensure
         gate.close
       end
     end
 
-    private def follow_stream(id : UInt16, path : String, request : Wire::Request, connection : ClientConnection, gate : Channel(Nil)) : Nil
+    private def follow_stream(following : ClientConnection::Following, path : String, request : Wire::Request, connection : ClientConnection, gate : Channel(Nil)) : Nil
       after = request.opts.try(&.["after"]?).as?(String) || "$"
       replayed_to : Data::StreamId? = nil
 
       sub_id = @broker.subscribe_stream(path, connection.id) do |event|
         gate.receive?
+        next if following.ended?
         # An entry added while history was being read is in both.
         if (last = replayed_to) && (entry_id = event.as(Hash(String, Value))["id"]?.as?(String))
           next if Data::StreamId.parse(entry_id) <= last
         end
-        if @cluster.try { |cluster| !cluster.visible?(path, "stream.follow", request.caller) }
-          # A stream with gaps would be worse than one that ends.
-          connection.write_push(id, SubscriptionBroker.closed_event("stream", path, "refused"))
-          connection.cancel_subscription(id)
-          next
-        end
-        connection.write_push(id, event)
+        @cluster.try(&.check_entry(path, event, request.caller))
+        connection.write_push(following, event)
+      rescue ex : Cluster::Slot::Ended
+        # A stream with gaps would be worse than one that ends.
+        connection.write_push(following, SubscriptionBroker.closed_event("stream", path, ex.reason))
       end
-      connection.on_cancel(id) { @broker.unsubscribe(sub_id) }
+      connection.on_cancel(following) { @broker.unsubscribe(sub_id) }
 
-      history = after == "$" ? [] of Data::StreamEntry : @engine.stream_after(path, Data::StreamId.parse(after))
+      from = Data::StreamId.parse(after) unless after == "$"
+      history = if cluster = @cluster
+                  cluster.follow_stream(path, from, request.caller)
+                else
+                  from ? @engine.stream_after(path, from) : Array(Data::StreamEntry).new
+                end
       replayed_to = history.last?.try(&.id)
-      @cluster.try(&.admit_follower(path, "stream.follow", request.caller))
 
-      connection.write_value(id, Hash(String, Value){"path" => path})
+      connection.write_value(following.id, Hash(String, Value){"path" => path})
       history.each do |entry|
-        connection.write_push(id, Hash(String, Value){
+        connection.write_push(following, Hash(String, Value){
           "kind"    => "stream",
           "event"   => "entry",
           "path"    => path,
@@ -854,37 +856,37 @@ module Tremula
       end
     end
 
-    private def watch_subtree(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
+    private def watch_subtree(following : ClientConnection::Following, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
       @cluster.try(&.admit_follower(path, "watch", caller))
-      watch_changes(id, path, connection, gate, others, caller) { |event| connection.write_push(id, event) }
-      connection.write_value(id, Hash(String, Value){"path" => path})
+      watch_changes(following, path, connection, gate, others, caller) { |event| connection.write_push(following, event) }
+      connection.write_value(following.id, Hash(String, Value){"path" => path})
     end
 
     # Calls the block for each change on this node and `others`, one at a time.
-    private def watch_changes(id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller, &block : Value -> Nil) : Nil
+    private def watch_changes(following : ClientConnection::Following, path : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller, &block : Value -> Nil) : Nil
       mutex = Sync::Mutex.new
       sub_id = @broker.subscribe_watch(path, connection.id) do |event|
         gate.receive?
-        cluster = @cluster
-        if cluster && caller.unknown? && cluster.watchful?
-          # The node that this is for didn't have to say who follows when it began. Now it has to.
-          mutex.synchronize { block.call(SubscriptionBroker.closed_event("watch", path, "node_lost")) }
-          connection.cancel_subscription(id)
-          next
+        # There may have been more in the queue.
+        next if following.ended?
+        event = begin
+          (cluster = @cluster) ? cluster.visible_change(path, event, caller) : event
+        rescue ex : Cluster::Slot::Ended
+          SubscriptionBroker.closed_event("watch", path, ex.reason)
         end
-        event = cluster ? cluster.visible_change(path, event, caller) : event
         mutex.synchronize { block.call(event) } if event
       end
-      connection.on_cancel(id) { @broker.unsubscribe(sub_id) }
-      others.each { |node| watch_node(node, id, path, connection, gate, mutex, caller, block) }
+      connection.on_cancel(following) { @broker.unsubscribe(sub_id) }
+      others.each { |node| watch_node(node, following, path, connection, gate, mutex, caller, block) }
     end
 
-    private def watch_node(node : Cluster::NodeInfo, id : UInt16, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Sync::Mutex, caller : Wire::Request::Caller, block : Value -> Nil) : Nil
+    private def watch_node(node : Cluster::NodeInfo, following : ClientConnection::Following, path : String, connection : ClientConnection, gate : Channel(Nil), mutex : Sync::Mutex, caller : Wire::Request::Caller, block : Value -> Nil) : Nil
       upstream, sub = @cluster.not_nil!.follow(node, Wire::Request.new("watch", path).by(caller), SubscriptionBroker::Subscription::DEFAULT_QUEUE_CAPACITY)
-      connection.on_cancel(id) { upstream.close }
+      connection.on_cancel(following) { upstream.close }
       spawn do
         gate.receive?
         while event = sub.events.receive?
+          break if following.ended?
           mutex.synchronize { block.call(event) }
         end
         reason = sub.lagged? ? "lagged" : "node_lost"
@@ -896,30 +898,31 @@ module Tremula
       end
     end
 
-    private def follow_query(id : UInt16, path : String, watch_prefix : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
+    private def follow_query(following : ClientConnection::Following, path : String, watch_prefix : String, connection : ClientConnection, gate : Channel(Nil), others : Array(Cluster::NodeInfo), caller : Wire::Request::Caller) : Nil
       last_value : Value = nil
 
       # The first event is only handled once `gate` opens. The client doesn't get to see any of them.
-      watch_changes(id, watch_prefix, connection, gate, others, Wire::Request::Caller::INTERNAL) do |event|
+      watch_changes(following, watch_prefix, connection, gate, others, Wire::Request::Caller::INTERNAL) do |event|
+        next if following.ended?
         if event.as(Hash(String, Value))["event"]? == "closed"
           reason = event.as(Hash(String, Value))["reason"].as(String)
-          connection.write_push(id, SubscriptionBroker.closed_event("live_query", path, reason))
+          connection.write_push(following, SubscriptionBroker.closed_event("live_query", path, reason))
         else
           current = query(path, caller)
           unless current == last_value
             last_value = current
-            connection.write_push(id, query_event("update", path, current))
+            connection.write_push(following, query_event("update", path, current))
           end
         end
       rescue ex : Error
         # The client has to know that its last result may be outdated.
         Log.warn { "Can't repeat the live query #{path.inspect}: #{ex.message}" }
-        connection.write_push(id, SubscriptionBroker.closed_event("live_query", path, ex.is_a?(ClientError) && ex.code == "DENIED" ? "refused" : "failed"))
+        connection.write_push(following, SubscriptionBroker.closed_event("live_query", path, ex.is_a?(ClientError) && ex.code == "DENIED" ? "refused" : "failed"))
       end
 
       last_value = query(path, caller)
-      connection.write_value(id, Hash(String, Value){"path" => path})
-      connection.write_push(id, query_event("initial", path, last_value))
+      connection.write_value(following.id, Hash(String, Value){"path" => path})
+      connection.write_push(following, query_event("initial", path, last_value))
     end
 
     private def query(path : String, caller : Wire::Request::Caller) : Value
@@ -935,21 +938,21 @@ module Tremula
     end
 
     # Follows a path owned by another node over a dedicated connection to that node.
-    private def relay_subscription(id : UInt16, owner : Cluster::NodeInfo, request : Wire::Request, connection : ClientConnection, forwarded : Bool) : Nil
+    private def relay_subscription(following : ClientConnection::Following, owner : Cluster::NodeInfo, request : Wire::Request, connection : ClientConnection, forwarded : Bool) : Nil
       # Which node to follow has been decided.
       request = Wire::Request.new(request.op, request.path, request.value, request.opts.try(&.reject("node"))).by(request.caller)
       upstream, sub = @cluster.not_nil!.follow(owner, request, 64, forwarded)
-      connection.on_cancel(id) { upstream.close }
-      connection.write_value(id, sub.ack)
+      connection.on_cancel(following) { upstream.close }
+      connection.write_value(following.id, sub.ack)
 
       spawn do
         while event = sub.events.receive?
-          connection.write_push(id, event)
+          connection.write_push(following, event)
         end
         # No-op if the owner already ended the subscription.
         kind = {"stream.follow" => "stream"}[request.op]? || request.op
         reason = sub.lagged? ? "lagged" : "node_lost"
-        connection.write_push(id, SubscriptionBroker.closed_event(kind, request.path || ".", reason))
+        connection.write_push(following, SubscriptionBroker.closed_event(kind, request.path || ".", reason))
       rescue IO::Error
         # The client is gone.
       ensure
@@ -1025,7 +1028,28 @@ module Tremula
     # Guards the socket, the coalesced reply buffer, and the subscription table.
     @write_mutex = Sync::Mutex.new
     @encode_buf = IO::Memory.new(512)
-    @subscriptions = Hash(UInt16, Proc(Nil)).new
+    @subscriptions = Hash(UInt16, Following).new
+
+    # A subscription. Once it has ended, its id can be that of another one.
+    class Following
+      getter id : UInt16
+      # What has to be done when it ends.
+      getter cancels = Array(Proc(Nil)).new
+      @ended = Atomic(Bool).new(false)
+
+      def initialize(@id : UInt16)
+      end
+
+      def ended? : Bool
+        @ended.get
+      end
+
+      def finish : Nil
+        @ended.set(true)
+        cancels.each(&.call)
+      end
+    end
+
     @prepared_plans = Hash(UInt32, Pathological::Plan).new
     @next_plan_id = 1_u32
     # Replies that will come later, and those that are ready to be sent.
@@ -1128,38 +1152,40 @@ module Tremula
 
     # --- Subscriptions ---
 
-    def reserve_subscription(id : UInt16) : Nil
+    def reserve_subscription(id : UInt16) : Following
       @write_mutex.synchronize do
         if @subscriptions.has_key?(id)
           raise ClientError.new("BADREQUEST", "Id #{id} already has an active subscription")
         end
-        @subscriptions[id] = -> { }
+        @subscriptions[id] = Following.new(id)
       end
     end
 
     # Also runs the block when the subscription ends, or now if it has ended already.
-    def on_cancel(id : UInt16, &block : -> _) : Nil
+    def on_cancel(following : Following, &block : -> _) : Nil
       active = @write_mutex.synchronize do
-        previous = @subscriptions[id]?
-        @subscriptions[id] = -> { previous.call; block.call; nil } if previous
-        !previous.nil?
+        following.cancels << -> { block.call; nil } if active?(following)
+        active?(following)
       end
       block.call unless active
     end
 
+    # Must be called with `@write_mutex` held.
+    private def active?(following : Following) : Bool
+      @subscriptions[following.id]?.same?(following)
+    end
+
     def cancel_subscription(id : UInt16) : Bool
-      cancel = @write_mutex.synchronize { @subscriptions.delete(id) }
-      cancel.try &.call
-      !cancel.nil?
+      following = @write_mutex.synchronize { @subscriptions.delete(id) }
+      following.try(&.finish)
+      !following.nil?
     end
 
     def cancel_all_subscriptions : Nil
-      cancels = @write_mutex.synchronize do
-        procs = @subscriptions.values
-        @subscriptions.clear
-        procs
+      all = @write_mutex.synchronize do
+        @subscriptions.values.tap { @subscriptions.clear }
       end
-      cancels.each(&.call)
+      all.each(&.finish)
     end
 
     # --- Late replies ---
@@ -1272,15 +1298,15 @@ module Tremula
     end
 
     # Sends an event unless the subscription has ended. A "closed" event ends it.
-    def write_push(id : UInt16, event : Value) : Nil
+    def write_push(following : Following, event : Value) : Nil
       closing = event.as?(Hash(String, Value)).try(&.["event"]?) == "closed"
       flags = closing ? Wire::FrameFlags::EndOfStream : Wire::FrameFlags::None
-      cancel = @write_mutex.synchronize do
-        return unless @subscriptions.has_key?(id)
-        send_frame(Wire::FrameType::Push, id, true, flags) { |io| Wire::Codec.encode_value(event, io) }
-        @subscriptions.delete(id) if closing
+      @write_mutex.synchronize do
+        return unless active?(following)
+        send_frame(Wire::FrameType::Push, following.id, true, flags) { |io| Wire::Codec.encode_value(event, io) }
+        @subscriptions.delete(following.id) if closing
       end
-      cancel.try &.call
+      following.finish if closing
     end
 
     def flush : Nil

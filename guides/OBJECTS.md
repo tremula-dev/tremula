@@ -43,6 +43,9 @@ is an example in Rust, built with `cargo build --release --target wasm32-wasip2`
 
 ## What is guaranteed
 
+- **Methods decide themselves what they return.** They are trusted code of the application, and can read all of their object. If
+  [gates](GATES.md#how-reads-are-decided) are attached to something within the object, these aren't asked about that, so a method can return what `authorize` would deny. Use the identity if
+  that matters. Gates of the object itself authorize the call, and all gates judge what it changes.
 - **All or nothing.** The changes and the answer are one entry of the log. If the method returns an error, crashes,
   or exceeds a limit, everything is as before, including versions, expiries, and indexes, and no event is sent.
 - **Runs once.** Replicas and recovery apply the recorded changes and never run the class. A repeated `write_id`
