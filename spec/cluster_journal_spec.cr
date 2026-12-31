@@ -10,9 +10,9 @@ private def keys(count : Int32 = 16) : Array(String)
 end
 
 # A cluster whose nodes have journals, and whose files are gone afterwards.
-private def with_journals(size : Int32, recovery_wait : Time::Span = 1.minute, journal_sync : Bool = false, **options, & : SplitCluster ->) : Nil
+private def with_journals(size : Int32, recovery_wait : Time::Span = 1.minute, journal_sync : Bool = false, failover_timeout : Time::Span? = nil, **options, & : SplitCluster ->) : Nil
   directory = File.tempname("tremula", "journals")
-  cluster = SplitCluster.new(0, **options)
+  cluster = SplitCluster.new(0, **options) { |settings| failover_timeout.try { |time| settings.failover_timeout = time } }
   cluster.journals = directory
   cluster.recovery_wait = recovery_wait
   cluster.journal_sync = journal_sync
