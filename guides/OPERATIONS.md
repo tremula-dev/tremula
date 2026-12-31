@@ -107,6 +107,8 @@ tremula restore --from=s3://backups/cache --store=s3://bucket/cache-2
 tremula restore --from=s3://backups/cache --store=s3://bucket/cache-2 --at=2026-01-31T12:00:00Z
 ```
 
+If the cluster had [gates](GATES.md#restoring), add `--config` with the configuration of its nodes, so that everything is checked.
+
 The first one uses the latest backup, the second the last one from that time or before. After that, start nodes with the new `--store`. **Nodes with the old and the new store must not serve clients at the same time**, or some writes go to the one and some to the other. In Kubernetes:
 
 1. Keep the clients from writing, or accept that writes from now on are lost.
@@ -165,9 +167,17 @@ A new version may store or send something in a new format. Nodes only use the ne
 tremula shell -e upgrade
 ```
 
-`tremula_cluster_upgradable` is 1 as long as that is waiting. Afterwards, nodes that don't know the format can't join any more.
+`tremula_cluster_upgradable` is 1 as long as that is waiting. If nodes with an older version are left, the answer names them as `waiting_for`, and nothing changes. That includes nodes that are down, until the cluster has given them up. Afterwards, nodes that don't know the format can't join any more, and there is no way back other than an older backup.
 
-Every version reads all formats since the one that its release notes name as the oldest. To skip so many versions that this isn't enough, make a backup with a version in between: `restore` always writes the newest format that it knows.
+Nothing urges you to do that. New clusters start with the first format, too, so that they can be used by older versions. You only need the second one for [objects](OBJECTS.md) and [gates](GATES.md):
+
+1. Replace all nodes with the new version, without `--object-class` and `--methods-only`. With them, a node refuses to start.
+2. Run `upgrade`.
+3. Restart one node after the other with the options for objects and gates.
+
+If a node stops with "Use a newer version of Tremula", it has found something in the object store, in its journal, or from another node that it can't read. It hasn't changed anything. Start it with the version that the others have.
+
+Every version reads all formats since the one that its release notes name as the oldest. To skip so many versions that this isn't enough, make a backup with a version in between: `restore --newest-format` writes the newest one that it knows. Without that option, the new cluster has the format of the backup.
 
 Make a [backup](#backups) before each upgrade.
 

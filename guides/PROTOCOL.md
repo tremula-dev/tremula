@@ -493,7 +493,7 @@ With 256 slots, a `default_depth` of 1, and the rule `sessions` = 2:
 |---|---|---|---|---|
 | `cluster.topology` | - | - | - | see below |
 | `cluster.drain` | - | text? | - | `{node, leaving}`. Moves everything off a node before it is shut down. The value is the node's name, by default the receiving node |
-| `cluster.upgrade` | - | - | - | `{format}`. Uses the newest format that all nodes know. See [Versions](#versions) |
+| `cluster.upgrade` | - | - | - | `{format, waiting_for}`. Uses the newest format that all nodes know. `waiting_for` has the names of those with an older version, if there are any. See [Versions](#versions) |
 
 These need admin permission on `*`. The topology is a map:
 
@@ -622,8 +622,8 @@ Unless it runs with `--no-journal`, a node appends every write that it applies o
 replica before it confirms it to the primary, and a primary before it answers the client, whatever the
 consistency. With `--journal-sync`, the primary also waits for its disk before a write counts as confirmed.
 When all writes of a file are in the
-object store or with another primary, it is deleted. The files start with a line that has the format, a
-hash that identifies the cluster, and the id of the node. Records follow, each with its size and CRC-32.
+object store or with another primary, it is deleted. The files start with a line that has `tremula-journal`, or `tremula-journal-N` for
+format N from the second one on, a hash that identifies the cluster, and the id of the node. Records follow, each with its size and CRC-32.
 
 A node that finds files when it starts does this before it joins:
 
@@ -659,7 +659,50 @@ can increase. This is what makes it possible to replace the nodes of a running c
 
 Anything that an older version would misunderstand needs a new format: another meaning of something stored,
 new write operations, or new fields that must not be ignored. A version knows all formats that it can read. If one is
-too old, `tremula backup` and `tremula restore` of a version in between bring the data into a newer one.
+too old, `tremula backup` and `tremula restore --newest-format` of a version in between bring the data into a newer one.
+
+| Format | What is new |
+|---|---|
+| 1 | |
+| 2 | [Objects](OBJECTS.md) and [gates](GATES.md): `plugins` in the manifest, the operations `object.apply` and `object.guard` in the log, a fourth part of the state of a slot, and between nodes the option `caller`, the caller in `cluster.write`, `call`, and `gate.check` |
+
+These rules are for whoever changes any of this:
+
+- **A new cluster uses format 1** unless it is started with objects or gates. A restored one uses the format of the backup, or the
+  first one that its gates need. Nothing that is written in format 1 differs from what the first version writes.
+- **What needs a format is refused below it.** A node with `--object-class` or `--methods-only` doesn't start if the
+  cluster uses format 1, and says what to do.
+- **All nodes in the manifest count** for `cluster.upgrade`, including those that are down, until their leases are over and
+  they are removed. If such a node comes back later with an older version, it can't join. Like all manifests, the one with the new format needs a majority. The
+  manifest itself is already stored in the new format, so an older version can't take part from that moment on.
+- **What a version doesn't know, it never leaves out.** That goes for the format of an object or a journal, for
+  keys of the manifest, for more parts in anything that is a list, for operations in the log, and for records of the journal.
+  The node says what it has found, stops as if it had crashed, and exits with status 1. It doesn't change anything
+  before that. (The first version does the same when it starts. If it is running, it only logs that and
+  tries again, without having any slots.)
+- A backup fails if the cluster gets another format while it is made.
+
+#### What the manifest knows about plugins
+
+`plugins` is a list with a map for each class or gate, whether all nodes have it or not:
+
+| Key | Meaning |
+|---|---|
+| `pattern`, `name` | which objects it is for, and what it is called. There is only one with both |
+| `component` | SHA-256 of the component in hex, or null for what is part of Tremula (`methods-only`) |
+| `settings` | SHA-256 of its settings in hex, or null if there are none |
+| `interfaces` | what it is there for: `object`, `expiry`, `change-gate`, `access-gate` |
+| `mode` | `enforce` or `report` |
+| `instructions`, `time_ms`, `isolated` | the limits of a call |
+
+It is changed as a whole, with a new manifest. A node takes the new list before it becomes the primary of anything because of
+the same manifest. At the moment, a node that joins puts in what it was started with. That replaces what has the same pattern and name, and leaves the
+rest. `--drop-gate` removes one. If a primary doesn't have a gate of the list that enforces something, it refuses what the gate is about (`NOGATE`).
+
+#### The state of a slot
+
+Snapshots, copies for other nodes, and backups have the same list: the data, the ids of the last writes, which terms
+there were, and from format 2 on, if there are any, the patterns of the objects from which only a class may remove what has expired.
 
 ### Objects
 

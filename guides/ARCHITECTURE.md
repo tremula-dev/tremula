@@ -85,7 +85,7 @@ With 3 or more voting nodes, `Control` and `Council` coordinate manifest transit
 ## Local Disk Journal and Crash Recovery
 
 Unless `--no-journal` is passed, every clustered node appends applied/replicated writes to per-node sequential `.log` files in `--journal` (default `tremula-journal/<port>`):
-- Each file begins with a header naming the format, cluster hash, and node ID, followed by length-prefixed CRC-32-protected records.
+- Each file begins with a header naming the format (from the second one on), cluster hash, and node ID, followed by length-prefixed CRC-32-protected records.
 - With `--journal-sync`, primaries `fsync` before confirming writes (protecting against power loss as well as process crashes).
 - Segments whose writes are safely in the object store (or handed off) are deleted automatically, keeping journal size small.
 - On restart after a crash, a node locks its journal directory, uploads any unpersisted writes to the object store, buries its previous run's lease (avoiding lease-expiry waits), and salvages any writes that moved to other primaries.
@@ -120,5 +120,7 @@ Every read verifies both CRC-32s (retrying once on mismatch). Damaged objects in
 Each Tremula binary advertises the range of storage/wire formats it understands (`formats = oldest..newest`), while the cluster manifest pins the active `format`:
 1. Rolling-upgrade nodes one at a time. New nodes speak the cluster's current `format` so older nodes remain compatible and rollback is still safe.
 2. Once every node supports a newer format, `tremula_cluster_upgradable` reports `1`.
-3. Run `cluster.upgrade` (`tremula shell -e upgrade`) to advance the manifest to the newest mutually supported format.
-4. To jump across versions whose supported format ranges no longer overlap, run `tremula backup` and `tremula restore` with an intermediate version (`restore` always writes the newest format it knows).
+3. Run `cluster.upgrade` (`tremula shell -e upgrade`) to advance the manifest to the newest mutually supported format. Until then, features that need it (objects and gates need format 2) are refused.
+4. To jump across versions whose supported format ranges no longer overlap, run `tremula backup` and `tremula restore` with an intermediate version (`restore --newest-format`; without it, a restore keeps the format of the backup).
+
+New clusters start with format 1 unless they are created with objects or gates. A node that meets a format, field, log entry, or journal record it doesn't know stops with a message instead of skipping it. The formats and rules are listed in the [protocol](PROTOCOL.md#versions).
