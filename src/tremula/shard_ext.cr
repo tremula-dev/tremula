@@ -133,6 +133,7 @@ module Tremula
     # --- Sets ---
 
     def set_add(segments : Path, members : Array(Value), owner_key : String? = nil, now : Time = Time.utc) : Int64
+      members.each { |member| check_member(member) }
       change(SetData, "a set", SetData.new) do |set|
         added = add_members(existing_target(segments), set, members)
         changed = !added.empty?
@@ -276,6 +277,7 @@ module Tremula
     # --- Sorted sets ---
 
     def zset_add(segments : Path, entries : Array({Value, Float64}), owner_key : String? = nil, now : Time = Time.utc) : Int64
+      entries.each { |member, _| check_member(member) }
       change(Data::SortedSetData, "a sorted set", Data::SortedSetData.new) do |zset|
         preserve_scores(zset, entries.map(&.[0])) do
           entries.count { |member, score| zset.add(member, score) }.to_i64
@@ -283,12 +285,18 @@ module Tremula
       end
     end
 
+    # What isn't equal to itself could never be found again, and so not be removed or undone either.
+    private def check_member(member : Value) : Nil
+      return unless member.is_a?(Float64 | Array(Value) | Hash(String, Value) | Set(Value))
+      raise ClientError.new("BADREQUEST", "NaN can't be a member") unless member == member
+    end
+
     # Has to be given all members whose score the block changes.
     private def preserve_scores(zset : Data::SortedSetData, members : Array(Value), & : -> T) : T forall T
       undo = @undo || return yield
       # The same member can be there twice.
       seen = Set(Value).new
-      members = members.select { |member| seen.add?(member) }
+      members = members.select { |member| seen.add?(member) }.map { |member| zset.stored(member) }
       before = members.map { |member| zset.score(member) }
       result = yield
       undo.steps << Undo::ScoresStep.new(zset, members.map_with_index { |member, i| Undo::Score.new(member, before[i], zset.score(member)) })
@@ -304,6 +312,7 @@ module Tremula
     end
 
     def zset_incr(segments : Path, member : Value, delta : Float64, owner_key : String? = nil, now : Time = Time.utc) : Float64
+      check_member(member)
       change(Data::SortedSetData, "a sorted set", Data::SortedSetData.new) do |zset|
         raise ClientError.new("ERR", "The score would not be a number") if ((zset.score(member) || 0.0) + delta).nan?
         preserve_scores(zset, [member] of Value) { zset.incr_by(member, delta) }

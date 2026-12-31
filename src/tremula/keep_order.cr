@@ -11,6 +11,27 @@ class Hash(K, V)
   end
 
   # :nodoc:
+  # The key as it is stored, which can be another one that is equal: 1 instead of 1.0. Or else this one.
+  def tremula_stored(key : K) : K
+    entry = find_entry_with_index(key)
+    entry ? entry[0].key : key
+  end
+
+  # :nodoc:
+  # Adds a key, and returns whether it is new. If not, the stored one stays, while Hash itself would replace it in a large
+  # hash, but not in a small one.
+  def tremula_add?(key : K, value : V) : Bool
+    old = upsert(key, value) || return true
+    tremula_place?(key).try { |place| set_entry(place, old) }
+    false
+  end
+
+  # :nodoc:
+  def tremula_key_at(place : Int32) : K
+    get_entry(place).key
+  end
+
+  # :nodoc:
   # Puts back what was deleted from this place, before anything has closed the gap.
   def tremula_restore(place : Int32, key : K, value : V) : Nil
     hash = key_hash(key)
