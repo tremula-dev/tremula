@@ -15,8 +15,8 @@ rescue ex : Tremula::ClientError
   ex.code
 end
 
-private def with_nodes(size : Int32, slots : Int32 = 8, &)
-  cluster = SplitCluster.new(size, slots: slots) do |settings|
+private def with_nodes(size : Int32, slots : Int32 = 8, lease_ttl : Time::Span = 700.milliseconds, &)
+  cluster = SplitCluster.new(size, slots: slots, lease_ttl: lease_ttl) do |settings|
     settings.depth_rules = {"users" => 2, "probe" => 2}
     settings.switch_timeout = 2.seconds
     settings.request_timeout = 2.seconds
@@ -191,6 +191,20 @@ describe "Plugins when something goes wrong" do
     end
   end
 
+  it "are only confirmed by nodes that were asked, also if a request is repeated" do
+    with_nodes(3) do |cluster, client|
+      first, _, third = cluster.servers
+      keeper, settings = client.plugin_put(KEEPER), client.plugin_put(NAME)
+      client.plugin_attach("users.*", "names", keeper, settings)
+      epoch = cluster.manifest.epoch
+      cluster.link(first, third).set(:dropping, replies_only: true)
+      answer = client.plugin_attach("users.*", "names", keeper, settings).as(Fields)
+      {answer["changed"], answer["unconfirmed"]}.should eq({false, [] of String})
+      # It can't answer, so all that helps is that it was suspended meanwhile. Nothing else changes the manifest.
+      cluster.manifest.epoch.should be > epoch
+    end
+  end
+
   it "are used as soon as they are there, whatever else is missing" do
     with_nodes(1) do |cluster, client|
       client.plugin_attach("users.*", "names", client.plugin_put(KEEPER), client.plugin_put(NAME))
@@ -215,13 +229,14 @@ describe "Plugins when something goes wrong" do
   end
 
   it "can be expensive for objects on another node" do
-    with_nodes(2, slots: 2) do |cluster, client|
-      objects = (0...60).map { |i| "users.u#{i}" }
+    # All objects of a slot together take longer than this, but a part of them must not.
+    with_nodes(2, slots: 2, lease_ttl: 1.5.seconds) do |cluster, client|
+      objects = (0...120).map { |i| "users.u#{i}" }
       objects.each { |path| client.set(path, {"trigger" => "spin"}) }
       epoch = cluster.manifest.epoch
       # Each object takes all of these.
       result = client.plugin_attach("users.*", "hog", client.plugin_put(KEEPER), client.plugin_put("hog".to_slice), instructions: 400_000_000_i64, force: true)
-      {result["before"].as(Fields)["checked"], result["before"].as(Fields)["failed"]}.should eq({60, 60})
+      {result["before"].as(Fields)["checked"], result["before"].as(Fields)["failed"]}.should eq({120, 120})
       # Nobody was taken for dead: these are only the two for the change, and one for what each node has ready.
       (cluster.manifest.epoch - epoch).should be <= 4
       cluster.manifest.nodes.values.none?(&.suspended).should be_true

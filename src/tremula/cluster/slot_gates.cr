@@ -746,6 +746,7 @@ module Tremula
         checked = refused = failed = 0_i64
         problems = Array(Value).new
         work, done, started = 0_i64, 0, Time.instant
+        yielded = started
         names.each do |name|
           break if done >= max || work >= CHECK_WORK || started.elapsed >= CHECK_TIME
           done += 1
@@ -762,6 +763,11 @@ module Tremula
             end
             work += MAX_WORK - effort.left
           end
+          # Other nodes have to hear from this one in the meantime.
+          if yielded.elapsed >= CHECK_YIELD
+            Fiber.yield
+            yielded = Time.instant
+          end
         end
         Inspection.new(checked, refused, failed, problems, names.size > done ? names[done - 1] : nil, term, version)
       end
@@ -769,6 +775,8 @@ module Tremula
       # After that, the next part has to be asked for. Whoever waits for this one might take the node for dead otherwise.
       CHECK_WORK = 100_000_000_i64
       CHECK_TIME = 500.milliseconds
+      # How long this may keep others from using its thread, if one object doesn't take longer.
+      CHECK_YIELD = 2.milliseconds
 
       private def inspect_object(gate : Objects::Gate, object : Shard::Path, now : Time, effort : Effort) : ClientError?
         return ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)

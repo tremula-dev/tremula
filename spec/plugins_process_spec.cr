@@ -235,7 +235,8 @@ describe "Plugins of real nodes" do
       # Prune may have deleted them.
       client.plugin_put(File.read("#{__DIR__}/objects/gatekeeper.wasm").to_slice)
       client.plugin_put("name".to_slice)
-      client.plugin_attach("users.*", "names", component, settings, force: true)["unconfirmed"].should eq [] of String
+      # What was there before may only have reported.
+      client.plugin_attach("users.*", "names", component, settings, report: false, force: true)["unconfirmed"].should eq [] of String
       programs.each { |program| expect_raises(Tremula::ClientError, "REFUSED") { program.client.set("users.new.name", 1_i64) } }
       lost = confirmed.sum { |all| all.count { |path, value| client.get("#{path}.name", consistency: "primary") != value } }
       lost.should eq 0
