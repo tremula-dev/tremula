@@ -54,16 +54,30 @@ module Tremula
         end
       end
 
-      # What a map has for a key.
+      # What a map has for a key. Has to be made before that changes.
       class ChildStep < Step
-        # `first` tells whether what was removed was the first of a small map.
-        def initialize(@map : MapData, @key : String, @other : Node?, @first : Bool = false)
+        # Where that is in the table of the map, if it has one. There, the order depends on where everything is, so it has
+        # to go back to the same place.
+        @index : Int32
+        @slot : FlatMap::Slot(Node)?
+        # Otherwise, whether what is removed is the first of two.
+        @first : Bool
+
+        def initialize(@map : MapData, @key : String, @other : Node?)
+          @index = @map.slot_of(@key)
+          @slot = @map.slot_at(@index) if @index >= 0
+          @first = @map.first_of_two?(@key)
         end
 
         getter key : String
         getter other : Node?
 
         def toggle : Nil
+          if slot = @slot
+            @slot = current = @map.exchange_slot(@index, slot)
+            @other = current.value
+            return
+          end
           current = @map[@key]?
           if other = @other
             @first && current.nil? ? @map.put_first(@key, other) : (@map[@key] = other)
@@ -76,6 +90,20 @@ module Tremula
 
         def release(slab : SlabAllocator) : Nil
           @other.try(&.release!(slab))
+        end
+      end
+
+      # A map with two entries keeps them in their order, and a larger one has a table instead. That is also replaced
+      # when it is full.
+      class RebuiltStep < Step
+        def initialize(@map : MapData)
+          @other = @map.layout
+          @back = true
+        end
+
+        def toggle : Nil
+          @other = @map.exchange_layout(@other, @back)
+          @back = !@back
         end
       end
 

@@ -1083,7 +1083,10 @@ module Tremula
     private def put_child(parent : Node, map : MapData, key : String, node : Node, depth : Int32 = @trail.size - 1) : Nil
       old = map[key]?
       if undo = @undo
-        add_step(undo, Undo::GrownStep.new(map), depth) if old.nil? && map.inline? && map.size == 2
+        if map.rebuilds?(fresh: old.nil?)
+          add_step(undo, Undo::RebuiltStep.new(map), depth)
+          map.rebuild
+        end
         add_step(undo, Undo::ChildStep.new(map, key, old), depth)
         settle(-old.total_bytes) if old
       elsif old
@@ -1099,11 +1102,12 @@ module Tremula
 
     private def unlink(parent : Node, key : String) : Nil
       map = parent.map? || return
-      first = map.first_of_two?(key)
+      undo = @undo
+      step = map[key]?.try { |child| Undo::ChildStep.new(map, key, child) } if undo
       removed = map.delete(key) || return
       parent.own_bytes -= Node.entry_bytes(key)
-      if undo = @undo
-        add_step(undo, Undo::ChildStep.new(map, key, removed, first))
+      if undo && step
+        add_step(undo, step)
         settle(-(removed.total_bytes + Node.entry_bytes(key)))
       else
         settle(-(removed.release!(@slab) + Node.entry_bytes(key)))
