@@ -131,7 +131,8 @@ Lists are ordered arrays of `Node` elements (`Array(Node)`), usable both as JSON
 ### Sets (`set`)
 
 Unordered collections of unique `Value` members (`Set(Value)`).
-- Any wire `Value` (strings, ints, floats, booleans, arrays, maps, etc.) can be a member.
+- Any wire `Value` (strings, ints, floats, booleans, arrays, maps, etc.) can be a member, except `NaN`, also within others.
+- Equal values are the same member: `1` and `1.0`, `[1]` and `[1.0]`, or maps in any order. The one that was added first stays, until any of them is removed. The same goes for sorted sets.
 - Manipulated via `set.add`, `set.rem`, `set.members`, `set.is_member`, and `set.card`, or replaced wholesale via `set` with a CBOR tag 258 value.
 
 ### Sorted Sets (`zset`)
@@ -233,7 +234,7 @@ Any node at any depth in the tree can carry an expiration:
   - Setting `expires_at <= now` (or `ttl_ms <= 0`) on `expire` immediately deletes the node.
 - **Sliding / idle expiration (`idle_ttl_ms`):**
   - Must be between `1` and `MAX_TTL_MS` (1,000 years = `31_536_000_000_000` ms).
-  - Accessing the node *or any descendant below it* (via reads, writes, or `touch`) resets its `expires_at` to `now + idle_ttl_ms`.
+  - Accessing the node *or any descendant below it* (via reads, writes, or `touch`) resets its `expires_at` to `now + idle_ttl_ms`, unless it expires later than that anyway, because it was given more time.
   - To avoid unnecessary write amplification on hot keys, refreshes are coalesced until at least `idle_ttl_ms / 10` (minimum 1 ms) has elapsed since the previous expiry time, and in clusters the refreshed expiry is replicated so replicas stay in sync.
   - Calling `expire` with a fixed `ttl_ms` or `expires_at` (without `idle_ttl_ms`) clears any prior `idle_ttl_ms` so subsequent reads will not extend the new fixed deadline.
 - **Cascading invalidation:**
