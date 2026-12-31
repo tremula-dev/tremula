@@ -133,10 +133,19 @@ module Tremula
       def install(manifest : Manifest) : Nil
         newer = @mutex.synchronize do
           next false unless manifest.epoch > @manifest.epoch
+          count_failovers(manifest)
           @manifest = manifest
           true
         end
         @on_install.try(&.call) if newer
+      end
+
+      # Here, because another node may be the one that finishes and publishes what this one has proposed.
+      private def count_failovers(manifest : Manifest) : Nil
+        return unless id = @council.try(&.id)
+        return unless manifest.proposer == id
+        count = manifest.nodes.count { |other, node| other != id && node.suspended && node.since == manifest.epoch }
+        @failovers.add(count.to_i64) if count > 0
       end
 
       # Catches up with the manifests of others. Returns the current one.
