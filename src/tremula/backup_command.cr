@@ -62,8 +62,6 @@ module Tremula
       rules = Hash(String, Int32).new
       newest = strict = false
       examples = 20
-      config = Config.new
-      changes = Array(Proc(Config, Nil)).new
 
       parse(arguments, output) do |parser|
         parser.banner = "Usage: tremula restore --from=URI --store=URI [options]"
@@ -79,21 +77,10 @@ module Tremula
           rules[prefix] = levels.to_i
         end
         parser.on("--newest-format", "Use the newest storage format, which older versions of Tremula can't read (default: that of the backup)") { newest = true }
-        parser.on("--config=FILE", "Take the options below from the configuration of the server") { |v| config = Config.load_file(v) }
-        parser.on("--object-class=SPEC", "Class or gate of the new cluster, which is asked about all that was restored (repeatable). See tremula --help") do |v|
-          changes << ->(target : Config) { target.object_classes << v; nil }
-        end
-        parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| changes << ->(target : Config) { target.methods_only << v; nil } }
-        parser.on("--drop-gate=GATE", "Leave out a gate that the backup has, given as PATTERN=NAME (repeatable)") { |v| changes << ->(target : Config) { target.dropped_gates << v; nil } }
-        parser.on("--object-instructions=N", "Instructions that a call of an object may take") { |v| changes << ->(target : Config) { target.object_instructions = v.to_i64; nil } }
         parser.on("--examples=N", "How many objects with problems are shown (default: 20)") { |v| examples = v.to_i }
         parser.on("--strict", "Exit with status #{PROBLEMS} if gates object to anything. It is restored nevertheless") { strict = true }
       end
       raise Usage.new("--examples must be from 0 to 100000, not #{examples}") unless 0 <= examples <= 100_000
-      # Whatever comes first, options are stronger than the file.
-      changes.each(&.call(config))
-      # If a component is no good, it is better to know that before anything is written.
-      classes = config.load_classes
       at, chosen = time, name
       raise Usage.new("Use either --name or --at") if at && chosen
 
@@ -101,18 +88,18 @@ module Tremula
       info = at ? backups.latest(at) : find(backups, chosen || "latest")
       Log.warn { "Backup #{info.name} lacks the slots #{info.skipped.join(", ")}, which were damaged" } unless info.skipped.empty?
       target = open(store, "--store")
-      manifest = backups.restore(info, target, slots, depth, rules.empty? ? nil : rules, newest, classes)
+      manifest = backups.restore(info, target, slots, depth, rules.empty? ? nil : rules, newest)
       output.puts "Restored #{describe(info)} into #{manifest.slot_count} slots. Start nodes with --store=#{store} to use it"
       return 0 if manifest.plugins.none?(&.checks?)
-      fine = check(target, manifest, classes, examples, output)
+      fine = check(target, manifest, examples, output)
       strict && !fine ? PROBLEMS : 0
     end
 
     # Asks the gates about everything that was restored. The last line is meant for scripts, so it always looks the same.
-    private def self.check(store : Storage::ObjectStorage, manifest : Cluster::Manifest, classes : Objects::Classes, examples : Int32, output : IO) : Bool
-      known = classes.plugins.map(&.key).to_set
-      missing = manifest.plugins.select { |plugin| plugin.checks? && plugin.component && !known.includes?(plugin.key) }
-      missing.each { |plugin| output.puts "Gate #{plugin.name} of #{plugin.pattern} wasn't given#{", so it wasn't asked" if plugin.report}. Use --object-class or --config" }
+    private def self.check(store : Storage::ObjectStorage, manifest : Cluster::Manifest, examples : Int32, output : IO) : Bool
+      classes = Storage::Backup.load_plugins(store, manifest) do |plugin, problem|
+        output.puts "Gate #{plugin.name} of #{plugin.pattern} can't be asked: #{problem}" if plugin.checks?
+      end
       result = Storage::Backup.check(store, manifest, classes, examples)
       result.problems.each do |problem|
         problem = problem.as(Hash(String, Value))
@@ -120,7 +107,7 @@ module Tremula
       end
       more = result.refused + result.failed - result.problems.size
       output.puts "  and #{more} more" if more > 0
-      complete = missing.none?(&.report)
+      complete = classes.missing.none? { |plugin| plugin.checks? && plugin.report }
       output.puts "gates checked=#{result.checked} refused=#{result.refused} failed=#{result.failed} complete=#{complete}"
       complete && result.refused == 0 && result.failed == 0
     rescue ex : Error | IO::Error | ObjectStore::Error

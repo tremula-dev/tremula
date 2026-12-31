@@ -96,6 +96,42 @@ module Tremula
       end
     end
 
+    # A change of the plugins that is being prepared. It only takes effect once all nodes have what they need for it.
+    record PluginSwitch,
+      id : String,
+      # The node that carries it out.
+      node : String,
+      # All plugins that there are after it.
+      plugins : Array(Objects::Plugin),
+      # Why nodes can't use them.
+      problems : Hash(String, String) = Hash(String, String).new do
+      def to_value : Value
+        problems = Hash(String, Value).new
+        @problems.each { |node, text| problems[node] = text }
+        [@id, @node, @plugins.map(&.to_value.as(Value)), problems] of Value
+      end
+
+      def self.from_value(value : Value) : PluginSwitch
+        id, node, plugins, problems = parts = value.as(Array(Value))
+        Storage::Format.limit!("A change of plugins in the cluster manifest", parts.size, 4)
+        texts = problems.as(Hash(String, Value)).transform_values(&.as(String))
+        new(id.as(String), node.as(String), plugins.as(Array(Value)).map { |plugin| Objects::Plugin.from_value(plugin) }, texts)
+      end
+    end
+
+    # Components and settings that a node is about to delete, by their hashes. Nobody may start to use them.
+    record PluginCleanup, node : String, blobs : Array(String) do
+      def to_value : Value
+        [@node, @blobs.map(&.as(Value))] of Value
+      end
+
+      def self.from_value(value : Value) : PluginCleanup
+        node, blobs = parts = value.as(Array(Value))
+        Storage::Format.limit!("A cleanup in the cluster manifest", parts.size, 2)
+        new(node.as(String), blobs.as(Array(Value)).map(&.as(String)))
+      end
+    end
+
     record IndexDefinition, name : String, prefix : String, field : String
 
     # The shared state of a cluster: its nodes, who holds which slot, and the settings all
@@ -123,6 +159,15 @@ module Tremula
       property format : Int32
       # What decides about objects, and what they can do. In the order in which gates are asked.
       property plugins : Array(Objects::Plugin)
+      # What was there before the current version of a plugin, at most one for each.
+      property former : Array(Objects::Plugin)
+      property pending : PluginSwitch?
+      # The digests of the plugins that each node has ready, as far as they are current or pending.
+      getter ready : Hash(String, Array(String))
+      property cleanup : PluginCleanup?
+      # The name of the only node that there has been, whose options say what the plugins are. Empty if there was none
+      # yet, and nil if they are up to commands: once there was another node, or somebody has used one.
+      property sole : String?
 
       def initialize(
         @slots : Array(Assignment),
@@ -139,12 +184,38 @@ module Tremula
         @proposer = "",
         @format : Int32 = Storage::Format::CURRENT,
         @plugins = Array(Objects::Plugin).new,
+        @former = Array(Objects::Plugin).new,
+        @pending : PluginSwitch? = nil,
+        @ready = Hash(String, Array(String)).new,
+        @cleanup : PluginCleanup? = nil,
+        @sole : String? = "",
       )
       end
 
       # The nodes that decide about the next manifest.
       def voters : Array(String)
         @nodes.each_value.reject(&.suspended).map(&.id).to_a.sort!
+      end
+
+      # Whether a node can use all of these plugins.
+      def ready?(node : String, plugins : Array(Objects::Plugin) = @plugins) : Bool
+        return true if plugins.empty?
+        ready = @ready[node]?
+        # What is part of Tremula is always there.
+        plugins.all? { |plugin| plugin.component.nil? || (ready && ready.includes?(plugin.digest)) }
+      end
+
+      # The components and settings that nobody may delete.
+      def blobs : Set(String)
+        (@plugins + @former + (@pending.try(&.plugins) || Array(Objects::Plugin).new)).flat_map(&.blobs).to_set
+      end
+
+      # Replaces the plugins. The former version of each is kept, so that it can be used again.
+      def switch(plugins : Array(Objects::Plugin)) : Nil
+        current = @plugins.to_h { |plugin| {plugin.key, plugin} }
+        before = @former.to_h { |plugin| {plugin.key, plugin} }
+        @former = plugins.compact_map { |plugin| (now = current[plugin.key]?) && now != plugin ? now : before[plugin.key]? }
+        @plugins = plugins
       end
 
       def slot_count : Int32
@@ -154,7 +225,7 @@ module Tremula
       def copy : Manifest
         Manifest.new(
           @slots.map(&.dup), @replication_factor, @default_depth, @lease_ttl_ms, @rules.dup, @secret,
-          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format, @plugins.dup
+          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format, @plugins.dup, @former.dup, @pending, @ready.dup, @cleanup, @sole
         )
       end
 
@@ -165,6 +236,7 @@ module Tremula
           slot.backed_since = @epoch unless before.term == slot.term && before.backups == slot.backups
           slot.alone_since = @epoch if slot.alone? && !(before.alone? && before.term == slot.term)
         end
+        @ready.select! { |id, _| @nodes.has_key?(id) }
       end
 
       def encode : Bytes
@@ -191,7 +263,14 @@ module Tremula
         }
         if @format >= Storage::Format::PLUGINS
           map["plugins"] = @plugins.map(&.to_value.as(Value))
-        elsif !@plugins.empty?
+          map["former_plugins"] = @former.map(&.to_value.as(Value))
+          map["pending"] = @pending.try(&.to_value)
+          ready = Hash(String, Value).new
+          @ready.each { |id, digests| ready[id] = texts(digests) }
+          map["ready"] = ready
+          map["cleanup"] = @cleanup.try(&.to_value)
+          map["sole"] = @sole
+        elsif !@plugins.empty? || @pending
           raise Storage::FormatError.new("Format #{@format} has no place for plugins")
         end
         Wire::Codec.encode_value(map)
@@ -200,7 +279,7 @@ module Tremula
       # All that this version knows. Whatever else there may be would be lost with the next change.
       FIELDS = {
         "format", "epoch", "author", "proposer", "failover_ms", "replication_factor", "default_depth", "lease_ttl_ms", "secret", "rules", "indexes",
-        "nodes", "slots", "plugins",
+        "nodes", "slots", "plugins", "former_plugins", "pending", "ready", "cleanup", "sole",
       }
       NODE_FIELDS = NodeInfo.new("", "", "", 0).to_value.as(Hash(String, Value)).keys
 
@@ -245,8 +324,18 @@ module Tremula
           failover_ms: map["failover_ms"].as(Int64),
           proposer: map["proposer"].as(String),
           format: map["format"].as(Int64).to_i32,
-          plugins: map["plugins"]?.try(&.as(Array(Value)).map { |plugin| Objects::Plugin.from_value(plugin) }) || Array(Objects::Plugin).new,
+          plugins: plugins(map["plugins"]?),
+          former: plugins(map["former_plugins"]?),
+          pending: map["pending"]?.try { |pending| PluginSwitch.from_value(pending) },
+          ready: map["ready"]?.as?(Hash(String, Value)).try(&.transform_values { |digests| strings(digests) }) || Hash(String, Array(String)).new,
+          cleanup: map["cleanup"]?.try { |cleanup| PluginCleanup.from_value(cleanup) },
+          # Format 1 doesn't say, because it has no plugins.
+          sole: map.has_key?("sole") ? map["sole"].as(String?) : "",
         )
+      end
+
+      private def self.plugins(value : Value) : Array(Objects::Plugin)
+        value.as?(Array(Value)).try(&.map { |plugin| Objects::Plugin.from_value(plugin) }) || Array(Objects::Plugin).new
       end
 
       private def self.strings(value : Value) : Array(String)

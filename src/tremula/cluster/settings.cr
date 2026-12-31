@@ -62,8 +62,13 @@ module Tremula
       property? journal_sync : Bool = false
       # What writes wait for unless they say something else.
       property write_consistency : String = "durable"
-      # What objects can do. All nodes should have the same classes.
+      # What a new cluster attaches to objects, or one that has never had another node than this. For all
+      # others, the manifest says that, and what is different here has no effect.
       property classes : Objects::Classes = Objects::Classes::NONE
+      # How many instances of each component are made in advance. Every thread can be in a call at the same time.
+      property plugin_instances : Int32 = 1
+      # How long a change of the plugins waits for nodes that aren't ready for it, before it is cancelled.
+      property switch_timeout : Time::Span = 30.seconds
 
       def initialize
       end

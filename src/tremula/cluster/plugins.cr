@@ -1,0 +1,147 @@
+require "./node"
+
+module Tremula
+  module Cluster
+    # What is attached to objects. The manifest says that, and the object store has the components and settings. Each
+    # node loads them in advance, and only then takes part in what needs them.
+    class Node
+      # What the slots use. Belongs to the manifest that is in effect.
+      getter classes : Objects::Classes
+      @plugin_store : Storage::PluginStore
+      # Everything that this node has ready, by the digests of the plugins. Never changed in place.
+      @loaded : Hash(String, Objects::Loaded)
+      # What can't be used, why not, and when to try again.
+      @unusable = Hash(String, {String, Int64}).new
+      # Held while something is loaded, so that this happens only once.
+      @loading = Sync::Mutex.new
+      # Wakes the fiber that takes care of them.
+      @plugin_news = Channel(Nil).new(1)
+
+      # A component that can't be used may only have failed because of this node, and not because of what it is.
+      RELOAD_AFTER_MS = 30_000_i64
+      # Something that is missing may be put back.
+      LOOK_AFTER_MS = 1_000_i64
+
+      private def manage_plugins : Nil
+        await(@plugin_news, @settings.poll_interval)
+        return if @closed || !@joined || @manifest.format < Storage::Format::PLUGINS
+        manifest = @manifest
+        load_plugins(manifest)
+        report_plugins
+        forget_plugins(manifest)
+      end
+
+      # Loads all that is attached, or is about to be, and isn't here yet. Raises if the object store can't be reached.
+      private def load_plugins(manifest : Manifest) : Nil
+        wanted = manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)
+        found = false
+        wanted.each do |plugin|
+          next if plugin.component.nil? || @loaded.has_key?(plugin.digest)
+          _, again_at = @unusable[plugin.digest]? || {"", 0_i64}
+          next if Cluster.clock < again_at
+          load_plugin(plugin)
+          found = true
+        rescue ex : ArgumentError | Storage::DamagedError | Storage::PluginStore::MissingError
+          Log.error { "Can't load #{plugin.name} of #{plugin.pattern}: #{ex.message}" } unless @unusable.has_key?(plugin.digest)
+          @unusable[plugin.digest] = {ex.message || "it can't be loaded", Cluster.clock + (ex.is_a?(ArgumentError) ? RELOAD_AFTER_MS : LOOK_AFTER_MS)}
+        end
+        @adopting.synchronize { arrange_plugins } if found
+      end
+
+      private def load_plugin(plugin : Objects::Plugin) : Objects::Loaded
+        digest = plugin.digest
+        @loading.synchronize do
+          @loaded[digest]? || begin
+            component = @plugin_store.get(plugin.component.not_nil!)
+            settings = plugin.settings.try { |hash| @plugin_store.get(hash) }
+            loaded = Objects::Loaded.new(plugin, component, settings, @settings.plugin_instances)
+            all = @loaded.dup
+            all[digest] = loaded
+            @loaded = all
+            @unusable.delete(digest)
+            loaded
+          end
+        end
+      end
+
+      # Has the slots use what the manifest says. Called with `@adopting`.
+      private def arrange_plugins : Nil
+        @classes = classes = Objects::Classes.arrange(@manifest.plugins, @loaded)
+        @slots.each(&.classes = classes)
+      end
+
+      # Gives back the memory of what isn't attached any more.
+      private def forget_plugins(manifest : Manifest) : Nil
+        used = (manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)).map(&.digest).to_set
+        return if @loaded.each_key.all? { |digest| used.includes?(digest) }
+        before = @loading.synchronize do
+          # Something may have been loaded for what comes next.
+          return unless @manifest.same?(manifest) && @control.manifest.same?(manifest)
+          all = @loaded
+          @loaded = all.select { |digest, _| used.includes?(digest) }
+          all
+        end
+        before.each { |digest, loaded| loaded.object_class.try(&.retire) unless used.includes?(digest) }
+        @unusable.select! { |digest, _| used.includes?(digest) }
+      end
+
+      # The plugins of a manifest that this node can use.
+      private def ready_plugins(manifest : Manifest) : Array(String)
+        wanted = manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)
+        wanted.select(&.component).map(&.digest).uniq!.select { |digest| @loaded.has_key?(digest) }
+      end
+
+      # Tells the others what is ready here, and what isn't going to be.
+      private def report_plugins : Nil
+        return unless news?(@manifest)
+        change do |draft|
+          next false unless draft.nodes.has_key?(@id) && news?(draft)
+          draft.ready[@id] = ready_plugins(draft)
+          problem = pending_problem(draft)
+          draft.pending.try { |pending| draft.pending = pending.copy_with(problems: pending.problems.merge({@id => problem})) if problem }
+          true
+        end
+      end
+
+      private def news?(manifest : Manifest) : Bool
+        known = manifest.ready[@id]? || Array(String).new
+        return true unless known == ready_plugins(manifest)
+        !!manifest.pending.try { |pending| !pending.problems.has_key?(@id) && pending_problem(manifest) }
+      end
+
+      private def pending_problem(manifest : Manifest) : String?
+        manifest.pending.try(&.plugins.each { |plugin| @unusable[plugin.digest]?.try { |problem, _| return "#{plugin.name} of #{plugin.pattern}: #{problem}" } })
+        nil
+      end
+
+      # --- The options of the server ---
+
+      # Uploads what the options say, if they matter.
+      private def offer_plugins : Nil
+        return unless @control.manifest.sole.in?("", @name)
+        @settings.classes.each_blob { |bytes| @plugin_store.put(bytes) }
+      end
+
+      # What is part of joining.
+      private def prepare_plugins(draft : Manifest) : Nil
+        return if draft.format < Storage::Format::PLUGINS
+        names = draft.nodes.each_value.map(&.name).to_set
+        draft.sole = draft.sole.in?("", @name) && names == Set{@name} ? @name : nil
+        options = @settings.classes.plugins
+        if draft.sole && !options.empty? && draft.pending.nil? && draft.plugins != options
+          # What they need was uploaded only if this was so before, too.
+          draft.switch(options)
+        end
+        draft.ready[@id] = ready_plugins(draft)
+      end
+
+      # Says so if the options of this node have no effect.
+      private def compare_plugins(manifest : Manifest) : Nil
+        ignored = @settings.classes.plugins.reject { |plugin| manifest.plugins.includes?(plugin) }
+        return if ignored.empty?
+        names = ignored.map { |plugin| "#{plugin.name} of #{plugin.pattern}" }.join(", ")
+        Log.warn { "The options of this node differ from what is attached to objects in the cluster: #{names}. The cluster decides. Use `plugin` in `tremula shell` to change it" }
+      end
+    end
+  end
+end

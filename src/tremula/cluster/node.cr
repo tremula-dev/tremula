@@ -5,6 +5,7 @@ require "../fast_clock"
 require "../process_memory"
 require "../commands/dispatcher"
 require "../storage/slot_store"
+require "../storage/plugin_store"
 require "./control"
 require "./council"
 require "./disk_log"
@@ -113,6 +114,9 @@ module Tremula
         @store = Storage::SlotStore.new(@storage)
         @peers = PeerPool.new(peer_secret || manifest.secret, tls)
         @council = Council.new(@id, @control, @lease, @peers, @lane)
+        @plugin_store = Storage::PluginStore.new(@storage)
+        @loaded = @settings.classes.loaded
+        @classes = Objects::Classes.arrange(manifest.plugins, @loaded)
         @disk = @settings.journal.try { |directory| DiskLog.new(directory, manifest.secret, @settings.journal_sync?, manifest.format, @settings.formats) }
         run = Random::Secure.hex(8)
         @write_ids = Array(WriteIds).new(manifest.slot_count) { WriteIds.new(run) }
@@ -122,8 +126,7 @@ module Tremula
           pinned = Commands::Dispatcher.new(@engine.pinned(shard.id), @broker, manage_memory: false)
           slot = Slot.new(shard, pinned, @log_budget, -> { @council.certain? })
           shard.journal = Journal.new(self, slot)
-          slot.classes = @settings.classes
-          slot.plugins = manifest.plugins
+          slot.classes = @classes
           slot.on_lost = ->(lost : LostWrites) { keep_lost(lost) }
           @disk.try { |disk| slot.record_in(disk) }
           @slots << slot
@@ -151,6 +154,7 @@ module Tremula
         spawn_loop("lease") { hold_lease }
         spawn_loop("management") { manage }
         spawn_loop("loading") { load_slots }
+        spawn_loop("plugins") { manage_plugins }
         spawn_loop("flush") { flush_regularly }
         spawn_loop("deadlines") { watch_writes }
         spawn_loop("packing") { pack_regularly }
@@ -237,11 +241,15 @@ module Tremula
 
       # Registers this run of the node.
       private def join : Nil
+        # Nodes that lack a plugin don't get any slots.
+        load_plugins(@control.refresh)
+        offer_plugins
         @lease.renew { }
         manifest = join_manifest
         @leased_since = Cluster.clock
         @joined = true
         Log.info { "Joined the cluster as #{@id}, with #{manifest.nodes.size - 1} other nodes" }
+        compare_plugins(manifest)
         adopt
       end
 
@@ -251,7 +259,7 @@ module Tremula
           # It may have changed since this node was started.
           @settings.check_format(draft.format)
           draft.nodes[@id] = info
-          draft.plugins = @settings.classes.update(draft.plugins)
+          prepare_plugins(draft)
           @settings.replication_factor.try { |factor| draft.replication_factor = factor }
           Planner.place(draft)
           true
@@ -342,9 +350,9 @@ module Tremula
         end
       end
 
-      # Whether the node is part of the cluster and has loaded all its slots.
+      # Whether the node is part of the cluster and has loaded all its slots and plugins, and the others know it.
       def ready? : Bool
-        @joined && @council.certain? && @slots.none?(&.role.loading?)
+        @joined && @council.certain? && @slots.none?(&.role.loading?) && @manifest.ready?(@id) && @classes.missing.empty?
       end
 
       # How often this node has found something in the object store to be damaged.
@@ -391,11 +399,9 @@ module Tremula
           @peers.keep_only(manifest.nodes.keys)
           @upstreams.select! { |id, _| manifest.nodes.has_key?(id) }
 
-          unless manifest.plugins == previous.plugins
-            # Before this node becomes the primary of anything because of the same manifest.
-            @slots.each(&.plugins = manifest.plugins)
-            compare_plugins(manifest.plugins)
-          end
+          # Before this node becomes the primary of anything because of the same manifest.
+          arrange_plugins unless manifest.plugins == previous.plugins
+          signal(@plugin_news)
           manifest.slots.each_with_index { |assignment, id| assign(@slots[id], assignment) }
           @engine.sync_indexes(manifest.indexes.map { |index| {index.name, index.prefix, index.field} })
           @epoch = manifest.epoch
@@ -411,16 +417,6 @@ module Tremula
           signal(@news)
           changed, @changed = @changed, Channel(Nil).new
           changed.close
-        end
-      end
-
-      # Two versions of a gate can disagree, and which one is asked depends on who the primary is.
-      private def compare_plugins(plugins : Array(Objects::Plugin)) : Nil
-        own = @settings.classes.plugins.to_h { |plugin| {plugin.key, plugin} }
-        plugins.each do |plugin|
-          mine = own[plugin.key]? || next
-          next if mine == plugin
-          Log.warn { "Another node has a different #{plugin.name} for #{plugin.pattern}: its component, settings, mode, or limits. All nodes should have the same" }
         end
       end
 
@@ -1094,6 +1090,7 @@ module Tremula
           newest = draft.nodes.each_value.min_of(&.formats.end)
           next false if newest <= draft.format
           draft.format = newest
+          draft.sole = nil if draft.nodes.each_value.any?(&.name.!=(@name))
           true
         end
         @manifest.format
@@ -1342,3 +1339,4 @@ end
 require "./routing"
 require "./recovery"
 require "./lost_writes"
+require "./plugins"

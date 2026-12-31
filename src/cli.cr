@@ -320,11 +320,10 @@ configure do
       config.peer_tls_ca = v
     end
     parser.on("--peer-secret-file=FILE", "What nodes authenticate with, instead of a secret in the object store. The first line is used, and all are accepted") { |v| config.peer_secret_file = v }
-    parser.on("--object-class=SPEC", "Component with methods, or that validates changes or decides about access: PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). All nodes need the same ones") { |v| config.object_classes << v }
-    parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
-    parser.on("--drop-gate=GATE", "Stop asking for a gate that is no longer configured, given as PATTERN=NAME (repeatable)") { |v| config.dropped_gates << v }
-    parser.on("--object-instructions=N", "Instructions that a call of an object may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
-    parser.on("--object-isolation", "Give each call a memory of its own, which is a lot slower") { config.object_isolation = true }
+    parser.on("--object-class=SPEC", "What a new cluster attaches to objects: a component with methods, or that validates changes or decides about access. PATTERN=FILE, e.g. sales.*=flash_sale.wasm, optionally followed by ,settings=FILE ,mode=report ,name=NAME (repeatable). Once there has been another node, only `plugin` in tremula shell changes it") { |v| config.object_classes << v }
+    parser.on("--methods-only=PATTERN", "The same for objects that only their methods can change (repeatable)") { |v| config.methods_only << v }
+    parser.on("--object-instructions=N", "Instructions that a call of these components may take (default: #{config.object_instructions})") { |v| config.object_instructions = v.to_i64 }
+    parser.on("--object-isolation", "Give each of these calls a memory of its own, which is a lot slower") { config.object_isolation = true }
     parser.on("--acl-file=FILE", "File with a token in each line: TOKEN:NAME:PREFIX=rwcsa,... or sha256:HASH:NAME:PREFIX=rwcsa,...") { |v| config.acl_file = v }
     parser.on("--acl=SPEC", "The same for one token (repeatable). Other users of the machine can see it, so better use a file") { |v| config.acls << v }
     parser.on("--allow-unauthenticated", "Start without tokens even if other machines can connect") { config.allow_unauthenticated = true }

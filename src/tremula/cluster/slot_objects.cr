@@ -46,7 +46,8 @@ module Tremula
         method = path.last?.as?(Pathological::KeySegment).try(&.key)
         segments = path[0...-1]
         object_class = @classes.find(segments)
-        raise ClientError.new("NOCLASS", "There is no class for #{Paths.join(segments)} on this node") unless object_class && method
+        check_class(segments) unless object_class
+        raise ClientError.new("NOCLASS", "There is no class for #{Paths.join(segments)}") unless object_class && method
         raise ClientError.new("NOMETHOD", "The class of #{Paths.join(segments)} has no methods") unless object_class.methods?
         unless @dispatcher.engine.router.route(segments).slot == @id
           raise InvalidPathError.new("#{Paths.join(segments)} is above the ownership roots")
@@ -70,6 +71,12 @@ module Tremula
         result
       rescue ex : ClientError
         ex
+      end
+
+      # Raises if there should be a class for an object, but this node doesn't have it.
+      private def check_class(object : Shard::Path) : Nil
+        plugin = @classes.missing.find { |missing| missing.behaves? && Objects::Pattern.new(missing.pattern).matches?(object) } || return
+        raise ClientError.new("NOGATE", "Class #{plugin.name} of #{plugin.pattern} is missing on this node, so its methods can't be called")
       end
 
       # Runs something of a class and records it. The block returns the answer, or a refusal, which undoes
@@ -136,10 +143,10 @@ module Tremula
         end
       end
 
-      # Makes sure that all copies know which nodes need a class before anything is swept.
+      # Makes sure that all copies know which nodes need a class before anything is swept, and which don't any more.
       private def guard_objects : Nil
-        missing = unguarded || return
-        patterns = @guard.patterns + missing.map(&.pattern)
+        return if guarded?
+        patterns = @classes.expiring
         version = @shard.version
         @shard.record(@shard.clock) { }
         log_write(Wire::Request.new(Objects::GUARD, value: patterns.map(&.text.as(Value))), version)
@@ -147,8 +154,14 @@ module Tremula
       end
 
       private def guard=(patterns : Array(Objects::Pattern)) : Nil
-        @guard = Guard.new(patterns)
-        @shard.guard = patterns.empty? ? nil : @guard
+        @guard = guard = Guard.new(patterns)
+        @shard.guard = patterns.empty? ? nil : guard
+        # What waits for a class that is gone expires like everything else.
+        @overdue.reject! do |_, overdue|
+          next false if overdue.paths.any? { |path| guard.object_size(path) }
+          overdue.paths.each { |path| @shard.remind(path) }
+          true
+        end
       end
 
       # From the log, or from a dump.
@@ -223,13 +236,13 @@ module Tremula
       # Whether there is something expired that has to be looked at before the next write.
       private def expiry_first?(now : Time) : Bool
         return false if @guard.patterns.empty? && @classes.expiring.empty?
-        !@overdue.empty? || @shard.due?(Math.max(now, @shard.clock)) || !unguarded.nil?
+        !@overdue.empty? || @shard.due?(Math.max(now, @shard.clock)) || !guarded?
       end
 
-      # The classes that the copies don't know about yet.
-      private def unguarded : Array(Objects::ObjectClass)?
-        return if @classes.expiring.all? { |object_class| @guard.patterns.includes?(object_class.pattern) }
-        @classes.expiring.reject { |object_class| @guard.patterns.includes?(object_class.pattern) }
+      # Whether the copies know which objects have a class that has to know what expires.
+      private def guarded? : Bool
+        patterns, wanted = @guard.patterns, @classes.expiring
+        patterns.size == wanted.size && wanted.all? { |pattern| patterns.includes?(pattern) }
       end
 
       # Whether the sweep has something to do that isn't in the shard's own list.

@@ -4,10 +4,9 @@ module Tremula
   module Cluster
     # What the rest of the server asks gates.
     class Node
-      # Those of this node, and those that its slots miss.
+      # Those that are attached, even if this node lacks them.
       def gates : Array(Objects::Gate)
-        missing = @slots.flat_map(&.gates.select(Objects::MissingGate)).uniq!(&.key).map(&.as(Objects::Gate))
-        @settings.classes.gates + missing
+        @classes.gates
       end
 
       # Whether any gate wants to know about reads.

@@ -20,17 +20,17 @@ private def order(total : Int64 = 20_i64) : Tremula::Value
 end
 
 # Runs a node until the block returns.
-private def with_node(storage : ObjectStorage, classes : Objects::Classes = Objects::Classes::NONE, &)
+private def with_node(storage : ObjectStorage, classes : Objects::Classes = Objects::Classes::NONE, ready : Bool = true, &)
   settings = Tremula::Cluster::Settings.new
   settings.slots = 16
   settings.poll_interval = 50.milliseconds
   settings.write_consistency = "eventual"
   settings.depth_rules = {"orders" => 2, "sales" => 2}
   settings.classes = classes
-  server = Tremula::Server.new(port: 0, storage: storage, settings: settings, workers: 2)
+  server = Tremula::Server.new(port: 0, node_name: "n", storage: storage, settings: settings, workers: 2)
   spawn server.start
   begin
-    eventually { server.cluster.not_nil!.ready? }
+    eventually { ready ? server.cluster.not_nil!.ready? : !server.port.nil? }
     client = Tremula::Client.new("127.0.0.1", server.port.not_nil!)
     yield client
     client.close
@@ -39,15 +39,18 @@ private def with_node(storage : ObjectStorage, classes : Objects::Classes = Obje
   end
 end
 
-# A directory with a backup that has 40 orders of which 5 are wrong.
-private def with_backup(gates : Objects::Classes = Objects::Classes::NONE, & : String, Proc(Array(String), {Int32, String}) ->) : Nil
+# A directory with a backup that has 40 orders, of which 5 are wrong unless there were `gates` from the start.
+# `later` are attached after that.
+private def with_backup(gates : Objects::Classes = Objects::Classes::NONE, later : Objects::Classes? = nil, & : String, Proc(Array(String), {Int32, String}) ->) : Nil
   directory = File.tempname("tremula", "restore")
   Dir.mkdir(directory)
   begin
     with_node(ObjectStorage.open("file://#{directory}/store"), gates) do |client|
       40.times { |i| client.set("orders.o#{i}", order(gates.empty? && i % 8 == 0 ? 21_i64 : 20_i64)) }
       client.set("others.o1", 1_i64)
+      client.cluster_upgrade if later
     end
+    later.try { |classes| with_node(ObjectStorage.open("file://#{directory}/store"), classes) { } }
     Command.run("backup", ["--store=file://#{directory}/store", "--to=file://#{directory}/backups"], IO::Memory.new).should eq 0
     number = 0
     restore = ->(more : Array(String)) do
@@ -64,16 +67,16 @@ end
 
 describe "Restoring a backup with gates" do
   it "always restores everything, and tells what gates would have refused" do
-    with_backup do |directory, restore|
-      status, output = restore.call(["--object-class=#{ORDER}"])
+    with_backup(later: classes(ORDER)) do |directory, restore|
+      status, output = restore.call(Array(String).new)
       status.should eq 0
       output.should contain "into 16 slots"
       output.lines.count(&.matches?(/^  orders\.o\d+: REFUSED .*total.*\(gate order\)$/)).should eq 5
       output.lines.last.should eq "gates checked=40 refused=5 failed=0 complete=true"
       Tremula::Cluster::Control.latest(ObjectStorage.open("file://#{directory}/new1")).not_nil!.format.should eq 2
 
-      # The same as from the cluster itself.
-      with_node(ObjectStorage.open("file://#{directory}/new1"), classes(ORDER)) do |client|
+      # The same as from the cluster itself. Its nodes need no options for that.
+      with_node(ObjectStorage.open("file://#{directory}/new1")) do |client|
         40.times { |i| client.get("orders.o#{i}").should eq order(i % 8 == 0 ? 21_i64 : 20_i64) }
         client.get("others.o1").should eq 1
         found = client.call("gate.check").as(Hash(String, Tremula::Value))
@@ -82,16 +85,12 @@ describe "Restoring a backup with gates" do
       end
 
       # For scripts, with only a few of them, and into other slots.
-      status, output = restore.call(["--object-class=#{ORDER}", "--strict", "--examples=2", "--slots=7"])
+      status, output = restore.call(["--strict", "--examples=2", "--slots=7"])
       status.should eq Command::PROBLEMS
       output.lines.size.should eq 5
       output.lines[-2].should eq "  and 3 more"
       output.lines[-1].should eq "gates checked=40 refused=5 failed=0 complete=true"
       with_node(ObjectStorage.open("file://#{directory}/new2")) { |client| client.get("orders.o8.total").should eq 21 }
-
-      # It can also only be tried.
-      status, output = restore.call(["--object-class=#{ORDER},mode=report", "--strict"])
-      {status, output.lines[-1]}.should eq({Command::PROBLEMS, "gates checked=40 refused=5 failed=0 complete=true"})
     end
   end
 
@@ -104,42 +103,39 @@ describe "Restoring a backup with gates" do
     end
   end
 
-  it "knows which gates there were" do
+  it "notices if a component is missing or damaged" do
     with_backup(classes(ORDER)) do |directory, restore|
-      # They are the same, and everything is fine.
-      status, output = restore.call(["--object-class=#{ORDER}", "--strict"])
+      status, output = restore.call(["--strict"])
       {status, output.lines[-1]}.should eq({0, "gates checked=40 refused=0 failed=0 complete=true"})
 
-      # Nobody has said what they are.
+      File.write(Dir.glob("#{directory}/backups/backup/*/plugins/*").first, "something else")
+      expect_raises(Tremula::Storage::DamagedError) { Command.run("backup", ["--to=file://#{directory}/backups", "--verify=latest"], IO::Memory.new) }
       status, output = restore.call(["--strict", "--examples=1"])
       status.should eq Command::PROBLEMS
-      output.should contain "Gate order of orders.* wasn't given"
+      output.should match /Gate order of orders\.\* can't be asked: .*no component/
       output.should contain "NOGATE"
       output.lines[-1].should eq "gates checked=40 refused=0 failed=40 complete=true"
-      # So nobody can change them without it.
-      with_node(ObjectStorage.open("file://#{directory}/new2")) do |client|
-        client.get("orders.o1").should eq order
+      # So nobody can change them without it. This is the only node, so it has the data nevertheless.
+      storage = ObjectStorage.open("file://#{directory}/new2")
+      with_node(storage, ready: false) do |client|
+        eventually { (client.get("orders.o1") rescue nil) == order }
         expect_raises(Tremula::ClientError, "NOGATE") { client.set("orders.o1.note", "x") }
       end
+      # It is enough to put it back.
+      Tremula::Storage::PluginStore.new(storage).put(File.read(ORDER.partition('=')[2]).to_slice)
+      with_node(storage) { |client| client.set("orders.o1.note", "x") }
 
-      status, output = restore.call(["--strict", "--drop-gate=orders.*=order"])
-      {status, output.lines.size}.should eq({0, 1})
-      with_node(ObjectStorage.open("file://#{directory}/new3")) { |client| client.set("orders.o1.total", 1_i64) }
-    end
-  end
-
-  it "takes gates from the configuration of the server, and writes nothing if they are no good" do
-    with_backup do |directory, restore|
-      File.write("#{directory}/server.yml", "port: 7000\nobject_classes: [\"#{ORDER}\"]\n")
-      restore.call(["--config=#{directory}/server.yml"])[1].lines[-1].should eq "gates checked=40 refused=5 failed=0 complete=true"
-      expect_raises(ArgumentError) { restore.call(["--object-class=orders.*=#{directory}/missing.wasm"]) }
-      Dir.exists?("#{directory}/new2").should be_false
+      # A backup isn't made without it, unless somebody wants that.
+      File.delete(Dir.glob("#{directory}/store/plugins/*").first)
+      again = ["--store=file://#{directory}/store", "--to=file://#{directory}/backups", "--name=again"]
+      expect_raises(Tremula::Storage::DamagedError, "plugin") { Command.run("backup", again.dup, IO::Memory.new) }
+      Command.run("backup", again + ["--skip-damaged"], IO::Memory.new).should eq 0
     end
   end
 
   it "tells about objects that no gate can see all of" do
-    with_backup do |_, restore|
-      status, output = restore.call(["--object-class=#{ORDER}", "--strict", "--shard-depth=orders=3", "--examples=1"])
+    with_backup(classes(ORDER)) do |_, restore|
+      status, output = restore.call(["--strict", "--shard-depth=orders=3", "--examples=1"])
       status.should eq Command::PROBLEMS
       output.should contain "above the ownership roots"
       output.lines[-1].should match /^gates checked=\d+ refused=0 failed=\d+ complete=true$/
@@ -158,8 +154,8 @@ describe "Restoring a backup with gates" do
     sleep 400.milliseconds
     {nil, 5}.each do |slots|
       into = ObjectStorage.new(ObjectStore::MemoryObjectStore.new)
-      Backup.new(target).restore(info, into, slots, classes: classes(SALE)).format.should eq 2
-      with_node(into, classes(SALE)) do |client|
+      Backup.new(target).restore(info, into, slots).format.should eq 2
+      with_node(into) do |client|
         eventually { client.get("sales.s1.stock") == 10 }
       end
     end
