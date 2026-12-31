@@ -47,16 +47,6 @@ shards:
   awsm-wat:
     git: https://github.com/awsm-cr/awsm-wat.git
     version: 0.1.0
-    path: ../../algo/bloom-filter
-    version: 1.1.0
-    path: ../../concurrent-tls
-    version: 1.0.0
-    path: ../../crystable
-    version: 1.0.0
-    path: ../../algo/hdr-histogram
-    version: 1.0.0
-    path: ../../algo/hyperloglog
-    version: 1.1.0
 
   bloom-filter:
     git: https://github.com/algo-cr/bloom-filter.git
@@ -121,8 +111,6 @@ shards:
   vsock:
     git: https://github.com/virtual-io-cr/vsock.git
     version: 1.1.1
-    path: ../../algo/xxhash
-    version: 1.0.0
 
   xxhash:
     git: https://github.com/algo-cr/xxhash.git
