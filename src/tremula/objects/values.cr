@@ -1,6 +1,7 @@
 require "awsm-component-runtime"
 require "tremula/wire/codec"
 require "../node"
+require "../storage/node_codec"
 
 module Tremula
   module Objects
@@ -21,12 +22,21 @@ module Tremula
         Cbor
       end
 
-      # Writes the content of a node as a `value`.
-      def write(place : Place, node : Node, now : Time) : Nil
+      # Writes the content of a node as a `value`. The buffer is for what takes more than a number or text.
+      def write(place : Place, node : Node, now : Time, buffer : IO::Memory) : Nil
         case content = node.value
         when Int64, Float64, Bool, Time then write(place, content)
-        when SlabHandle                 then write(place, content.to_value.as(String | ::Bytes))
-        else                                 write(place, node.to_value(now))
+        when SlabHandle
+          bytes = content.to_bytes_view
+          text = content.is_string?
+          raise ClientError.new("BADREQUEST", "Text must be valid UTF-8") if text && !Unicode.valid?(bytes)
+          place.write_case((text ? Case::Text : Case::Bytes).value, bytes)
+        when MapData, ListData
+          buffer.clear
+          Storage::NodeCodec.encode_value_of(node, now, buffer)
+          place.write_case(Case::Cbor.value, buffer.to_slice)
+        else
+          write(place, node.to_value(now))
         end
       end
 

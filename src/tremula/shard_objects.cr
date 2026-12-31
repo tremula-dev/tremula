@@ -100,6 +100,19 @@ module Tremula
       yield live_node(segments, now)
     end
 
+    # The same for something in an object, or for the object if there is no path. Classes and gates ask for a lot, so
+    # this makes no garbage.
+    def inspect_within(object : Path, path : DottedPath?, now : Time, & : Node? -> T) : T forall T
+      node = live_node(object, now)
+      path.try do |keys|
+        keys.size.times do |i|
+          node = node.try(&.map?).try(&.get_bytes?(keys.segment_bytes(i)))
+          node = nil if node.try(&.expired?(now))
+        end
+      end
+      yield node
+    end
+
     # Whether something is there, and when it expires, by itself or with what it is in.
     def expiry_within(segments : Path, now : Time) : {Bool, Time?}
       node = @root

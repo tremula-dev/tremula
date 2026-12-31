@@ -42,12 +42,14 @@ module Tremula
       @mutex = Sync::Mutex.new
 
       # Raises if this isn't a class.
-      def initialize(@pattern : Pattern, component : Bytes, @limits : Limits = Limits.new, name : String? = nil, @settings : Bytes? = nil)
+      def initialize(@pattern : Pattern, component : Bytes, @limits : Limits = Limits.new, name : String? = nil, @settings : Bytes? = nil, ready : Int32 = 1)
         @component_hash = Digest::SHA256.hexdigest(component)
         @settings_hash = @settings.try { |bytes| Digest::SHA256.hexdigest(bytes) }
         @digest = Digest::SHA256.hexdigest(&.update(component).update(@settings || Bytes.empty))[0, 12]
         @name = name || @digest
         @component = Awsm::Component.load(component)
+        # Otherwise the first calls would wait for that, and everybody else who uses their slots, too.
+        @component.precompile(metered: true)
         first = Instance.new(@component, @limits, @settings)
         @methods = first.methods?
         @expires = first.expires?
@@ -55,6 +57,13 @@ module Tremula
         @authorizes = first.authorizes?
         raise Failure.new("it has none of the interfaces that Tremula calls") unless behaves? || gate?
         give_back(first)
+        # Every thread can be in a call at the same time.
+        (Math.min(ready, MAX_IDLE) - 1).times { give_back(Instance.new(@component, @limits, @settings)) } unless @limits.isolated
+      end
+
+      # How many instances are ready to be called.
+      def idle : Int32
+        @mutex.synchronize { @idle.size }
       end
 
       # Whether its objects do something, which only one class can decide.
@@ -164,7 +173,7 @@ module Tremula
 
       # Adds a class from `PATTERN=FILE`, which can be followed by `,settings=FILE`, `,mode=report`, and
       # `,name=NAME`.
-      def add(spec : String, limits : Limits) : Nil
+      def add(spec : String, limits : Limits, ready : Int32 = 1) : Nil
         pattern, file, options = Classes.parse(spec)
         settings = options["settings"]?.try { |path| Classes.read(path) }
         name = options["name"]? || File.basename(file, File.extname(file))
@@ -173,7 +182,7 @@ module Tremula
                  when "report"  then true
                  else                raise ArgumentError.new("The mode of #{name} must be enforce or report, not #{mode}")
                  end
-        add(ObjectClass.new(Pattern.new(pattern), Classes.read(file), limits, name, settings), report)
+        add(ObjectClass.new(Pattern.new(pattern), Classes.read(file), limits, name, settings, ready), report)
       rescue ex : Awsm::Error::Base | Failure
         raise ArgumentError.new("Can't use #{name} for #{pattern}: #{ex.message}")
       end

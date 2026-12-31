@@ -32,6 +32,27 @@ module Tremula
         [tag.as(Value), node.version.to_i64, node.expires_at, node.idle_ttl_ms, payload.as(Value)] of Value
       end
 
+      # Writes what `Wire::Codec.encode_value(node.to_value(now), io)` would, without copying it first.
+      def self.encode_value_of(node : Node, now : Time, io : IO) : Nil
+        return Wire::Codec.encode_value(nil, io) if node.expired?(now)
+        case content = node.value
+        when MapData
+          count = 0
+          content.each { |_, child| count += 1 unless child.expired?(now) }
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_MAP, count.to_u64)
+          content.each do |key, child|
+            next if child.expired?(now)
+            Wire::Codec.write_text(io, key)
+            encode_value_of(child, now, io)
+          end
+        when ListData
+          Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, content.size.to_u64)
+          content.each { |child| encode_value_of(child, now, io) }
+        when SlabHandle then Wire::Codec.encode_slab_handle(content, io)
+        else                 Wire::Codec.encode_value(node.to_value(now), io)
+        end
+      end
+
       # Streams `[tag, version, expires_at, idle_ttl_ms, payload]` directly to CBOR
       # without building an intermediate `Value` tree or copying `SlabHandle`s to heap.
       def self.encode_cbor(node : Node, io : IO) : Nil

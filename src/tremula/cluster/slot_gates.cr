@@ -50,6 +50,8 @@ module Tremula
       @accepted = Hash({Objects::Gate, Shard::Path}, UInt64).new
       # What gates have just accepted, but isn't final yet.
       @accepting = Array({Objects::Gate, Shard::Path}).new
+      # What the current write has to announce. Used again for the next.
+      @events = Array(Proc(Nil)).new
 
       def classes=(@classes : Objects::Classes) : Objects::Classes
         synchronize { arrange_gates }
@@ -182,6 +184,9 @@ module Tremula
       # --- Writes ---
 
       private def apply_gated(request : Wire::Request, now : Time, id : WriteId?, announce : Bool) : Commands::Response
+        if segments = within_object?(request)
+          return apply_within_object(request, segments, now, id, announce)
+        end
         gates, places = @gates, places(request)
         version = @shard.version
         events = Array(Proc(Nil)).new
@@ -203,13 +208,86 @@ module Tremula
           places.each { |place| @dispatcher.engine.maintain_indexes_for(name_of(place), now) if place.writes } unless @dispatcher.engine.indexes.empty?
           return response
         end
-        if @shard.dirty?
-          note_accepted(now)
-          log_write(request, version, id)
-          @history.add(id, @log.last_seq, response.as(Value), @shard.clock) if id
-        end
+        record_gated(request, response, version, id, now)
         announce_gated(places, events)
         response
+      end
+
+      private def record_gated(request : Wire::Request, response : Commands::Response, version : UInt64, id : WriteId?, now : Time) : Nil
+        return unless @shard.dirty?
+        note_accepted(now)
+        log_write(request, version, id)
+        @history.add(id, @log.last_seq, response.as(Value), @shard.clock) if id
+      end
+
+      # The path of a write if all gates that it is about see it as a single one, to an object or to something in it.
+      # Nearly all writes are like that, so they get a way that takes less.
+      private def within_object?(request : Wire::Request) : Shard::Path?
+        return if request.op.in?("batch", "merge", Objects::APPLY) || !Commands::Schema::WRITES.includes?(request.op) || request.opts.try(&.has_key?("sources"))
+        segments = request.resolved_segments || segments_of(request.path)
+        return unless segments.all?(Pathological::KeySegment)
+        segments unless @gates.any? { |gate| segments.size < gate.pattern.size && gate.pattern.related?(segments) }
+      end
+
+      # The same as `apply_gated` for such a write. Garbage is what costs most here, because all threads wait while it is
+      # collected.
+      private def apply_within_object(request : Wire::Request, segments : Shard::Path, now : Time, id : WriteId?, announce : Bool) : Commands::Response
+        gates, caller, place = @gates, request.caller, Place.new(segments, request.op, true)
+        version = @shard.version
+        events = @events.clear
+        response : Commands::Response = nil
+        # Gates for the same objects share these.
+        object, path = segments, ""
+        @accepting.clear
+        @shard.record(now) do |time|
+          effort = Effort.new
+          @shard.attempt do
+            if @watchful && caller.outside?
+              gates.each do |gate|
+                next unless gate.authorizes? && gate.pattern.matches?(segments)
+                object, path = part_of(segments, gate.pattern.size, object, path)
+                admit(gate, object, place, path, caller, time, effort)
+              end
+            end
+            response = @dispatcher.execute(request, replaying: !announce, now: time, events: events)
+            next false if response.is_a?(ClientError)
+            # Reading a node restarts its idle expiry, too.
+            next true if !@shard.dirty? || request.op == "touch"
+            gates.each do |gate|
+              next unless gate.checks? && gate.pattern.matches?(segments)
+              object, path = part_of(segments, gate.pattern.size, object, path)
+              judge_object(gate, object, request.op, [path], caller, time, effort) if changed?(object, time)
+            end
+            true
+          end
+        rescue ex : ClientError
+          response = ex
+        end
+        if response.is_a?(ClientError)
+          @dispatcher.engine.maintain_indexes_for(name_of(place), now) unless @dispatcher.engine.indexes.empty?
+          return response
+        end
+        record_gated(request, response, version, id, now)
+        announce_gated([place], events) unless events.empty?
+        response
+      end
+
+      # The object that the first `size` segments lead to, and the path from there. `object` and `path` are
+      # those of another gate, or all of the segments.
+      private def part_of(segments : Shard::Path, size : Int32, object : Shard::Path, path : String) : {Shard::Path, String}
+        return {segments, ""} if size == segments.size
+        return {object, path} if size == object.size
+        last = segments.last.as(Pathological::KeySegment).key
+        {segments[0, size], size + 1 == segments.size && plain?(last) ? last : within(segments, size)}
+      end
+
+      # Whether the current attempt has changed, created or removed an object.
+      private def changed?(object : Shard::Path, now : Time) : Bool
+        if version = @shard.version_within(object, now)
+          version > @shard.version_before
+        else
+          @shard.as_before { !@shard.version_within(object, now).nil? }
+        end
       end
 
       private def announce_gated(places : Array(Place), events : Array(Proc(Nil))) : Nil
@@ -320,15 +398,20 @@ module Tremula
           end
           next unless gate.checks?
           changed.each do |object, paths|
-            raise ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
-            change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, paths.uniq!)
-            fine = ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) do |invocation|
-              invocation.accepted = accepted?(gate, object, now) if gate.remembers?
-              gate.check(invocation, change).tap { gate.remembers = true if invocation.wants_accepted? }
-            end
-            @accepting << {gate, object} if fine && gate.remembers?
+            judge_object(gate, object, operation, paths.uniq!, caller, now, effort, enforce)
           end
         end
+      end
+
+      # Raises if a gate refuses what the current attempt has made of an object.
+      private def judge_object(gate : Objects::Gate, object : Shard::Path, operation : String, paths : Array(String), caller : Wire::Request::Caller, now : Time, effort : Effort, enforce : Bool = true) : Nil
+        raise ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
+        change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, paths)
+        fine = ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) do |invocation|
+          invocation.accepted = accepted?(gate, object, now) if gate.remembers?
+          gate.check(invocation, change).tap { gate.remembers = true if invocation.wants_accepted? }
+        end
+        @accepting << {gate, object} if fine && gate.remembers?
       end
 
       # Whether a gate has accepted an object as it was before the current attempt.
@@ -373,8 +456,7 @@ module Tremula
           next if !place.writes || place.op == "touch"
           if pattern.matches?(place.segments)
             object = place.segments[0, pattern.size]
-            version = @shard.version_within(object, now)
-            next if version ? version <= before : @shard.as_before { @shard.version_within(object, now) }.nil?
+            next unless changed?(object, now)
             (result[object] ||= Array(String).new) << within(place.segments, pattern.size)
           elsif place.segments.size < pattern.size && pattern.related?(place.segments)
             expiry = @shard.expiry_within(place.segments, now)
@@ -500,7 +582,7 @@ module Tremula
       # What came of checking objects. `last` is where to go on, if there are more.
       # Whether other slots have parts of the object, too.
       private def above_roots?(object : Shard::Path) : Bool
-        @dispatcher.engine.router.route(object).slot != @id
+        @dispatcher.engine.router.route(object, need_owner_key: false).slot != @id
       end
 
       private def above_roots(object : Shard::Path) : String

@@ -17,7 +17,12 @@ module Tremula
       MAX_CHANGE_BYTES = 4 * 1024 * 1024
       MAX_CHANGES      = 10_000
 
-      getter changes = Array(Change).new
+      # Gates have none.
+      getter changes : Array(Change) { Array(Change).new }
+      # After so many calls of host functions, it is time to look at the clock.
+      CLOCK_INTERVAL = 8
+      @steps = 0
+
       getter now : Time
       # The name of the token of whoever asked for it.
       getter caller : String?
@@ -52,23 +57,28 @@ module Tremula
         @accepted == true
       end
 
+      # Something to put values into on their way to the guest, which can be used again and again.
+      setter buffer : IO::Memory = IO::Memory.new(0)
+
       def check_time : Nil
+        # Looking at the clock takes as long as looking something up.
+        return unless (@steps &+= 1) % CLOCK_INTERVAL == 0
         raise LimitError.new("the call takes too long") if Time.instant > @deadline
       end
 
-      def get(path : String, result : Result) : Nil
-        @shard.inspect_within(resolve(path), @now) do |node|
+      def get(path : DottedPath?, result : Result) : Nil
+        @shard.inspect_within(@object, path, @now) do |node|
           result.write_case(0)
-          node ? Values.write(result.payload, node, @now) : Values.write(result.payload, nil)
+          node ? Values.write(result.payload, node, @now, @buffer) : Values.write(result.payload, nil)
         end
       end
 
-      def exists(path : String, result : Result) : Nil
-        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, !node.nil?) }
+      def exists(path : DottedPath?, result : Result) : Nil
+        @shard.inspect_within(@object, path, @now) { |node| result.write_case(0, !node.nil?) }
       end
 
-      def children(path : String, result : Result) : Nil
-        @shard.inspect_within(resolve(path), @now) do |node|
+      def children(path : DottedPath?, result : Result) : Nil
+        @shard.inspect_within(@object, path, @now) do |node|
           result.write_case(0)
           next unless children = node.try(&.map?)
           names = result.payload
@@ -84,16 +94,16 @@ module Tremula
         end
       end
 
-      def kind(path : String, result : Result) : Nil
-        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, node ? node.type_name : "none") }
+      def kind(path : DottedPath?, result : Result) : Nil
+        @shard.inspect_within(@object, path, @now) { |node| result.write_case(0, node ? node.type_name : "none") }
       end
 
-      def size(path : String, result : Result) : Nil
-        @shard.inspect_within(resolve(path), @now) { |node| result.write_case(0, node ? node.size(@now).to_u64 : 0_u64) }
+      def size(path : DottedPath?, result : Result) : Nil
+        @shard.inspect_within(@object, path, @now) { |node| result.write_case(0, node ? node.size(@now).to_u64 : 0_u64) }
       end
 
-      def ttl(path : String, result : Result) : Nil
-        there, expires_at = @shard.expiry_within(resolve(path), @now)
+      def ttl(path : DottedPath?, result : Result) : Nil
+        there, expires_at = @shard.expiry_within(path ? @object + path.to_segments : @object, @now)
         ms = !there ? -2_i64 : expires_at ? milliseconds_until(expires_at) : -1_i64
         result.write_case(0, ms)
       end
@@ -102,9 +112,9 @@ module Tremula
         (time - @now).total_milliseconds.ceil.to_i64
       end
 
-      def details(path : String, result : Result) : Nil
+      def details(path : DottedPath?, result : Result) : Nil
         found = Array({Array(String), Node}).new
-        @shard.inspect_within(resolve(path), @now) { |node| find_details(node, Array(String).new, found) if node }
+        @shard.inspect_within(@object, path, @now) { |node| find_details(node, Array(String).new, found) if node }
         result.write_case(0)
         list = result.payload
         list.allocate(found.size)
@@ -200,10 +210,10 @@ module Tremula
 
       private def note(change : Change) : Nil
         @bytes += 32 + change.path.bytesize + ValueHelpers.estimate_bytes(change.value).to_i32
-        if @bytes > MAX_CHANGE_BYTES || @changes.size >= MAX_CHANGES
+        if @bytes > MAX_CHANGE_BYTES || changes.size >= MAX_CHANGES
           raise LimitError.new("the call changes more than #{MAX_CHANGES} things or #{MAX_CHANGE_BYTES} bytes")
         end
-        @changes << change
+        changes << change
       end
     end
   end

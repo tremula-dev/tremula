@@ -927,3 +927,42 @@ describe "Gates" do
     end
   end
 end
+
+describe "What gates cost" do
+  it "is little garbage for a write to one object" do
+    copy = SlotCopy.new(keeper("accept")).lead
+    copy.write("set", "orders.a", value_of({"note" => "x", "total" => 1}))
+    request = Request.new("set", "orders.a.note", "abc")
+    100.times { copy.send(request) }
+    before = GC.stats.total_bytes
+    1000.times { copy.send(request) }
+    # All threads wait while garbage is collected, so this matters more than it seems to.
+    ((GC.stats.total_bytes - before) // 1000).should be < 2000
+  end
+
+  it "doesn't include making instances, which are ready before" do
+    object_class = Objects::ObjectClass.new(Objects::Pattern.new("orders.*"), GATEKEEPER, LIMITS, "accept", "accept".to_slice, ready: 3)
+    object_class.idle.should eq 3
+    copy = SlotCopy.new(Objects::Classes.new.tap(&.add(object_class))).lead
+    10.times { |i| copy.write("set", "orders.a", i.to_i64) }
+    object_class.idle.should eq 3
+  end
+end
+
+describe Tremula::Storage::NodeCodec do
+  it "encodes what is there as if it were copied before" do
+    copy = SlotCopy.new(Objects::Classes.new).lead
+    fill(copy, "all")
+    copy.write("set", "all.soon", "over", {ttl_ms: 10_i64})
+    copy.write("set", "all.deep", value_of({"list" => [[1, "é"], {"b" => 1.5}], "none" => {} of String => Int32}))
+    {copy.now, copy.now + 1.second, copy.now + 100.days}.each do |now|
+      path = Tremula::Shard::Path.new << Pathological::KeySegment.new("all")
+      copy.slot.shard.inspect_within(path, now) do |node|
+        node = node.not_nil!
+        io = IO::Memory.new
+        Tremula::Storage::NodeCodec.encode_value_of(node, now, io)
+        io.to_slice.should eq Tremula::Wire::Codec.encode_value(node.to_value(now))
+      end
+    end
+  end
+end

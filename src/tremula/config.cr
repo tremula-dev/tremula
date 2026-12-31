@@ -154,7 +154,7 @@ module Tremula
       classes = Objects::Classes.new
       # Gates are asked in this order, the fastest first.
       methods_only.each { |pattern| classes.only_methods(Objects::Pattern.new(pattern)) }
-      object_classes.each { |spec| classes.add(spec, limits) }
+      object_classes.each { |spec| classes.add(spec, limits, workers) }
       dropped_gates.each { |spec| classes.drop(spec) }
       classes
     end
