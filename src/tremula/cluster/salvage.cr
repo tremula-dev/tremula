@@ -48,6 +48,14 @@ module Tremula
         current
       end
 
+      # The last write that both the slot and a copy have that went on with `seq` in `term`, which the slot lacks. The
+      # numbers after that are for different writes.
+      def common(term : Int64, seq : Int64, last_seq : Int64) : Int64
+        index = @eras.rindex { |era| era.term <= term }
+        last = index ? last_of(index, last_seq) : @eras.first?.try(&.base) || 0_i64
+        Math.min(seq - 1, last)
+      end
+
       private def last_of(index : Int32, last_seq : Int64) : Int64
         @eras[index + 1]?.try(&.base) || last_seq
       end
@@ -88,6 +96,38 @@ module Tremula
       end
     end
 
+    # Paths, to find out whether something in an object is among them, or something that the object is in.
+    class PathSet
+      @paths = Set(String).new
+      @above = Set(String).new
+
+      def <<(path : String) : self
+        return self unless @paths.add?(path)
+        each_above(path) { |above| @above << above }
+        self
+      end
+
+      def related?(object : String) : Bool
+        return false if @paths.empty?
+        return true if @paths.includes?(object) || @above.includes?(object) || @paths.includes?(".")
+        each_above(object) { |above| return true if @paths.includes?(above) }
+        false
+      end
+
+      def clear : Nil
+        @paths.clear
+        @above.clear
+      end
+
+      private def each_above(path : String, & : String ->) : Nil
+        index = path.size
+        while index = path.rindex('.', index - 1)
+          break if index == 0
+          yield path[0, index]
+        end
+      end
+    end
+
     # Decides what is left to do of writes that a slot has gone on without.
     #
     # They were confirmed, so they count, but so does what has happened since. Writes that add
@@ -109,9 +149,10 @@ module Tremula
 
       # `since` is the version of the shard that the lost writes were based on. `replaced` tells
       # whether something that isn't there was removed since then. `own` tells whether a version
-      # comes from other lost writes. `broken` gets the objects of which a call was left out, because all
-      # later ones have to be left out, too.
-      def initialize(@shard : Shard, @dispatcher : Commands::Dispatcher, @since : UInt64, @own : UInt64 -> Bool, @replaced : Shard::Path -> Bool, @broken : Set(String) = Set(String).new)
+      # comes from other lost writes. `broken` gets the paths of what was left out although later calls may have
+      # seen it, because those have to be left out, too. `touched` tells whether anything has changed an
+      # object that these writes haven't seen.
+      def initialize(@shard : Shard, @dispatcher : Commands::Dispatcher, @since : UInt64, @own : UInt64 -> Bool, @replaced : Shard::Path -> Bool, @broken : PathSet = PathSet.new, @touched : String -> Bool = ->(_object : String) { true })
       end
 
       # Whether some of a write was left out, because it may have been repeated already.
@@ -137,7 +178,7 @@ module Tremula
 
       private def add(request : Wire::Request, time : Time, result : Array(Wire::Request)) : Nil
         return if PASSING.includes?(request.op)
-        return add_call(request, result) if request.op == Objects::APPLY
+        return add_call(request, time, result) if request.op == Objects::APPLY
         path = request.path || "."
         # Conditions were met at the time.
         opts = settle_times(request, time).reject("nx", "xx", "if_version")
@@ -146,6 +187,8 @@ module Tremula
         if (exact = request.resolved_segments) && !BinaryPath.plain?(exact)
           # What takes its place would need a path as text.
           @complete = false
+          known = exact.take_while { |segment| segment.is_a?(Pathological::KeySegment) && segment.key.each_byte.all? { |byte| Paths.key_byte?(byte) } }
+          @broken << Paths.join(known) unless known.empty?
           return
         end
         segments = Paths.parse(path)
@@ -167,19 +210,22 @@ module Tremula
       end
 
       # What a call has changed fits together, and to what it found, so it is all or nothing. In contrast to
-      # other writes, it doesn't matter who has changed the object since.
-      private def add_call(request : Wire::Request, result : Array(Wire::Request)) : Nil
-        # What was over then has to be over here, too, and the class takes care of it.
-        return if Objects.expiry?(request)
+      # other writes, it doesn't matter which part of the object something else has changed since.
+      #
+      # That goes for what a class did when something expired, too: later calls have recorded values that
+      # include it, so it must not be done once more. And what a call has removed may have expired since, which
+      # must not count as well.
+      private def add_call(request : Wire::Request, time : Time, result : Array(Wire::Request)) : Nil
         object = request.path.not_nil!
         path = Paths.parse(object)
         version, exact = @shard.nearest_version(path)
-        if @broken.includes?(object) || (version > @since && (exact || @replaced.call(path)))
+        if @broken.related?(object) || (version > @since && (exact ? @touched.call(object) : @replaced.call(path)))
           @broken << object
-          @complete = false
+          # What was over then is over here, too, so the class takes care of it.
+          @complete = false unless Objects.expiry?(request)
           return
         end
-        result << request
+        result << Objects.late(request, time)
       end
 
       # Times count from when the write was made.
@@ -230,8 +276,9 @@ module Tremula
     end
 
     class Slot
-      # What was salvaged by this primary: versions and sequence numbers.
-      private record Salvaged, versions : Range(UInt64, UInt64), seqs : Range(Int64, Int64)
+      # What was salvaged by this primary: versions and sequence numbers, and the term that the last one of these
+      # writes was from. A term has the same writes everywhere, so those of other terms may know nothing of them.
+      private record Salvaged, versions : Range(UInt64, UInt64), seqs : Range(Int64, Int64), term : Int64
 
       # How many writes were made up for, and how many of them only in part or not at all: because
       # of newer changes, or because it isn't known whether they were repeated already.
@@ -243,7 +290,7 @@ module Tremula
       @lineage = Lineage.new
       @salvaged = Array(Salvaged).new
       # See `Salvage#initialize`.
-      @broken = Set(String).new
+      @broken = PathSet.new
       # Called with writes that other copies may lack, when this copy is dropped. It is called
       # with the slot locked, so it must not wait.
       property on_lost : Proc(LostWrites, Nil)?
@@ -275,12 +322,14 @@ module Tremula
           conflicts = 0
           repairs.each do |repair|
             before = @log.last_seq
-            done = make_up(repair.requests, salvage_id(repair.entry), now)
+            # Something may just have been refused that these have seen.
+            requests = repair.requests.reject { |request| request.op == Objects::APPLY && @broken.related?(request.path.not_nil!) }
+            done = make_up(requests, salvage_id(repair.entry), now) && requests.size == repair.requests.size
             conflicts += 1 unless done && repair.complete
             # Later primaries have to know that it was dealt with, too.
             note_salvaged(repair.entry, now) if @log.last_seq == before && !(done && repair.complete && !repair.doubtful)
           end
-          @salvaged << Salvaged.new(first_version + 1..@shard.version, first_seq + 1..@log.last_seq) if @log.last_seq > first_seq
+          @salvaged << Salvaged.new(first_version + 1..@shard.version, first_seq + 1..@log.last_seq, lost.last.term) if @log.last_seq > first_seq
           SalvageResult.new(Outcome.new(true, nil, @log.last_seq, @term, @log.last_seq > first_seq), lost.size, conflicts, repairs.count(&.doubtful))
         end
       end
@@ -315,7 +364,8 @@ module Tremula
       end
 
       private def plan(lost : Array(Entry), now : Time, confirmed : Int64) : Array(Repair)
-        common = lost.first.seq - 1
+        # The first ones may have come before.
+        common = @lineage.common(lost.first.term, lost.first.seq, @log.last_seq)
         since = @lineage.version_after(common, @log.last_seq, @shard.version)
         # Only looked up if needed.
         known = Array(Set(String)).new
@@ -325,7 +375,12 @@ module Tremula
           paths.includes?(".") || (1..path.size).any? { |size| paths.includes?(Paths.join(path[0, size])) }
         end
         own = ->(version : UInt64) { @salvaged.any?(&.versions.includes?(version)) }
-        salvage = Salvage.new(@shard, @dispatcher, since, own, replaced, @broken)
+        others = [] of PathSet?
+        touched = ->(object : String) do
+          others << paths_touched_after(common, lost.first.term) if others.empty?
+          others[0].try(&.related?(object)) != false
+        end
+        salvage = Salvage.new(@shard, @dispatcher, since, own, replaced, @broken, touched)
         lost.map do |entry|
           # A client that got no answer may have sent it again, which isn't remembered forever.
           doubt = entry.seq > confirmed && entry.id.try { |id| @history.forgotten?(id, entry.time, now) } == true
@@ -353,16 +408,41 @@ module Tremula
         result
       end
 
+      # What anything else than earlier writes of the same lost `term` has changed since then. Nil if the log doesn't go
+      # back that far.
+      private def paths_touched_after(seq : Int64, term : Int64) : PathSet?
+        return if @log.start_seq > seq
+        entries = @log.after(seq) || return
+        result = PathSet.new
+        entries.each do |entry|
+          next if @salvaged.any? { |salvaged| salvaged.term == term && salvaged.seqs.includes?(entry.seq) }
+          request = BinaryPath.decode(entry.payload)
+          next if request.op.in?("sweep", "touch", Objects::GUARD)
+          Commands::Schema.each_path(request) { |path| result << path }
+        end
+        result
+      end
+
       # Returns false if that isn't possible any more.
       private def make_up(requests : Array(Wire::Request), id : WriteId, now : Time) : Bool
         return true if requests.empty?
         # Gates may have changed their mind because of what has happened since. That is a conflict, then.
         requests = requests.map(&.by(Wire::Request::Caller::REPAIR))
-        return !apply(requests[0], now, id).is_a?(ClientError) if requests.size == 1
-        batch = Wire::Request.new("batch", value: requests.map(&.to_value.as(Value))).by(Wire::Request::Caller::REPAIR)
-        return true unless apply(batch, now, id).is_a?(ClientError)
+        if requests.size > 1
+          batch = Wire::Request.new("batch", value: requests.map(&.to_value.as(Value))).by(Wire::Request::Caller::REPAIR)
+          return true unless apply(batch, now, id).is_a?(ClientError)
+        end
         # At least those that still work.
-        requests.map { |request| !apply(request, now, id).is_a?(ClientError) }.all?
+        failed = requests.select { |request| apply(request, now, id).is_a?(ClientError) }
+        failed.each { |request| note_broken(request) }
+        failed.empty?
+      end
+
+      private def note_broken(request : Wire::Request) : Nil
+        path = request.path || "."
+        children = request.value.as?(Hash(String, Value)) if request.op == "merge"
+        return @broken << path unless children
+        children.each_key { |key| @broken << (path == "." ? key : "#{path}.#{key}") }
       end
     end
   end

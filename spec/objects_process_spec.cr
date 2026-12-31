@@ -51,8 +51,14 @@ private class Program
   def kill : Nil
     process = @process || return
     @process = nil
-    process.terminate(graceful: false)
-    process.wait
+    process.terminate(graceful: false) rescue nil
+    status = process.wait
+    raise "Node #{@port} has ended by itself: #{status}" unless status.signal_exit?
+  end
+
+  # The end of what it has said.
+  def log : String
+    "Node #{@port}, #{running? ? "running" : "ended"}:\n#{File.read_lines("#{@directory}/#{@port}.log").last(25).join('\n')}"
   end
 
   def stop : Nil
@@ -337,8 +343,15 @@ describe "Objects on machines that fail" do
       ORDERS.times { |i| flaw(client.get("orders.o#{i}", consistency: "primary")).should be_nil }
       passed = true
     ensure
-      programs.each(&.kill)
-      puts told.counts unless passed
+      unless passed
+        puts told.counts
+        programs.each { |program| puts program.log }
+      end
+      programs.each do |program|
+        program.kill
+      rescue ex
+        puts ex.message
+      end
       FileUtils.rm_rf(directory) if passed
     end
   end

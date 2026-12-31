@@ -327,7 +327,8 @@ module Tremula
       end
 
       private def operation(request : Wire::Request) : String
-        request.op == Objects::APPLY ? "call" : request.op
+        return request.op unless request.op == Objects::APPLY
+        Objects.expiry?(request) ? "expired" : "call"
       end
 
       # Raises unless the caller may do all of this. Returns the objects that each gate was asked about.

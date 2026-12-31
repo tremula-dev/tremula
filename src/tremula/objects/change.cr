@@ -9,9 +9,11 @@ module Tremula
     # The entry of the log for a call or an expiry. Copies of a slot don't need the class for it, only
     # for what they do once they are the primary.
     #
-    #     ["object.apply", OBJECT, [ANSWER, [[KIND, PATH, VALUE, EXPIRES_AT], ...], EXPIRED]]
+    #     ["object.apply", OBJECT, [ANSWER, [[KIND, PATH, VALUE, EXPIRES_AT], ...], EXPIRED, MADE_AT]]
     #
-    # `EXPIRED` is the path of what was removed because its time was over, or null.
+    # `EXPIRED` is the path of what was removed because its time was over, or null. `MADE_AT` is only there if the
+    # call was made earlier than the entry, which is then what a slot has gone on without at first. What has expired
+    # since was still there for the call.
     APPLY = "object.apply"
     # Tells copies which nodes only a class may remove. Its value is a list of patterns.
     GUARD = "object.guard"
@@ -85,6 +87,13 @@ module Tremula
       !request.value.as(Array(Value))[2].nil?
     end
 
+    # The same, recorded again by another primary.
+    def self.late(request : Wire::Request, made_at : Time) : Wire::Request
+      parts = request.value.as(Array(Value))
+      return request if parts[3]?
+      Wire::Request.new(request.op, request.path, [parts[0], parts[1], parts[2], made_at] of Value, request.opts)
+    end
+
     # Yields what was put in the place of something else, or removed.
     def self.replaced_by(request : Wire::Request, & : String ->) : Nil
       object = request.path.not_nil!
@@ -100,11 +109,12 @@ module Tremula
       changes = raw.as(Array(Value)).map { |change| Change.from_value(change) }
       expired = expired.as(String?)
       base = engine.parse_path(object)
+      made_at = request.value.as(Array(Value))[3]?.as(Time?) || now
       shard.transaction do
         gone = expired.try { |path| base + relative(path) }
         gone.try { |segments| shard.revive_within(segments) }
-        changes.each(&.apply(shard, base, now))
-        gone.try { |segments| shard.remove_within(segments, now) }
+        changes.each(&.apply(shard, base, made_at))
+        gone.try { |segments| shard.remove_within(segments, made_at) }
         true
       end
       {answer, changes, expired}
