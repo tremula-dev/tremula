@@ -869,7 +869,9 @@ module Tremula
     private def restart_idle(node : Node, idle : Int64, now : Time) : Nil
       target = now + idle.milliseconds
       if current = node.expires_at
-        return if (target - current).total_milliseconds.abs < Math.max(1, idle // IDLE_GRANULARITY)
+        # It can have been given more time than that, which being used must not take away. Besides, reminders are only
+        # good for what expires later.
+        return if (target - current).total_milliseconds < Math.max(1, idle // IDLE_GRANULARITY)
       end
       if @recording || @journal.nil?
         @undo.try(&.preserve(node))

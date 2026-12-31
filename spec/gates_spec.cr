@@ -674,6 +674,30 @@ describe "Gates" do
       known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
       accept = -> { copy.write("incr", "orders.1.n"); known.call }
       prepare = -> do
+    it "know that something has expired that had more time than its idle expiry gives it" do
+      copy = SlotCopy.new(keeper("accepted")).lead
+      known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
+      copy.write("set", "orders.1", value_of({"n" => 1}))
+      copy.write("set", "orders.1.k", 1_i64, {idle_ttl_ms: 1_000_i64})
+      copy.write("merge", "orders.1.k", 2_i64, {ttl_ms: 100_000_i64})
+      copy.after(2.seconds).sweep
+      copy.write("incr", "orders.1.n")
+      copy.write("incr", "orders.1.n")
+      # Being used doesn't take away any of that time.
+      copy.write("touch", "orders.1.k")
+      copy.engine.pttl("orders.1.k", copy.now).should eq 98_000
+      known.call.should be_true
+      copy.after(97_500.milliseconds)
+      copy.write("touch", "orders.1.k")
+      copy.engine.pttl("orders.1.k", copy.now).should eq 1_000
+      copy.after(900.milliseconds)
+      copy.slot.shard.peek(copy.engine.parse_path("orders.1.k"), copy.now).should eq 2
+      copy.after(1.second)
+      copy.get("orders.1").should eq value_of({"n" => 3})
+      known.call.should be_false
+      copy.check_copies
+    end
+
         copy.write("set", "orders.1", value_of({"list" => [1, {"a" => 1}, 3]}))
         accept.call
         accept.call.should be_true
