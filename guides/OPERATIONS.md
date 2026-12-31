@@ -171,6 +171,8 @@ tremula shell -e upgrade
 
 As long as nodes with an older version are left, those and new ones can treat a key differently that has an idle expiry and was given more time than that, by `expire` for example: an old node takes the additional time away when the key is used, and a new one doesn't. So such a key can expire earlier than it should, or on one copy before the other, until all nodes have the new version.
 
+The first versions accepted `NaN` in sets and sorted sets. A new version leaves out writes with it that are only in the log. So if you have any, run `save` before you replace the nodes, and don't write more of them.
+
 Nothing urges you to do that. New clusters start with the first format, too, so that they can be used by older versions. You only need the second one for [objects](OBJECTS.md) and [gates](GATES.md):
 
 1. Replace all nodes with the new version, without `--object-class` and `--methods-only`. With them, a node refuses to start.
