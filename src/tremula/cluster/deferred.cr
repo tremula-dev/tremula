@@ -50,6 +50,8 @@ module Tremula
       # Closed when the last request for the slot is done.
       @tails = Hash(Int32, Channel(Nil)).new
       @waiting = Atomic(Int32).new(0)
+      # Closed when the last request about plugins is done.
+      @plugin_tail : Channel(Nil)?
       # The last thing that waits for a slot, if that is a group which can still get more writes.
       @groups = Hash(Int32, WriteGroup).new
       # Whether there are replies to writes that may not be in the journal of this node yet
@@ -84,6 +86,25 @@ module Tremula
               @tails.delete(slot) if @tails[slot]?.same?(done)
               @waiting.sub(1)
             end
+            done.close
+          end
+        end
+      end
+
+      # Runs the block once all earlier requests about plugins are done. Each may depend on those before it, and take a
+      # while, but nothing else waits for them.
+      def enqueue_plugin(&work : -> Commands::Response) : Deferred
+        done = Channel(Nil).new
+        previous = @mutex.synchronize do
+          tail = @plugin_tail
+          @plugin_tail = done
+          tail
+        end
+        Deferred.blocking do
+          previous.try(&.receive?)
+          begin
+            work.call
+          ensure
             done.close
           end
         end

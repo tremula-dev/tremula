@@ -37,7 +37,7 @@ module Tremula
             result["waiting_for"] = waiting.map { |node| "#{node.name} (#{node.version}#{", down" if node.suspended})".as(Value) } unless waiting.empty?
             result
           end
-        when .starts_with?("plugin.") then Deferred.blocking { execute_plugin(request) }
+        when .starts_with?("plugin.") then session.enqueue_plugin { execute_plugin(request) }
         when "gate.check"             then Deferred.blocking { check_gates(request, forwarded) }
         when "save"                   then Deferred.blocking { save(request, forwarded) }
         when "index.create"           then create_index(request)

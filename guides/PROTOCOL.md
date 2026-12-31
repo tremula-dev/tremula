@@ -54,7 +54,8 @@ type, as a [protocol error](#errors).
 
 The client chooses the id of each request, and the reply carries the same id. An id is free
 again once its reply has arrived or, for a subscription, once the subscription has ended. A
-client must not reuse an id before that. This allows 65535 requests in flight per connection.
+client must not reuse an id before that. If it has sent `unsubscribe` for one, it must wait for the reply to that, too,
+even if the subscription has ended by itself meanwhile: the request would end what has the id by then. This allows 65535 requests in flight per connection.
 
 Id 0 is reserved. NO_REPLY requests must use it, no other request may, and an Error frame with
 id 0 is about the connection as a whole.
@@ -65,6 +66,9 @@ The server starts the requests of one connection in the order they were sent, an
 effects of those before it. **Replies can arrive in a different order.** A write that waits for
 [confirmation](#consistency), or a request that takes a while, such as `save`, doesn't hold up the
 replies to requests after it. Clients must match replies by id.
+
+Requests about plugins (`plugin.*`) of one connection only start once the one before is done, because each may depend
+on that. No other request waits for them.
 
 ## Payloads
 
@@ -312,7 +316,7 @@ or is deleted, everything below it goes too. `if_version` is the `version` from 
 
 The value of `batch` is an array of requests, each in the same form as a request payload. All
 paths must be in one slot, which is guaranteed if they share an ownership root. Operations that
-can't run in a batch are `children`, `batch` itself, and those under Subscriptions, Secondary
+can't run in a batch are `call`, `children`, `batch` itself, and those under Subscriptions, Secondary
 indexes, Connection and server, and Cluster.
 
 `guards` is an array of `{"path", "op", "value"}` maps, checked before any operation runs. `op`
@@ -471,7 +475,7 @@ Announcements are not kept, so a subscriber that isn't connected misses them.
 | `flush` | - | - | - | true. Removes everything |
 | `gate.check` | optional | - | `examples` int, `slot` int, `after` text, `plugins` array, `term` int, `since` int | `{checked, refused, failed, problems}`. Asks the gates whether they would accept the objects at or below the path as they are, and changes nothing. `problems` describes up to `examples` of them, by default 20, as `{path, gate, code, problem}`. All but `examples` are for nodes among each other. See [Gates](GATES.md) |
 | `plugin.put` | - | any | - | `{digest, bytes}`. Stores a component or settings: bytes or text, at most 16 MiB |
-| `plugin.attach` | - | - | `pattern` text (required), `name` text (required), `component` text, `settings` text, `mode` text, `instructions` int, `isolated` bool, `former` bool, `force` bool | `{digest, changed, unconfirmed}`, and `before` and `late` if there was something to check. What isn't given stays as it is, and `former` takes the version before the last change. See [Gates](GATES.md#attaching-one) |
+| `plugin.attach` | - | - | `pattern` text (required), `name` text (required), `component` text, `settings` text, `mode` text, `instructions` int, `isolated` bool, `former` bool, `force` bool | `{digest, changed, unconfirmed}`, and `before` and `late` if there was something to check. What isn't given stays as it is, also with another `component`. An empty text for `settings` removes them. `former` takes the version before the last change. If `late` couldn't be finished, it has `incomplete`, a text that says why. See [Gates](GATES.md#attaching-one) |
 | `plugin.detach` | - | - | `pattern` text (required), `name` text (required) | `{changed, unconfirmed}` |
 | `plugin.list` | - | - | - | `{plugins, stored, pending}`. The last one is only there during a change |
 | `plugin.prune` | - | - | - | `{deleted}`: the hashes of what was neither attached, nor a former version, nor pending |
@@ -721,7 +725,9 @@ These rules are for whoever changes any of this:
 | `mode` | `enforce` or `report` |
 | `instructions`, `isolated` | the limits of a call |
 
-The SHA-256 of this map in CBOR is the *digest* of the plugin. The components and settings are in `plugins/HASH` of the object store, without a header, because the hash says whether they are unharmed.
+The SHA-256 of this map in CBOR is the *digest* of the plugin. The components and settings are in `plugins/HASH-RANDOM` of the object store, in the [usual envelope](#objects).
+`RANDOM` is new for each upload, so a name that was deleted is never used again. This way, a request to delete something can arrive as late as it likes: what was uploaded since then has another name.
+Nodes only read what `uploads` names.
 
 There are other keys along with it:
 
@@ -730,7 +736,8 @@ There are other keys along with it:
 | `former_plugins` | the version before the last change of those in `plugins` that had one |
 | `ready` | a map from the id of each node to the digests of what it can use, of those in `plugins` and `pending` |
 | `pending` | a change that is going on, or null: its `id`, the `node` that takes care of it, all `plugins` as they are to be, and `problems`, a map from ids of nodes to why they can't use them |
-| `cleanup` | what is just being deleted, or null: `node`, and `blobs`, a list of hashes. No change may refer to these |
+| `uploads` | a map from the hash of each component and settings in `plugins`, `former_plugins`, and `pending` to its name in the object store, without `plugins/` |
+| `cleanup` | what is just being deleted, or null: `node`, and `blobs`, a list of such names. No change may refer to these |
 | `sole` | the name of the only node that the cluster has ever had, whose options are followed. Empty if there was none yet, and null if only commands count |
 
 - `plugins` is only ever changed as a whole, by one manifest. A node takes the new list before it becomes the primary of anything because of
@@ -741,7 +748,7 @@ There are other keys along with it:
 - **Only nodes that are ready for all `plugins` get slots**, unless there is none.
 - A primary without exactly the version in the list refuses what an enforced plugin is about (`NOGATE`).
 - A node checks what is there with `gate.check` and the option `plugins`, a list of digests, which may be of pending ones. The answer to that has the terms and versions of the slot, and with `term` and `since`,
-  only what has changed after that is checked.
+  only what has changed after that is checked. Each answer is only about a part. If there is more, `last` is what to ask on `after`. A part ends after 2,000 objects, after 100 million units of work, or after half a second.
 
 #### The state of a slot
 

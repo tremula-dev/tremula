@@ -34,6 +34,9 @@ module Tremula
 
       private def check_plugin_format : Nil
         return if @manifest.format >= Storage::Format::PLUGINS
+        # Another node may have done the upgrade a moment ago.
+        refresh_manifest
+        return if @manifest.format >= Storage::Format::PLUGINS
         raise ClientError.new("ERR", "Plugins need format #{Storage::Format::PLUGINS}, but the cluster uses format #{@manifest.format}, which older versions know as well. Once all nodes have this version, run `upgrade` in `tremula shell`")
       end
 
@@ -67,7 +70,8 @@ module Tremula
         force = opts["force"]? == true
         return result_of(plugin, false) if @manifest.plugins.includes?(plugin) && @manifest.pending.nil?
 
-        switch(plugin) do |id|
+        @on_switch.try(&.call("described"))
+        switch(plugin, manifest.versions(plugin.key)) do |id|
           await_plugins(id)
           @on_switch.try(&.call("ready"))
           # Something that is only counted needs no check, and what is part of Tremula has nothing against what is there.
@@ -200,13 +204,16 @@ module Tremula
       # --- The switch ---
 
       # Prepares a switch, and yields its id. Whatever happens in the block, nothing of it is left afterwards.
-      private def switch(plugin : Objects::Plugin, & : String -> Value) : Value
+      # `known` are the versions that `plugin` was derived from.
+      private def switch(plugin : Objects::Plugin, known : {Objects::Plugin?, Objects::Plugin?}, & : String -> Value) : Value
         id = Random::Secure.hex(8)
         own_change(id) do
           names = plugin.blobs.to_h { |hash| {hash, name_of_blob(hash, @manifest)} }
           decide do |draft|
             next false if draft.pending.try(&.id) == id
             draft.pending.try { |other| raise busy(other) }
+            # Otherwise, this would take back what another change has just done, or go back too far.
+            raise ClientError.new("SWITCHING", "Somebody else has just changed #{plugin.name} of #{plugin.pattern}. Nothing was changed") unless draft.versions(plugin.key) == known
             names.each do |hash, name|
               name = draft.uploads[hash] ||= name
               if draft.cleanup.try(&.blobs.includes?(name))

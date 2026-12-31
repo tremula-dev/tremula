@@ -242,7 +242,8 @@ PLUGIN_USAGE = <<-TEXT
   plugin list                       what is attached to objects, and what is stored
   plugin put FILE                   upload a component or settings, and show the hash
   plugin attach PATTERN NAME [COMPONENT] [settings=...] [mode=report|enforce] [instructions=N] [isolated=true] [force]
-                                    COMPONENT and settings are files or hashes. What isn't given stays as it is
+                                    COMPONENT and settings are files or hashes. What isn't given stays as it is,
+                                    and settings= removes them
   plugin rollback PATTERN NAME [force]
   plugin detach PATTERN NAME
   plugin prune                      delete what isn't attached, and wasn't before the last change
@@ -259,7 +260,7 @@ private def run_plugin_command(client : Tremula::Client, words : Array(String)) 
       key, separator, value = word.partition('=')
       case key
       when "force"        then force = value.in?("", "true")
-      when "settings"     then settings = upload.call(value)
+      when "settings"     then settings = value.empty? ? "" : upload.call(value)
       when "instructions" then instructions = value.to_i64
       when "isolated"     then isolated = value == "true"
       when "mode"

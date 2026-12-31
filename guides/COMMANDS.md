@@ -703,19 +703,19 @@ Asks the gates whether they would accept the objects at or below the path as the
 - **Returns:** `{"checked" => Int64, "refused" => Int64, "failed" => Int64, "problems" => [{"path" => String, "gate" => String, "code" => String, "problem" => String}]}`.
 
 ### `plugin.put`
-Stores a component or its settings under its hash. That alone changes nothing. For this and the next four, see [Attaching a gate](GATES.md#attaching-one).
+Stores a component or its settings under its hash. That alone changes nothing. For this and the next four, see [Attaching a gate](GATES.md#attaching-one). The requests of one connection for these five are carried out one after the other, in order, without holding up others.
 - **Path:** forbidden | **Value:** `bytes` or `text`, at most 16 MiB | **Options:** none | **ACL:** `a` on `*`, without an identity | **Batchable:** no
 - **Returns:** `{"digest" => String, "bytes" => Int64}`. **Errors:** `TOOBIG`, `NOSTORE`, `SWITCHING`.
 
 ### `plugin.attach`
 Attaches a component to all objects that match a pattern, or changes the one with this pattern and name, on all nodes.
-- **Path:** forbidden | **Value:** none | **Options:** `pattern` text and `name` text (required), `component` and `settings` text (hashes of `plugin.put`), `mode` text (`enforce` or `report`), `instructions` int (1,000 to 100,000,000,000), `isolated` bool, `former` bool (the version before the last change; all but `force` is ignored then), `force` bool | **ACL:** `a` on `*`, without an identity | **Batchable:** no
-- **Returns:** `{"digest" => String, "changed" => Bool, "unconfirmed" => Array(String)}`, and for an enforced gate that checks changes `before` and `late` like the result of `gate.check`.
-- **Errors:** `BADPLUGIN`, `INVALIDDATA`, `NOTREADY`, `SWITCHING`, `NOSTORE`: nothing has changed. After `TRYAGAIN`, or if the connection was lost, look at `plugin.list` or repeat it.
+- **Path:** forbidden | **Value:** none | **Options:** `pattern` text and `name` text (required), `component` and `settings` text (hashes of `plugin.put`; an empty text removes the settings), `mode` text (`enforce` or `report`), `instructions` int (1,000 to 100,000,000,000), `isolated` bool, `former` bool (the version before the last change; all but `force` is ignored then), `force` bool | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"digest" => String, "changed" => Bool, "unconfirmed" => Array(String)}`, and for an enforced gate that checks changes `before` and `late` like the result of `gate.check`. If `late` has a text `incomplete`, the change was made, but not everything that was written in the meantime could be checked: use `gate.check` later.
+- **Errors:** `BADPLUGIN`, `INVALIDDATA`, `NOTREADY`, `SWITCHING`, `NOSTORE`: nothing has changed. After `TRYAGAIN`, or if the connection was lost, look at `plugin.list` or repeat it. **Don't repeat it with `former`**: that swaps two versions, so doing it twice leads back.
 
 ### `plugin.detach`
 - **Path:** forbidden | **Value:** none | **Options:** `pattern` text and `name` text (required) | **ACL:** `a` on `*`, without an identity | **Batchable:** no
-- **Returns:** `{"changed" => true, "unconfirmed" => Array(String)}`. **Errors:** `BADPLUGIN`, `SWITCHING`.
+- **Returns:** `{"changed" => true, "unconfirmed" => Array(String)}`. **Errors:** `BADPLUGIN`, `SWITCHING`. Repeated after a lost connection, it says `BADPLUGIN` if it had worked.
 
 ### `plugin.list`
 - **Path:** forbidden | **Value:** none | **Options:** none | **ACL:** `a` on `*`, without an identity | **Batchable:** no

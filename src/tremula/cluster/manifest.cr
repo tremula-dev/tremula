@@ -219,6 +219,11 @@ module Tremula
         plugins.all? { |plugin| plugin.component.nil? || (ready && ready.includes?(plugin.digest)) }
       end
 
+      # What is attached with this pattern and name, and what was before that.
+      def versions(key : {String, String}) : {Objects::Plugin?, Objects::Plugin?}
+        {@plugins.find(&.key.==(key)), @former.find(&.key.==(key))}
+      end
+
       # The hashes of the components and settings that nobody may delete.
       def blobs : Set(String)
         (all_plugins + @former).flat_map(&.blobs).to_set
