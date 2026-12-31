@@ -1,6 +1,7 @@
 require "sorted-set"
 require "tremula/types"
 require "../keep_order"
+require "../members"
 
 module Tremula
   module Data
@@ -20,23 +21,7 @@ module Tremula
         def <=>(other : Item) : Int32
           cmp = (@score <=> other.score) || 0
           return cmp if cmp != 0
-          SortedSetData.compare_members(@member, other.member)
-        end
-
-        def self.type_rank(value : Value) : Int32
-          case value
-          when Nil                 then 0
-          when Bool                then 1
-          when Int64               then 2
-          when Float64             then 3
-          when String              then 4
-          when Bytes               then 5
-          when Time                then 6
-          when Array(Value)        then 7
-          when Hash(String, Value) then 8
-          when Set(Value)          then 9
-          else                          10
-          end
+          Members.compare(@member, other.member)
         end
 
         def to_value : Hash(String, Value)
@@ -47,17 +32,6 @@ module Tremula
         end
       end
 
-      def self.compare_members(a : Value, b : Value) : Int32
-        if a.is_a?(String) && b.is_a?(String)
-          return a <=> b
-        end
-        # The text of a time has no fractions of a second.
-        return a <=> b if a.is_a?(Time) && b.is_a?(Time)
-        cmp = a.to_s <=> b.to_s
-        return cmp if cmp != 0
-        Item.type_rank(a) <=> Item.type_rank(b)
-      end
-
       # A member lives in the hash table and compact order-statistic skip list.
       MEMBER_BYTES = 160_i64
 
@@ -65,7 +39,7 @@ module Tremula
       getter approx_bytes : Int64
 
       def initialize
-        @set = SortedSet::Set(Value, Float64).new { |a, b| SortedSetData.compare_members(a, b) }
+        @set = SortedSet::Set(Value, Float64).new { |a, b| Members.compare(a, b) }
         @approx_bytes = 96_i64
       end
 

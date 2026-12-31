@@ -188,6 +188,9 @@ describe "Objects" do
     copy.call("probe.a.ttl", path: "int").should eq -1
     copy.call("probe.a.put", path: "int", value: 1_i64, ttl_ms: 500_i64)
     copy.call("probe.a.ttl", path: "int").should eq 500
+    nan = Set(Tremula::Value){Float64::NAN}
+    copy.refusal("probe.a.put", path: "set", value: nan).should contain "NaN can't be a member"
+    copy.refusal("probe.a.put", path: "map.set", value: map(a: nan)).should contain "NaN can't be a member"
     copy.check_copies
   end
 

@@ -41,10 +41,31 @@ class RandomWrites
     Tremula::ValueHelpers.coerce(value)
   end
 
-  # Some are equal without being the same.
+  # Where not every integer has a float any more, and where integers end.
+  LARGE = [2_i64 ** 53, -(2_i64 ** 53), Int64::MAX - 1, Int64::MIN + 1]
+
+  private def large_number : Tremula::Value
+    number = LARGE.sample(@random) + @random.rand(-1..1)
+    @random.next_bool ? number : number.to_f64
+  end
+
+  # The same as one of the others with another offset, or as the text that this has.
+  private def time : Tremula::Value
+    time = Time.utc(2030, 1, 1, @random.rand(3), nanosecond: @random.rand(2) * 500_000_000)
+    case @random.rand(3)
+    when 0 then time
+    when 1 then time.in(Time::Location.fixed(@random.rand(-2..2) * 3600))
+    else        time.to_s
+    end
+  end
+
+  # Some are equal without being the same, or nearly equal.
   private def member : Tremula::Value
     number = @random.rand(6)
-    case @random.rand(8)
+    case @random.rand(12)
+    when 8, 9 then large_number
+    when 10   then time
+    when 11   then any([@random.next_bool ? large_number : time])
     when 0..3 then "m#{number}"
     when 4    then number.to_i64
     when 5    then number.to_f64
