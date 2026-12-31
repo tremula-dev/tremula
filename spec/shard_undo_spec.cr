@@ -4,12 +4,29 @@ require "./objects/random_writes"
 
 private alias Request = Tremula::Wire::Request
 
+# Where something is in the table of a map depends on this, and so does its order. The real one differs in each process,
+# with which a seed wouldn't show the same again. Keys like `pa` and `pb` always collide.
+private HASH_SEED = 0xcbf29ce484222325_u64 &+ (ENV["SEED"]?.try(&.to_u64) || 0_u64)
+
+class Tremula::FlatMap(V)
+  private def hash_bytes(bytes : Bytes) : UInt64
+    first = bytes[0]?
+    return first.to_u64 &* 5 | bytes[1].to_u64 << 32 if first && bytes.size == 2 && 'p'.ord <= first <= 'r'.ord
+    hash = bytes.reduce(HASH_SEED) { |sum, byte| (sum ^ byte) &* 0x100000001b3_u64 }
+    hash ^ (hash >> 32)
+  end
+end
+
 class Tremula::Shard
   private class Undo
     # So that looking at a single object is tried with a few writes, too.
     private def few? : Bool
       @marks.size < 2
     end
+  end
+
+  def keys(name : String) : Array(String)
+    @root.map?.try(&.[name]?).try(&.map?).try(&.keys) || Array(String).new
   end
 
   # All that somebody can find out about an object.
@@ -55,16 +72,14 @@ private class Tree
     [version, in_order(tree)] of Tremula::Value
   end
 
-  # Sets are the same in any order, but clients see it. Large maps have none.
+  # Sets and maps are the same in any order, but clients see it.
   def in_order(value : Tremula::Value) : Tremula::Value
     items = Array(Tremula::Value).new
     case value
-    when Set(Tremula::Value)   then value.each { |item| items << Exact.of(item) }
-    when Array(Tremula::Value) then value.each { |item| items << in_order(item) }
-    when Hash(String, Tremula::Value)
-      return value.transform_values { |item| in_order(item) } if value.size > 2
-      value.each { |key, item| items << key << in_order(item) }
-    else return Exact.of(value)
+    when Set(Tremula::Value)          then value.each { |item| items << Exact.of(item) }
+    when Array(Tremula::Value)        then value.each { |item| items << in_order(item) }
+    when Hash(String, Tremula::Value) then value.each { |key, item| items << key << in_order(item) }
+    else                                   return Exact.of(value)
     end
     items
   end
@@ -229,6 +244,7 @@ describe "Shard#attempt" do
       end
       requests << Request.new("flush") if random.rand(200) == 0
       before = {1, 2, 3}.map { |depth| tree.shard.everything(depth) }
+      data = tree.data
       tree.shard.record(now) do |time|
         tree.shard.attempt do
           requests.each do |request|
@@ -237,6 +253,7 @@ describe "Shard#attempt" do
             tree.execute(request, time)
           end
           after = tree.data
+          tree.shard.as_before { tree.data.should eq data }
           {1, 2, 3}.each do |depth|
             alone[tree.shard.alone?(depth)] += 1
             (before[depth - 1] | tree.shard.everything(depth)).shuffle(random).each do |object|
@@ -255,6 +272,34 @@ describe "Shard#attempt" do
     # Most of it doesn't have to be taken back as a whole.
     alone[true].should be > alone[false]
     differ.should be > 5_000
+  end
+
+  it "leaves the fields of a map in their order, also if it once had more of them" do
+    random = Random.new(ENV["SEED"]?.try(&.to_i) || 1)
+    shard = Tremula::Engine.new(shard_count: 1).shards[0]
+    now = Time.utc(2030, 1, 1)
+    path = ->(key : String) { [Pathological::KeySegment.new("m"), Pathological::KeySegment.new(key)] of Pathological::PathSegment }
+    keys = -> { shard.keys("m") }
+    names = %w[pa pb pc pd qa qb qc ra rb rc]
+    write = -> do
+      key = names.sample(random)
+      random.rand(5) < 3 ? shard.delete(path.call(key), now: now) : shard.set(path.call(key), random.rand(100).to_i64, now: now)
+    end
+    small = 0
+    10_000.times do
+      before = keys.call
+      keep = random.next_bool
+      shard.attempt do
+        random.rand(1..6).times { write.call }
+        after = keys.call
+        shard.as_before { keys.call.should eq before }
+        keys.call.should eq after
+        keep
+      end
+      keys.call.should eq before unless keep
+      small += 1 if before.size == 2
+    end
+    small.should be > 500
   end
 
   it "undoes only the inner one of two" do

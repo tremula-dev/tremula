@@ -188,23 +188,6 @@ module Tremula
         end
       end
 
-      # A map with two entries keeps them in their order, and a larger one doesn't. So one that has grown has to become
-      # as small again.
-      class GrownStep < Step
-        @first : String
-        @second : String
-
-        def initialize(@map : MapData)
-          @first, @second = @map.keys
-          @small = false
-        end
-
-        def toggle : Nil
-          @small ? @map.grow : @map.shrink(@first, @second)
-          @small = !@small
-        end
-      end
-
       # Hashes with gaps to which something may have to go back.
       @gaps = Set(UInt64).new
       # Nodes whose content was made by this attempt, so nobody has to go back to it.

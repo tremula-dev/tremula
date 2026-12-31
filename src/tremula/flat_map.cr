@@ -14,7 +14,8 @@ module Tremula
     OCCUPIED  = 1_u8
     TOMBSTONE = 2_u8
 
-    private struct Slot(V)
+    # :nodoc:
+    struct Slot(V)
       property key : String = ""
       property value : V? = nil
       property hash : UInt64 = 0_u64
@@ -34,6 +35,9 @@ module Tremula
     @h1 : UInt64 = 0_u64
 
     @slots : Array(Slot(V))? = nil
+
+    # What rebuilding this again would lead to, as long as nothing has changed.
+    @rebuilt : Layout(V)? = nil
 
     def initialize(initial_capacity : Int32 = 0)
       if initial_capacity > 2
@@ -98,6 +102,7 @@ module Tremula
     end
 
     def []=(key : String, value : V) : V
+      @rebuilt = nil
       key_bytes = key.to_slice
       h = hash_bytes(key_bytes)
 
@@ -139,6 +144,7 @@ module Tremula
 
     def delete_bytes(key_bytes : Bytes) : V?
       return if @size == 0
+      @rebuilt = nil
       h = hash_bytes(key_bytes)
 
       if slots = @slots
@@ -198,6 +204,7 @@ module Tremula
 
     # Adds an entry before the only one.
     def put_first(key : String, value : V) : Nil
+      @rebuilt = nil
       if @slots.nil? && @size == 1
         @k1, @v1, @h1 = @k0, @v0, @h0
         @k0, @v0, @h0 = KeyIntern.intern(key, hash_bytes(key.to_slice)), value, hash_bytes(key.to_slice)
@@ -207,17 +214,87 @@ module Tremula
       end
     end
 
-    # Goes back to how two entries are stored, in this order, after a third one is gone.
-    def shrink(first : String, second : String) : Nil
-      v0, v1 = self[first], self[second]
-      clear
-      self[first] = v0
-      self[second] = v1
+    # :nodoc:
+    # Everything that is stored, without a copy of the table.
+    class Layout(V)
+      getter size : Int32
+      getter used : Int32
+      getter mask : Int32
+      getter first : {String, V?, UInt64}
+      getter second : {String, V?, UInt64}
+      getter slots : Array(Slot(V))?
+
+      def initialize(@size, @used, @mask, @first, @second, @slots)
+      end
     end
 
-    # What adding a third one does before that.
-    def grow : Nil
-      promote_to_table! unless @slots
+    # :nodoc:
+    def layout : Layout(V)
+      Layout(V).new(@size, @used, @mask, {@k0, @v0, @h0}, {@k1, @v1, @h1}, @slots)
+    end
+
+    # :nodoc:
+    # Goes to how this was stored before or after it was rebuilt, with the same entries. Returns how it was until now.
+    def exchange_layout(other : Layout(V), back : Bool) : Layout(V)
+      current = layout
+      @size, @used, @mask, @slots = other.size, other.used, other.mask, other.slots
+      @k0, @v0, @h0 = other.first
+      @k1, @v1, @h1 = other.second
+      # If a write is refused again and again, not each of them has to rebuild a large table.
+      @rebuilt = back ? current : nil
+      current
+    end
+
+    # :nodoc:
+    # Whether writing this key moves what is there already to another table.
+    def rebuilds?(fresh : Bool) : Bool
+      (slots = @slots) ? full?(slots) : fresh && @size == 2
+    end
+
+    # :nodoc:
+    def rebuild : Nil
+      if rebuilt = @rebuilt
+        exchange_layout(rebuilt, back: false)
+      else
+        (slots = @slots) ? grow!(slots) : promote_to_table!
+      end
+    end
+
+    # :nodoc:
+    # Where in the table a key is, or where it would be added. -1 if there is no table.
+    def slot_of(key : String) : Int32
+      slots = @slots || return -1
+      key_bytes = key.to_slice
+      h = hash_bytes(key_bytes)
+      ptr = slots.to_unsafe
+      idx = (h & @mask.to_u64).to_i32
+      first_tombstone = -1
+      loop do
+        slot = ptr[idx]
+        case slot.state
+        when EMPTY     then return first_tombstone >= 0 ? first_tombstone : idx
+        when TOMBSTONE then first_tombstone = idx if first_tombstone < 0
+        else                return idx if slot.hash == h && slot.key.to_slice == key_bytes
+        end
+        idx = (idx + 1) & @mask
+      end
+    end
+
+    # :nodoc:
+    def slot_at(index : Int32) : Slot(V)
+      @slots.not_nil![index]
+    end
+
+    # :nodoc:
+    # Puts back what was in the table there. Returns what was there until now.
+    def exchange_slot(index : Int32, other : Slot(V)) : Slot(V)
+      slots = @slots.not_nil!
+      current = slots[index]
+      slots[index] = other
+      @size += (other.state == OCCUPIED ? 1 : 0) - (current.state == OCCUPIED ? 1 : 0)
+      @used += (other.state == EMPTY ? 0 : 1) - (current.state == EMPTY ? 0 : 1)
+      @rebuilt = nil
+      current
     end
 
     def each(& : String, V ->) : Nil
@@ -275,6 +352,7 @@ module Tremula
     end
 
     def clear : Nil
+      @rebuilt = nil
       @slots = nil
       @mask = 0
       @size = 0
@@ -310,9 +388,7 @@ module Tremula
     end
 
     private def insert_into_table(slots : Array(Slot(V)), key : String, key_bytes : Bytes, value : V, h : UInt64) : V
-      if (@used + 1) * 10 >= slots.size * 7
-        slots = grow!(slots)
-      end
+      slots = grow!(slots) if full?(slots)
 
       ptr = slots.to_unsafe
       idx = (h & @mask.to_u64).to_i32
@@ -343,6 +419,10 @@ module Tremula
         end
         idx = (idx + 1) & @mask
       end
+    end
+
+    private def full?(slots : Array(Slot(V))) : Bool
+      (@used + 1) * 10 >= slots.size * 7
     end
 
     private def grow!(old_slots : Array(Slot(V))) : Array(Slot(V))
