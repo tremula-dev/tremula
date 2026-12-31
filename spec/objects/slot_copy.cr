@@ -133,7 +133,7 @@ class SlotCopy
     [version, Exact.of(tree)] of Tremula::Value
   end
 
-  # The members of all sets, which clients see in their order.
+  # The members of all sets, as clients get them, so with times in UTC, and in their order.
   private def in_order(slot : Tremula::Cluster::Slot) : Hash(String, String)
     found = Hash(String, String).new
     tree = slot.shard.dump.as(Array(Tremula::Value))[2]
@@ -143,7 +143,7 @@ class SlotCopy
 
   private def find_sets(value : Tremula::Value, path : String, found : Hash(String, String)) : Nil
     case value
-    when Set(Tremula::Value)          then found[path] = String.build { |io| value.each { |member| member.inspect(io); io << ',' } }
+    when Set(Tremula::Value)          then found[path] = String.build { |io| value.each { |member| io << Tremula::Wire::Codec.encode_value(member).hexstring << ',' } }
     when Array(Tremula::Value)        then value.each_with_index { |item, i| find_sets(item, "#{path}.#{i}", found) }
     when Hash(String, Tremula::Value) then value.each { |key, item| find_sets(item, "#{path}.#{key}", found) }
     end

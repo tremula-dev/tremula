@@ -306,9 +306,11 @@ module Tremula
         when Wire::Codec::MAJOR_TAG
           val = Wire::Codec.read_tagged_from(r, Wire::Codec.read_arg_from(r, ai), depth)
           case val
-          when Time       then Node.new(val, version: version)
-          when Set(Value) then Node.new(val, version: version)
-          else                 raise Wire::DecodeError.new("Unsupported CBOR tag value")
+          when Time then Node.new(val, version: version)
+          when Set(Value)
+            Members.check_all(val)
+            Node.new(val, version: version)
+          else raise Wire::DecodeError.new("Unsupported CBOR tag value")
           end
         else
           val = Wire::Codec.read_simple_from(r, initial)

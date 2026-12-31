@@ -393,6 +393,7 @@ module Tremula
       owner_key : String? = nil,
       now : Time = Time.utc,
     ) : Bool
+      Members.check_sets(value)
       synchronize do
         validate_concrete_path!(segments)
         if idle = idle_ttl_ms
@@ -420,6 +421,7 @@ module Tremula
 
     # Merges maps recursively. Anything else replaces what was there, but not its expiry.
     def merge(segments : Path, value : Value, expires_at : Time? = nil, owner_key : String? = nil, now : Time = Time.utc) : Bool
+      Members.check_sets(value)
       synchronize do
         validate_concrete_path!(segments)
         raise ClientError.new("BADREQUEST", "null cannot be stored") if value.nil?

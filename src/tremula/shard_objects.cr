@@ -48,6 +48,7 @@ module Tremula
 
     # Creates or replaces something, and the maps that lead there.
     def put_within(segments : Path, value : Value, expires_at : Time?, now : Time) : Nil
+      Members.check_sets(value)
       undo = @undo.not_nil!
       @trail.pop if approach(undo, segments, now)
       check_creatable!(segments)

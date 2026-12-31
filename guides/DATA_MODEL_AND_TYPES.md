@@ -131,15 +131,15 @@ Lists are ordered arrays of `Node` elements (`Array(Node)`), usable both as JSON
 ### Sets (`set`)
 
 Unordered collections of unique `Value` members (`Set(Value)`).
-- Any wire `Value` (strings, ints, floats, booleans, arrays, maps, etc.) can be a member, except `NaN`, also within others.
-- Equal values are the same member: `1` and `1.0`, `[1]` and `[1.0]`, or maps in any order. The one that was added first stays, until any of them is removed. The same goes for sorted sets.
+- Any wire `Value` (strings, ints, floats, booleans, arrays, maps, etc.) can be a member, except `NaN`, also within others. That goes for sets as part of other values, too.
+- Equal values are the same member: `1` and `1.0`, `[1]` and `[1.0]`, or maps in any order. Numbers are compared exactly, so 2<sup>53</sup> + 1 isn't the same as the float 2<sup>53</sup>. The one that was added first stays, until any of them is removed. The same goes for sorted sets.
 - Manipulated via `set.add`, `set.rem`, `set.members`, `set.is_member`, and `set.card`, or replaced wholesale via `set` with a CBOR tag 258 value.
 
 ### Sorted Sets (`zset`)
 
 Ranked collections mapping unique `Value` members to `Float64` scores (`SortedSetData`), ideal for leaderboards, priority queues, and delayed job schedules.
 - Scores must be valid finite or infinite numbers (`NaN` is rejected with `BADREQUEST`).
-- **Ordering:** Members are ordered ascending by score. Ties on identical scores are broken deterministically by `member.to_s`, and then by a fixed type rank (`nil < bool < int < float < string < bytes < time < array < map < set`), ensuring identical ordering across snapshots and replicas (even between `1` and `"1"`).
+- **Ordering:** Members are ordered ascending by score. Ties on identical scores are broken deterministically by the text of the member, and then by a fixed type rank (`nil < bool < int < float < string < bytes < time < array < map < set`), ensuring identical ordering across snapshots and replicas (even between `1` and `"1"`). Times are in UTC there, like `2030-01-01 00:00:00 UTC`, whatever offset they were given with, and with a fraction of the second if they have one, so they are in the order of time.
 - Supports O(1) score lookups (`zset.score`), O(log N) inserts/updates (`zset.add`, `zset.incr`), rank queries (`zset.rank`), index ranges (`zset.range`), score ranges with optional limit (`zset.range_by_score`), cardinality (`zset.card`), and atomic min/max pops (`zset.pop_min`, `zset.pop_max`).
 
 ### Streams (`stream`)

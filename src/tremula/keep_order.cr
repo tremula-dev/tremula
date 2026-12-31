@@ -1,9 +1,22 @@
+require "./members"
+
 # Taking back what was done to a hash or a set, so that the order of everything in it is as before.
 #
 # Hash keeps its entries in an array, and a deleted one leaves a gap there until the array is full. So whatever was
 # deleted can go back to where it was, as long as nobody has closed the gaps. This needs to know how Hash works inside,
 # which `spec/keep_order_spec.cr` compares with rebuilding it.
 class Hash(K, V)
+  # Hash compares with `==` alone if it is small, and also with what the key hashes to if it is larger. For most keys, that
+  # is the same, but 2**53 + 1 == (2**53).to_f64, which don't hash to the same. So whether a set had one of them would
+  # depend on how large it is.
+  private def entry_matches?(entry, key)
+    {% if K == Tremula::Value %}
+      Tremula::Members.same?(entry.key, key)
+    {% else %}
+      previous_def
+    {% end %}
+  end
+
   # :nodoc:
   # Where a key is among the entries.
   def tremula_place?(key : K) : Int32?
