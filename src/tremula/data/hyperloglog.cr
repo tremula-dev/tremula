@@ -1,4 +1,5 @@
 require "hyperloglog"
+require "xxhash"
 require "tremula/types"
 require "tremula/wire/codec"
 
@@ -28,6 +29,64 @@ module Tremula
         when Bytes  then @hll.add(item)
         else             @hll.add(Wire::Codec.encode_value(item))
         end
+      end
+
+      # What an `add` has changed: registers with their other values.
+      class Change
+        getter registers = Array({UInt16, UInt8}).new
+        property? done = true
+
+        def size : Int32
+          @registers.size
+        end
+      end
+
+      # Whether adding so many may change how all of it is stored.
+      def may_convert?(count : Int32) : Bool
+        @hll.sparse_registers.try { |registers| registers.size + count >= @hll.sparse_threshold } || false
+      end
+
+      # The same as adding each of the items, if `may_convert?` is false. Returns whether anything has changed.
+      def add(items : Array(Value), change : Change) : Bool
+        items.each do |item|
+          hash = case item
+                 when String then XXHash.hash64(item)
+                 when Bytes  then XXHash.hash64(item)
+                 else             XXHash.hash64(Wire::Codec.encode_value(item))
+                 end
+          index = (hash >> (64 - @hll.precision)).to_u16!
+          before = register(index)
+          change.registers << {index, before} if @hll.add_hash(hash)
+        end
+        !change.registers.empty?
+      end
+
+      private def register(index : UInt16) : UInt8
+        if registers = @hll.dense_registers
+          registers[index]
+        else
+          @hll.sparse_registers.not_nil![index]? || 0_u8
+        end
+      end
+
+      def toggle(change : Change) : Nil
+        list = change.registers
+        size = list.size
+        size.times do |n|
+          i = change.done? ? size - 1 - n : n
+          index, other = list[i]
+          list[i] = {index, register(index)}
+          if registers = @hll.dense_registers
+            registers[index] = other
+          elsif registers = @hll.sparse_registers
+            other == 0_u8 ? registers.delete(index) : (registers[index] = other)
+          end
+        end
+        change.done = !change.done?
+      end
+
+      def dup : HyperLogLogData
+        HyperLogLogData.new(@hll.dup)
       end
 
       def merge!(other : HyperLogLogData) : Nil

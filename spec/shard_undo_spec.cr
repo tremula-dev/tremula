@@ -20,17 +20,96 @@ private class Tree
   # Everything except the time.
   def state : Tremula::Value
     version, _, tree = @shard.dump.as(Array(Tremula::Value))
-    [version, tree] of Tremula::Value
+    [version, in_order(tree)] of Tremula::Value
+  end
+
+  # Sets are the same in any order, but clients see it. Large maps have none.
+  private def in_order(value : Tremula::Value) : Tremula::Value
+    items = Array(Tremula::Value).new
+    case value
+    when Set(Tremula::Value)   then value.each { |item| items << item }
+    when Array(Tremula::Value) then value.each { |item| items << in_order(item) }
+    when Hash(String, Tremula::Value)
+      return value.transform_values { |item| in_order(item) } if value.size > 2
+      value.each { |key, item| items << key << in_order(item) }
+    else return value
+    end
+    items
   end
 
   # The number of writes isn't part of what `as_before` shows.
   def data : Tremula::Value
-    @shard.dump.as(Array(Tremula::Value))[2]
+    in_order(@shard.dump.as(Array(Tremula::Value))[2])
   end
 
   def memory : Int64
     @shard.used_bytes
   end
+end
+
+private COLLECTIONS = {
+  "list" => %w[list.push list.pop], "set" => %w[set.add set.rem], "zset" => %w[zset.add zset.rem zset.incr zset.pop_min],
+  "pending" => %w[stream.group.read stream.group.ack], "stream" => %w[stream.add stream.group.create], "bloom" => %w[bloom.add],
+  "hll" => %w[hll.add], "ts" => %w[ts.add], "bits" => %w[bit.set], "item" => %w[set del],
+}
+
+private def options(**pairs) : Hash(String, Tremula::Value)
+  result = Hash(String, Tremula::Value).new
+  pairs.each { |key, value| result[key.to_s] = value.is_a?(Int32) ? value.to_i64 : value }
+  result
+end
+
+private def values(range, &) : Tremula::Value
+  items = Array(Tremula::Value).new
+  range.each { |i| items << yield(i) }
+  items
+end
+
+# Something large of a kind.
+private def fill(tree : Tree, name : String, size : Int32, now : Time) : Nil
+  numbers = values(0...size, &.to_i64)
+  requests = case name
+             when "list", "item" then [Request.new("set", "a.#{name}", numbers)]
+             when "set"          then [Request.new("set.add", "a.set", numbers)]
+             when "zset"         then [Request.new("zset.add", "a.zset", values(0...size) { |i| [i.to_i64.as(Tremula::Value), i.to_i64.as(Tremula::Value)] })]
+             when "bloom"        then [Request.new("bloom.add", "a.bloom", numbers, options(capacity: size * 2_i64))]
+             when "hll"          then [Request.new("hll.add", "a.hll", numbers)]
+             when "bits"         then [Request.new("bit.set", "a.bits", 1_i64, options(offset: size * 80_i64))]
+             when "ts"           then Array.new(size) { |i| Request.new("ts.add", "a.ts", 1.5, options(timestamp_ms: i * 2_i64)) }
+             else
+               group = [Request.new("stream.group.create", "a.#{name}", nil, options(group: "g", start: "0"))]
+               group.concat(Array.new(size) { |i| Request.new("stream.add", "a.#{name}", i.to_i64, options(id: "1-#{i + 1}")) })
+               group << Request.new("stream.group.read", "a.#{name}", nil, options(group: "g", consumer: "c", count: size * 9_i64 // 10))
+             end
+  requests.each { |request| tree.execute(request, now).should_not be_a Tremula::ClientError }
+end
+
+private def any_write(name : String, random : Random, size : Int32) : Request
+  path = "a.#{name}"
+  number = random.rand(size * 2).to_i64
+  case op = COLLECTIONS[name].sample(random)
+  when "list.push"                                              then Request.new(op, path, values(0..random.rand(3), &.to_i64), options(left: random.next_bool))
+  when "list.pop"                                               then Request.new(op, path, nil, options(left: random.next_bool))
+  when "set.add", "set.rem", "bloom.add", "hll.add", "zset.rem" then Request.new(op, path, values(0..random.rand(3)) { |i| number + i })
+  when "zset.add"                                               then Request.new(op, path, values(0..random.rand(3)) { |i| [(number + i).as(Tremula::Value), 1_i64.as(Tremula::Value)] })
+  when "zset.incr"                                              then Request.new(op, path, number, options(delta: 3.0))
+  when "zset.pop_min"                                           then Request.new(op, path)
+  when "stream.group.read"                                      then Request.new(op, path, nil, options(group: "g", consumer: "c", count: random.rand(1..4).to_i64))
+  when "stream.group.ack"                                       then Request.new(op, path, values(0..random.rand(3)) { |i| "1-#{number + i}" }, options(group: "g"))
+  when "stream.group.create"                                    then Request.new(op, path, nil, options(group: "h#{number}", start: "0"))
+  when "stream.add"                                             then Request.new(op, path, number, random.rand(4) == 0 ? options(max_len: size.to_i64) : nil)
+  when "ts.add"                                                 then Request.new(op, path, 2.5, options(timestamp_ms: number))
+  when "bit.set"                                                then Request.new(op, path, random.rand(2).to_i64, options(offset: size * 80_i64 - 1_000 + random.rand(size > 300 ? 1_000 : 1_100)))
+  when "set"                                                    then Request.new(op, "#{path}[#{number // 4}]", number)
+  when "del"                                                    then Request.new(op, "#{path}[#{number // 4}]")
+  else                                                               raise "no example of #{op}"
+  end
+end
+
+private def allocated(& : ->) : UInt64
+  before = GC.stats.total_bytes
+  yield
+  GC.stats.total_bytes - before
 end
 
 describe "Shard#attempt" do
@@ -110,6 +189,73 @@ describe "Shard#attempt" do
     end
     tree.engine.get("a.x", now).should eq "outer"
     tree.shard.version.should eq 2
+  end
+
+  it "undoes writes to large collections, too, several at a time" do
+    random = Random.new(3)
+    tree, plain = Tree.new, Tree.new
+    now = Time.utc(2030, 1, 1)
+    COLLECTIONS.each { |name, _| {tree, plain}.each { |each| fill(each, name, 300, now) } }
+    500.times do |i|
+      now += 1.millisecond
+      requests = Array.new(random.rand(1..6)) { any_write(COLLECTIONS.keys.sample(random), random, 300) }
+      before, used = tree.state, tree.memory
+      keep = random.next_bool
+      tree.shard.record(now) do |time|
+        tree.shard.attempt do
+          requests.each { |request| tree.execute(request, time) }
+          after = tree.data
+          tree.shard.as_before { [before.as(Array)[0], tree.data].should eq before } if i % 3 == 0
+          tree.data.should eq after
+          keep
+        end
+      end
+      plain.shard.record(now) { |time| requests.each { |request| plain.execute(request, time) } } if keep
+      tree.state.should eq(keep ? plain.state : before)
+      tree.memory.should eq(keep ? plain.memory : used)
+    end
+    tree.shard.@slab.live_bytes.should eq plain.shard.@slab.live_bytes
+  end
+
+  it "leaves no reminders of what was undone or replaced" do
+    tree = Tree.new
+    now = Time.utc(2030, 1, 1)
+    {true, false}.each do |keep|
+      5_000.times do
+        now += 1.millisecond
+        tree.shard.record(now) { |time| tree.shard.attempt { tree.execute(Request.new("set", "a.x", "v", {"ttl_ms" => 86_400_000_i64.as(Tremula::Value)}), time); keep } }
+      end
+      tree.shard.expiry_heap_size.should be <= 128
+    end
+    # Several in one.
+    tree.shard.attempt do
+      5_000.times { |i| tree.execute(Request.new("set", "a.y", "v", {"ttl_ms" => (86_400_000_i64 + i).as(Tremula::Value)}), now) }
+      true
+    end
+    tree.shard.expiry_heap_size.should be <= 130
+    tree.engine.pttl("a.y", now).should eq 86_404_999
+    tree.shard.sweep(now + 2.days).should eq 2
+  end
+
+  # A write to something large costs about as much memory as one to something small, and a batch about as much as its
+  # writes without the possibility to undo them.
+  COLLECTIONS.each_key do |name|
+    it "costs the same however large a #{name} is" do
+      now = Time.utc(2030, 1, 1)
+      random = Random.new(5)
+      small, large = {100, 60_000}.map do |size|
+        tree = Tree.new
+        fill(tree, name, size, now)
+        requests = Array.new(200) { any_write(name, random, size) }
+        # Growing is as rare as ever, but the first one may be due.
+        2.times { requests.each { |request| tree.shard.attempt { tree.execute(request, now); false } } }
+        single = allocated { requests.each { |request| tree.shard.attempt { tree.execute(request, now); false } } }
+        batch = allocated { tree.shard.attempt { requests.each { |request| tree.execute(request, now) }; false } }
+        {single, batch}
+      end
+      large[0].should be < small[0] * 2 + 200_000
+      large[1].should be < small[1] * 2 + 2_000_000
+    end
   end
 
   it "costs the same however much there is" do

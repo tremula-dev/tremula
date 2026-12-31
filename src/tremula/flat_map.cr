@@ -191,6 +191,35 @@ module Tremula
       end
     end
 
+    # Whether this is the first of two entries, which are in the order in which they were added.
+    def first_of_two?(key : String) : Bool
+      @slots.nil? && @size == 2 && @k0 == key
+    end
+
+    # Adds an entry before the only one.
+    def put_first(key : String, value : V) : Nil
+      if @slots.nil? && @size == 1
+        @k1, @v1, @h1 = @k0, @v0, @h0
+        @k0, @v0, @h0 = KeyIntern.intern(key, hash_bytes(key.to_slice)), value, hash_bytes(key.to_slice)
+        @size = 2
+      else
+        self[key] = value
+      end
+    end
+
+    # Goes back to how two entries are stored, in this order, after a third one is gone.
+    def shrink(first : String, second : String) : Nil
+      v0, v1 = self[first], self[second]
+      clear
+      self[first] = v0
+      self[second] = v1
+    end
+
+    # What adding a third one does before that.
+    def grow : Nil
+      promote_to_table! unless @slots
+    end
+
     def each(& : String, V ->) : Nil
       return if @size == 0
       if slots = @slots

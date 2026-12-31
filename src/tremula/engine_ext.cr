@@ -222,7 +222,7 @@ module Tremula
       shard, segments, owner_key = same_shard(dest_path, source_paths)
       shard.synchronize do
         result = Data::Bitmap.bit_op(op, source_paths.map { |path| shard.get_bytes(parse_path(path), now) })
-        shard.set(segments, result, owner_key: owner_key, now: now)
+        shard.put_large(segments, result, owner_key, now)
         result.bytesize.to_i64
       end
     end

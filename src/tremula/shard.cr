@@ -1061,10 +1061,13 @@ module Tremula
       when Pathological::KeySegment
         put_child(container, container.map?.not_nil!, segment.key, node)
       when Pathological::IndexSegment
-        list = writable_list(container)
+        list = container.list?.not_nil!
         index = resolve_index(list, segment).not_nil!
+        @undo.try do |undo|
+          undo.steps << Undo::ReplaceStep.new(list, index, list[index])
+          undo.fresh << node
+        end
         settle(node.total_bytes - release_item(list[index]))
-        @undo.try(&.fresh.<<(node))
         list[index] = node
       end
     end
@@ -1073,6 +1076,7 @@ module Tremula
     private def put_child(parent : Node, map : MapData, key : String, node : Node) : Nil
       old = map[key]?
       if undo = @undo
+        undo.steps << Undo::GrownStep.new(map) if old.nil? && map.inline? && map.size == 2
         undo.steps << Undo::ChildStep.new(map, key, old)
         settle(-old.total_bytes) if old
       elsif old
@@ -1088,10 +1092,11 @@ module Tremula
 
     private def unlink(parent : Node, key : String) : Nil
       map = parent.map? || return
+      first = map.first_of_two?(key)
       removed = map.delete(key) || return
       parent.own_bytes -= Node.entry_bytes(key)
       if undo = @undo
-        undo.steps << Undo::ChildStep.new(map, key, removed)
+        undo.steps << Undo::ChildStep.new(map, key, removed, first)
         settle(-(removed.total_bytes + Node.entry_bytes(key)))
       else
         settle(-(removed.release!(@slab) + Node.entry_bytes(key)))
@@ -1104,8 +1109,11 @@ module Tremula
       case segment = segments.last
       when Pathological::KeySegment then unlink(@trail.last, segment.key)
       when Pathological::IndexSegment
-        list = writable_list(@trail.last)
-        settle(-release_item(list.delete_at(resolve_index(list, segment).not_nil!)))
+        list = @trail.last.list?.not_nil!
+        index = resolve_index(list, segment).not_nil!
+        item = list.delete_at(index)
+        @undo.try { |undo| undo.steps << Undo::RemoveStep.new(list, index, item) }
+        settle(-release_item(item))
       end
       commit
     end
@@ -1198,13 +1206,16 @@ module Tremula
     private def schedule(node : Node, segments : Path) : Nil
       @has_idle_ttl.set(true, :release) if node.idle_ttl_ms
       at = node.expires_at || return
+      if undo = @undo
+        # Whether it stays is only known at the end.
+        undo.reminders << {node, segments}
+        return
+      end
       queued = node.queued_at
       return if queued && queued <= at
       node.queued_at = at
       heap = heap_for(segments)
-      if @undo
-        # What is gone may come back.
-      elsif heap.same?(@guarded)
+      if heap.same?(@guarded)
         @guarded_check = drop_stale_reminders(heap) if heap.size >= @guarded_check
       elsif heap.size >= @heap_check
         @heap_check = drop_stale_reminders(heap)
