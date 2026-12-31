@@ -34,8 +34,8 @@ class Tremula::Shard
     {object_node(object, now).try { |node| Storage::NodeCodec.encode(node) }, *expiry_within(object, nil, now)}
   end
 
-  def alone?(depth : Int32) : Bool
-    !@undo.not_nil!.places(depth) { }.nil?
+  def alone?(object : Path) : Bool
+    @undo.not_nil!.places(object.size) { }.try(&.separate?(object)) || false
   end
 
   # Everything at a depth, also what has expired.
@@ -255,8 +255,8 @@ describe "Shard#attempt" do
           after = tree.data
           tree.shard.as_before { tree.data.should eq data }
           {1, 2, 3}.each do |depth|
-            alone[tree.shard.alone?(depth)] += 1
             (before[depth - 1] | tree.shard.everything(depth)).shuffle(random).each do |object|
+              alone[tree.shard.alone?(object)] += 1
               seen = tree.shard.as_before(object, time) { tree.shard.seen(object, time) }
               expected = tree.shard.as_before { tree.shard.seen(object, time) }
               {tree.in_order(seen[0]), seen[1], seen[2]}.should eq({tree.in_order(expected[0]), expected[1], expected[2]})
@@ -270,7 +270,8 @@ describe "Shard#attempt" do
       tree.shard.sweep(now) if i % 20 == 0
     end
     # Most of it doesn't have to be taken back as a whole.
-    alone[true].should be > alone[false]
+    alone[true].should be > alone[false] * 2
+    alone[false].should be > 1_000
     differ.should be > 5_000
   end
 

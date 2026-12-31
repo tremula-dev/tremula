@@ -43,6 +43,9 @@ module Tremula
         # The first step that has replaced what is here from above, and what was here until then.
         getter replaced = Int32::MAX
         getter former : Node?
+        # Whether something that isn't a map took the place of one here, or the other way around. What is below has to be
+        # taken back together with everything else.
+        property? converted = false
         @children : Hash(String, Place)?
 
         def initialize(@depth : Int32 = 0, @parent : Place? = nil)
@@ -115,8 +118,11 @@ module Tremula
                 return false if depth < @depth
                 next
               end
-              return false if step.is_a?(ContentStep) && step.map?
-              place.at(step.depth)[step.key].replace(j, step.other) if place && step.is_a?(ChildStep)
+              next unless place
+              case step
+              when ContentStep then place.at(step.depth).converted = true if step.map?
+              when ChildStep   then place.at(step.depth)[step.key].replace(j, step.other)
+              end
             end
           end
           note_expiries
@@ -161,6 +167,16 @@ module Tremula
         private def states_of(mark : Int32) : Range(Int32, Int32)
           following = @undo.marks[mark + 1]?
           @undo.marks[mark].states...(following ? following.states : @undo.states.size)
+        end
+
+        # Whether this object can be taken back by itself.
+        def separate?(object : Path) : Bool
+          place = @root
+          object.each do |segment|
+            return false if place.converted?
+            place = place[segment.as(Pathological::KeySegment).key]? || return true
+          end
+          true
         end
 
         def place?(object : Path) : Place?
@@ -258,7 +274,7 @@ module Tremula
     # Like `as_before`, but the block may only look at this object, with those methods that are given it by itself.
     def as_before(object : Path, now : Time, & : -> T) : T forall T
       places = @undo.not_nil!.places(object.size) { }
-      return as_before { yield } unless places
+      return as_before { yield } unless places && places.separate?(object)
       place = places.place?(object)
       node, expiry = places.find(@root, object, now)
       places.rewind(place) if place
@@ -276,7 +292,7 @@ module Tremula
       extra = 0
       # Looking for the steps of each object isn't more than going there and back a few times.
       places = @undo.not_nil!.places(object.size) { extra = 4 * undo_weight }
-      return extra + undo_weight unless places
+      return extra + undo_weight unless places && places.separate?(object)
       extra + (places.place?(object).try { |place| places.weight(place) } || 0) + object.size
     end
 
