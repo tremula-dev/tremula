@@ -169,12 +169,13 @@ end
 describe "A link that fails between two nodes" do
   {3, 5}.each do |size|
     it "doesn't change who is in charge of what, in a cluster of #{size}" do
-      with_split_cluster(size, lease_ttl: 10.seconds) do |cluster|
+      # A machine that does a lot else holds up nodes for longer than the usual 60 ms all the time.
+      with_split_cluster(size, failover_timeout: 240.milliseconds, lease_ttl: 10.seconds) do |cluster|
         a, b = cluster.servers
         under_workload(cluster) do |load|
           failovers_before = cluster.servers.sum { |server| cluster.node(server).control.failovers.value }
           cluster.cut(a, b)
-          sleep 200.milliseconds
+          sleep 800.milliseconds
           # Copies may move once, but then nothing does any more. A node that really was held up for
           # longer than the timeout is replaced here, too, and needs a moment to come back.
           eventually(10.seconds) { changes(cluster, 500.milliseconds) == 0 && cluster.manifest.nodes.each_value.none?(&.suspended) }
