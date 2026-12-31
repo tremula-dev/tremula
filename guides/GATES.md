@@ -184,33 +184,107 @@ client.get("orders.7")    # the application itself
 - Subscriptions keep the identity that they were opened with.
 - Tremula believes the application. Whoever has its token can leave out the identity or make one up, so clients that aren't trusted must not connect
   to Tremula directly.
-- **`check-change` applies to everybody**, because the data has to be valid for everybody. So does `--methods-only`.
+- **`check-change` applies to everybody**, because the data has to be valid for everybody. So does `methods-only`.
 - Nodes tell each other on whose behalf a request is. If one doesn't, nothing is done (`TRYAGAIN`): it is never taken for the application.
 
 An identity is a `value` like any other: a text is `text`, and maps and lists are CBOR. `context.token-name` is the name of the token, for those who want to tell
 applications apart.
 
-## Options
+## Attaching one
+
+What is attached to which objects belongs to the cluster, not to the options of its nodes. Commands change it, without a restart:
+
+```text
+> plugin attach orders.* order target/order.wasm settings=rules.txt mode=report
+{"digest": "91c1…", "changed": true, "unconfirmed": []}
+> plugin attach orders.* order mode=enforce
+{"digest": "0f3a…", "changed": true, "unconfirmed": [], "before": {"checked": 12034, "refused": 0, "failed": 0, "problems": []}, "late": {"checked": 3, …}}
+> plugin list
+> plugin rollback orders.* order
+> plugin detach orders.* order
+> plugin prune
+```
+
+`plugin attach PATTERN NAME [COMPONENT]` adds a plugin, or replaces the one with this pattern and name. Whatever isn't given stays as it is, so the second line only
+changes the mode. The component and the settings are files, which the shell uploads, or hashes of what is stored already.
+
+- `settings` is any file. The component gets its content in `setup.configure`, once for each instance, and Tremula doesn't look at it. So one component can serve several
+  patterns with different rules, in whatever format it likes. If it returns an error, the plugin isn't attached.
+- `NAME` appears in errors and metrics.
+- `mode=report` refuses nothing. See [below](#starting-to-use-one).
+- `instructions=N` and `isolated=true` are the limits of a call, like `--object-instructions` and `--object-isolation`.
+
+Only the application itself may do any of this: with a token that has `a` on `*`, or without tokens, and [without an identity](#who-somebody-is). Components aren't
+signed. Whoever has such a token decides what is run in the slots, within the limits of a component.
+
+The program has the same as `client.plugin_put`, `plugin_attach`, `plugin_roll_back`, `plugin_detach`, `plugin_list`, and `plugin_prune`.
+
+Several gates can match the same object. All have to accept: first those that authorize, then those that check, each in this
+order: [`methods-only`](#only-methods), then the others in the order in which they were attached. Replacing one keeps its place. The first one that refuses ends it.
+
+### What happens then
+
+1. The node that gets the command looks whether the component can be used at all, and announces the change in the manifest.
+2. All nodes load and compile it. The old version stays in use. If one of them can't use it, the change is cancelled (`BADPLUGIN`, with the name of the node), and also if
+   one isn't ready within 30 seconds (`NOTREADY`).
+3. If it is a gate that checks changes, and is enforced, it is asked about all objects that are there already. If it refuses any of them, the change is cancelled with a summary
+   (`INVALIDDATA`). With `force`, it goes on.
+4. A second manifest makes it effective, for all plugins of the cluster at once. The command waits until every node has confirmed that it goes by it.
+5. What has changed between 3 and 4 is checked again.
+
+There is one change at a time. Others get `SWITCHING` meanwhile.
+
+**If anything goes wrong before the fourth step, nothing has changed.** If the node with the command crashes, others cancel the change: when it has been given up by the cluster, or hasn't been heard
+for 30 seconds. From the fourth step on, the change is made. If the connection is lost, `plugin list` tells which it was, and the same command can be repeated: it does nothing if everything is that way already.
+
+**What is guaranteed** once `plugin attach` of an enforced gate has returned:
+
+- Each further write is judged by the new version, on whatever node, also after failures, restarts, and a restart of the whole cluster.
+- Every object that was there is valid, except what the result lists: `before` has what was refused in step 3, which can only be something with `force`, and `late` what was written by step 5
+  without having been judged by the new version. Those writes were confirmed, so they stay, and it is up to you to repair them. `late` is nearly always without problems,
+  because there are only milliseconds between the steps. If the old version was as strict, it always is.
+  Its `checked` counts what it had to look at again. Both list up to 20 problems. `gates` in the shell finds all of them.
+- If `unconfirmed` isn't empty, these nodes haven't confirmed the change within another 30 seconds, although the others can still hear them. Until they do, they may judge by the old version. Repeating the command doesn't
+  check again. Use `gates` once they respond.
+
+While a change is going on, each write is judged by one version, never by none: that of the primary at this moment. So for a moment, two slots can use different ones.
+
+### Nodes that don't respond, and new ones
+
+- A node that is dead or cut off loses its slots after its lease, as ever, and is removed from the cluster, by default after about 15 seconds. Then the change goes on without it. When it comes back, it starts over with
+  what is attached by then. The 30 seconds are for nodes that are alive, but can't get ready, for example because they can't read the object store.
+- A node only gets slots once it has everything that is attached. `missing_on` in `plugin list` has the names of those that lack something. If no node has it, such as when the
+  object store has lost a component, slots are still assigned, and what needs the plugin fails with `NOGATE`. Everything else works.
+- A primary only judges with exactly the version in the manifest, never with another one that it has.
+
+### Going back, and cleaning up
+
+The version before the last change is kept for each plugin, with its settings and limits, so `plugin rollback` needs no file. It is a change like any other, with the same checks, and doing it twice leads back. Detaching a plugin ends that: there is
+no former version afterwards.
+
+Components and settings are stored under their hash in `plugins/` of the object store, up to 16 MiB each. `plugin prune` deletes those that are neither attached, nor a former version, nor part of a change that is going on. That includes
+what was only uploaded with `plugin put`. Nothing is ever deleted without this command.
+
+### Options of the server
 
 ```text
 tremula --store=... --object-class='orders.*=gate.wasm,settings=rules.txt,mode=report,name=order-rules'
 ```
 
-- `settings` is any file. The component gets its content in `setup.configure`, once for each instance, and Tremula doesn't look at it. So one component can serve several
-  patterns with different rules, in whatever format it likes. If it returns an error, the server doesn't start.
-- `name` appears in errors and metrics. By default, it is the name of the file.
-- `mode=report` refuses nothing. See [below](#starting-to-use-one).
+This is for a new cluster, and for a single node on which you develop. `--object-class` and `--methods-only` attach to a new cluster what they say, before anybody can write to it. As long as
+the cluster has never had a node with another name, and nobody has used a `plugin` command that changes something, they replace the list with each start. There is no check of what is there then.
 
-Several gates can match the same object. All have to accept: first those that authorize, then those that check, each in this
-order: `--methods-only`, `--object-class`, and within these as they are listed. The first one that refuses ends it.
+After that, the cluster decides. A node with other options logs a warning, and goes by what the cluster says. So a node that restarts with an old file changes nothing.
+Leaving out all options doesn't detach anything. Use `plugin detach`.
 
 ## Only methods
 
 ```text
-tremula --store=... --methods-only='sales.*' --object-class='sales.*=flash_sale.wasm'
+> plugin attach sales.* flash_sale flash_sale.wasm
+> plugin attach sales.* methods-only
 ```
 
-Then everything except `call` is refused for these objects, including writes above them that would change them. This needs no plugin.
+Then everything except `call` is refused for these objects, including writes above them that would change them. This needs no component. For a new cluster, `--methods-only='sales.*'` does the same.
 
 ## Which writes are checked
 
@@ -278,26 +352,22 @@ Gates fail closed:
 | `DENIED` | `authorize` has refused it |
 | `GATEFAILED` | The gate has crashed, or exceeded its limits |
 | `GATELIMIT` | The request is about too many objects |
-| `NOGATE` | This node doesn't have a gate that the data needs |
+| `NOGATE` | This node doesn't have a gate or a class that the data needs |
 
 - **Replicas and recovery don't ask gates** about writes that were accepted once, so a broken gate can't stop them. Failover works
   as usual.
-- **Nodes know which gates there are**, because the [manifest](PROTOCOL.md#what-the-manifest-knows-about-plugins) of the cluster has a list of them. If a node without one
-  becomes the primary, reads and writes that it is about fail with `NOGATE`, instead of being let through. Everything else works. To get rid of a gate
-  for good, remove it from all nodes and start them with `--drop-gate=PATTERN=NAME` once.
+- **All nodes know which gates there are**, because the [manifest](PROTOCOL.md#what-the-manifest-knows-about-plugins) of the cluster says so. If a node lacks one, reads and writes that it is
+  about fail with `NOGATE`, instead of being let through. `plugin detach` gets rid of one that can't be repaired, and needs nothing but the manifest.
 - **After a network split**, writes that only the old primary had are checked again before they are added. What is no
   longer valid counts as `conflicting_writes`. Whether those who made them were allowed to do that isn't asked again, because it was
   decided when they were made.
-- If a node has another component, other settings, or another mode than the list says, it logs a warning, and the `digest` in the metrics differs. During a
-  restart of one node after the other, each write is checked by the version of the primary.
 
 ## Starting to use one
 
 The cluster needs storage format 2. If it was created by an older version or without gates, replace all nodes with the new version first, and then run
-[`upgrade`](OPERATIONS.md#upgrades). Before that, nodes with gates refuse to start.
+[`upgrade`](OPERATIONS.md#upgrades). Before that, `plugin` commands fail, and nodes with options for plugins refuse to start.
 
-1. Add the gate with `mode=report` to one node after the other. An enforced gate applies to the whole cluster as soon as the first node has it, so
-   objects on the others couldn't be changed in the meantime. In this mode, it refuses nothing, but counts what it would refuse in `tremula_gate_refused_total`, and logs
+1. Attach the gate with `mode=report`. Then it refuses nothing, but counts what it would refuse in `tremula_gate_refused_total`, and logs
    examples, at most one per second for each gate.
 2. Check what is there already. This changes nothing, and holds up each slot only for one object at a time. It needs
    admin permission:
@@ -307,27 +377,27 @@ The cluster needs storage format 2. If it was created by an older version or wit
    {"checked": 12034, "refused": 2, "failed": 0, "problems": [{"path": "orders.17", "gate": "order", "code": "REFUSED", "problem": "invalid: missing field `total`"}, ...]}
    ```
 
-3. Remove `mode=report`.
+3. Repair that, and attach it with `mode=enforce`. This checks everything once more.
+
+A gate that authorizes is effective at once. Nothing can be checked in advance, so use `mode=report` first here, too.
 
 The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, `tremula_gate_failed_total`, and `tremula_gate_unasked_total` (requests of the application itself, which `authorize` wasn't asked about), with the labels `pattern`, `gate`, `mode`, and `digest`.
 
 ## Restoring
 
-`tremula restore` restores everything, whatever gates say. Then it asks them about each object, like `gates` does:
+A backup has the components and settings, and the restored cluster has the same plugins as the one before, including the former versions. `tremula restore` restores everything, whatever gates say. Then it asks them about each object, like `gates` does:
 
 ```text
-$ tremula restore --from=s3://backups/shop --store=s3://bucket/shop-2 --config=server.yml
+$ tremula restore --from=s3://backups/shop --store=s3://bucket/shop-2
 Restored 20260131T235959Z ... into 256 slots. Start nodes with --store=s3://bucket/shop-2 to use it
   orders.17: REFUSED invalid: missing field `total` (gate order)
 gates checked=12034 refused=1 failed=0 complete=true
 ```
 
-- It needs the components, from `--config` or `--object-class`. The backup knows which gates there were, but doesn't have them. Each object of an
-  enforced gate that isn't given counts as `failed` (`NOGATE`).
 - Problems don't undo anything, and the exit status is still 0. With `--strict`, it is 3 if there was any problem. 1 means that there is no new cluster.
-- The last line always looks like this, so scripts can use it. `complete=false` means that a gate with `mode=report` wasn't given, or that the check was
-  interrupted. If there are no gates, the line is missing.
-- `--drop-gate=PATTERN=NAME` leaves a gate out of the new cluster.
+- The last line always looks like this, so scripts can use it. `complete=false` means that the check was
+  interrupted, or that a gate with `mode=report` couldn't be loaded. For an enforced one, all of its objects count as `failed` (`NOGATE`). If there are no gates, the line is missing.
+- A change that was going on during the backup isn't part of it. `tremula backup --verify` reads the components, too.
 
 ## What it costs
 
@@ -347,8 +417,7 @@ Inside one slot, without network, log files, or replicas (release build, Apple s
 Without an identity, a `get` of a plain path takes a shorter way, on which finding out that a gate is only to be counted takes about 15 ns, 4 of them for the counter.
 With an identity, a request takes the longer way, and has a few more bytes.
 
-Components are compiled when the node starts, not with the first call. That takes about 10 ms for each. There is also an instance for each worker by then, and
-instances are used again (except with `--object-isolation`).
+Components are compiled before they are used, not with the first call, and there is an instance for each worker by then. Instances are used again (except with `isolated`).
 
 One node with `--write-consistency=eventual`, so that nothing waits for the object store, and `set` of the note, six interleaved rounds:
 
@@ -380,5 +449,4 @@ Other programs were using the machine, so differences of about 10% mean nothing,
 
 ## Missing
 
-- Changing gates without a restart, and distributing them.
 - Rules about several objects at once. A gate only sees its own object.

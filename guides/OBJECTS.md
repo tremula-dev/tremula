@@ -4,7 +4,7 @@ This is a prototype. A *class* is a WebAssembly component that is attached to a 
 matches is an *object* with the methods of that class:
 
 ```text
-tremula --store=... --object-class='sales.*=examples/objects/flash-sale/flash_sale.wasm'
+> plugin attach sales.* flash_sale examples/objects/flash-sale/flash_sale.wasm
 ```
 
 ```crystal
@@ -21,7 +21,10 @@ Methods are for what guards can't express: decisions that depend on several valu
 when something expires, and rules that no client may get around. [Gates](GATES.md) are the other half of the last one: plugins that
 validate whatever changes an object, in any way they like, and decide who may read and write it. One component can be both.
 
-They need [storage format 2](PROTOCOL.md#versions). A new cluster that is started with them has it. In others, run
+That is a command of `tremula shell`. [Attaching one](GATES.md#attaching-one) has all about it, because it is the same for gates. All nodes get the class at once, and its next version in the same way, while the cluster is in use.
+For a new cluster, or a single node to develop with, there is an option: `tremula --store=... --object-class='sales.*=flash_sale.wasm'`.
+
+They need [storage format 2](PROTOCOL.md#versions). A new cluster that is started with the option has it. In others, run
 [`upgrade`](OPERATIONS.md#upgrades) once all nodes have this version.
 
 ## Writing a class
@@ -33,7 +36,7 @@ is an example in Rust, built with `cargo build --release --target wasm32-wasip2`
   must not match the same object.
 - Paths are relative to the object. There is no way to reach anything outside of it.
 - State belongs in the tree. An instance is reused for other objects and calls, so what a class keeps in its own
-  memory can turn up anywhere. `--object-isolation` prevents that, but is slow.
+  memory can turn up anywhere. `isolated=true` prevents that, but is slow.
 - `context.now` is the time of the call, `context.random-id` a random id, `context.identity` [the user](GATES.md#who-somebody-is) that
   the application calls the method for, if it says so, and `context.token-name` the name of its token, on whatever node. There are no files, no network, and
   no environment.
@@ -77,8 +80,15 @@ changes and the removal are one entry. The node is still there during the call.
   so on up to 30 s. Until then, writes and calls for that object fail with `OVERDUE`. Deleting the whole object
   is always possible.
 - If the object itself expires, or something above it, everything goes without a call.
-- Which patterns need this is part of the data of a slot. A primary without the class doesn't remove such nodes. There is
-  no way yet to take that back when a class is no longer used.
+- Which patterns need this is part of the data of a slot. A primary without the class doesn't remove such nodes.
+- **If the class is detached**, or its next version has no `expiry`, whatever expires in its objects is removed like all other data, and nobody is called. That includes
+  what the class has failed for until then. A hold would be gone without its stock coming back, so let holds run out before you detach it.
+
+### A new version
+
+- Calls that were made before are done. Each further one runs the new version, on whatever node, once `plugin attach` has returned.
+- State stays as it is. A new version has to understand what the old one has written, also because `plugin rollback` can lead back to it.
+- Something that is waiting for its expiry is handled by the version of that moment.
 
 ## Memory limits and network splits
 
@@ -91,6 +101,5 @@ changes and the removal are one entry. The node is still there during the call.
 
 ## Missing
 
-- Distributing classes, and changing them without a restart.
-- Handlers for conflicts, and moving objects to a new version of their class.
+- Handlers for conflicts, and converting objects for a new version of their class.
 - `call` in a batch.

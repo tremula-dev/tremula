@@ -55,7 +55,7 @@ When authentication is enabled (`--acl-file` / `--acl`), every operation require
 - **Write (`w`):** all mutating data operations, `batch`, `lease.*`, `stream.group.*` writes
 - **Call (`c`):** `call`. `w` doesn't include it, nor the other way round
 - **Subscribe (`s`):** `stream.follow`, `watch`, `live_query`
-- **Admin (`a`):** `flush`, `save`, `shard.set_depth`, `shard.del_depth`, `index.create`, `index.drop`, `gate.check`, `cluster.topology`, `cluster.drain`, `cluster.upgrade` (cluster admin commands require `a` on `*`)
+- **Admin (`a`):** `flush`, `save`, `shard.set_depth`, `shard.del_depth`, `index.create`, `index.drop`, `gate.check`, `plugin.*`, `cluster.topology`, `cluster.drain`, `cluster.upgrade` (`plugin.*` and the cluster admin commands require `a` on `*`)
 
 ### Batchability
 
@@ -702,6 +702,30 @@ Asks the gates whether they would accept the objects at or below the path as the
 - **Path:** optional (default: everything) | **Value:** none | **Options:** `examples` int (default 20) | **ACL:** `a` on the path | **Batchable:** no
 - **Returns:** `{"checked" => Int64, "refused" => Int64, "failed" => Int64, "problems" => [{"path" => String, "gate" => String, "code" => String, "problem" => String}]}`.
 
+### `plugin.put`
+Stores a component or its settings under its hash. That alone changes nothing. For this and the next four, see [Attaching a gate](GATES.md#attaching-one).
+- **Path:** forbidden | **Value:** `bytes` or `text`, at most 16 MiB | **Options:** none | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"digest" => String, "bytes" => Int64}`. **Errors:** `TOOBIG`, `NOSTORE`, `SWITCHING`.
+
+### `plugin.attach`
+Attaches a component to all objects that match a pattern, or changes the one with this pattern and name, on all nodes.
+- **Path:** forbidden | **Value:** none | **Options:** `pattern` text and `name` text (required), `component` and `settings` text (hashes of `plugin.put`), `mode` text (`enforce` or `report`), `instructions` int (1,000 to 100,000,000,000), `isolated` bool, `former` bool (the version before the last change; all but `force` is ignored then), `force` bool | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"digest" => String, "changed" => Bool, "unconfirmed" => Array(String)}`, and for an enforced gate that checks changes `before` and `late` like the result of `gate.check`.
+- **Errors:** `BADPLUGIN`, `INVALIDDATA`, `NOTREADY`, `SWITCHING`, `NOSTORE`: nothing has changed. After `TRYAGAIN`, or if the connection was lost, look at `plugin.list` or repeat it.
+
+### `plugin.detach`
+- **Path:** forbidden | **Value:** none | **Options:** `pattern` text and `name` text (required) | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"changed" => true, "unconfirmed" => Array(String)}`. **Errors:** `BADPLUGIN`, `SWITCHING`.
+
+### `plugin.list`
+- **Path:** forbidden | **Value:** none | **Options:** none | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"plugins" => [{"pattern", "name", "component", "settings", "interfaces", "mode", "instructions", "isolated", "digest", "missing_on" => Array(String), "former" => map?}], "stored" => [{"digest" => String, "used" => Bool}]}`, and `"pending" => {"node", "plugins", "problems"}` during a change.
+
+### `plugin.prune`
+Deletes stored components and settings that are neither attached, nor a former version, nor part of a change.
+- **Path:** forbidden | **Value:** none | **Options:** none | **ACL:** `a` on `*`, without an identity | **Batchable:** no
+- **Returns:** `{"deleted" => Array(String)}`.
+
 ### `cluster.drain`
 Marks a node as leaving so the cluster hands off all of its primary and replica slots to other nodes before shutdown.
 - **Path:** forbidden | **Value:** `text?` (target node name; defaults to the receiving node) | **Options:** none | **ACL:** `a` on `*` | **Batchable:** no
@@ -729,7 +753,11 @@ Advances the cluster's active storage/wire format to the highest format supporte
 | `DENIED` | A gate doesn't let the user with this identity do this with this object | Stays open |
 | `GATEFAILED` | A gate couldn't decide, so nothing has happened | Stays open |
 | `GATELIMIT` | Too many objects in one request for gates to look at | Stays open |
-| `NOGATE` | The node lacks a gate that the data needs | Stays open |
+| `NOGATE` | The node lacks a gate or a class that the data needs | Stays open |
+| `BADPLUGIN` | A component or its settings can't be used, or there is no such plugin. Nothing has changed | Stays open |
+| `INVALIDDATA` | A new gate would refuse what is there already. Nothing has changed | Stays open |
+| `NOTREADY` | A node couldn't load a new plugin in time. Nothing has changed | Stays open |
+| `SWITCHING` | Somebody else is changing the plugins, or this change was cancelled | Stays open |
 | `OOM` | Memory limit reached and nothing can be evicted | Stays open |
 | `CROSSSLOT` | Paths in one `batch`, `hll.merge`, or `bit.op` belong to different slots | Stays open |
 | `BUSYGROUP` | Consumer group already exists | Stays open |
