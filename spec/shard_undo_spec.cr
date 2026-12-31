@@ -4,6 +4,37 @@ require "./objects/random_writes"
 
 private alias Request = Tremula::Wire::Request
 
+class Tremula::Shard
+  private class Undo
+    # So that looking at a single object is tried with a few writes, too.
+    private def few? : Bool
+      @marks.size < 2
+    end
+  end
+
+  # All that somebody can find out about an object.
+  def seen(object : Path, now : Time) : {Value, Bool, Time?}
+    {object_node(object, now).try { |node| Storage::NodeCodec.encode(node) }, *expiry_within(object, nil, now)}
+  end
+
+  def alone?(depth : Int32) : Bool
+    !@undo.not_nil!.places(depth) { }.nil?
+  end
+
+  # Everything at a depth, also what has expired.
+  def everything(depth : Int32) : Array(Path)
+    found = [{@root, Path.new}]
+    depth.times do
+      found = found.flat_map do |node, path|
+        below = Array({Node, Path}).new
+        node.map?.try(&.each { |key, child| below << {child, path + [Pathological::KeySegment.new(key).as(Pathological::PathSegment)]} })
+        below
+      end
+    end
+    found.map(&.[1])
+  end
+end
+
 private class Tree
   getter engine = Tremula::Engine.new(shard_count: 1)
   getter dispatcher : Tremula::Commands::Dispatcher
@@ -25,7 +56,7 @@ private class Tree
   end
 
   # Sets are the same in any order, but clients see it. Large maps have none.
-  private def in_order(value : Tremula::Value) : Tremula::Value
+  def in_order(value : Tremula::Value) : Tremula::Value
     items = Array(Tremula::Value).new
     case value
     when Set(Tremula::Value)   then value.each { |item| items << Exact.of(item) }
@@ -58,6 +89,10 @@ private def options(**pairs) : Hash(String, Tremula::Value)
   result = Hash(String, Tremula::Value).new
   pairs.each { |key, value| result[key.to_s] = value.is_a?(Int32) ? value.to_i64 : value }
   result
+end
+
+private def values_of(pairs) : Tremula::Value
+  Tremula::ValueHelpers.coerce(pairs)
 end
 
 private def values(range, &) : Tremula::Value
@@ -170,6 +205,56 @@ describe "Shard#attempt" do
     # Memory outside of the heap isn't freed by itself.
     tree.shard.@slab.live_bytes.should eq plain.shard.@slab.live_bytes
     (RandomWrites::OPS - worked.keys).should be_empty
+  end
+
+  it "shows a single object as it was, whatever has happened to it and others" do
+    random = Random.new(ENV["SEED"]?.try(&.to_i) || 13)
+    writes = RandomWrites.new(random)
+    tree = Tree.new
+    now = Time.utc(2030, 1, 1)
+    alone = Hash(Bool, Int32).new(0)
+    differ = 0
+    names = %w[a a.x a.y a.x.list a.x.set a.x.zset a.x.stream a.x.n a.x.lease a.y.b a.y.b.c a.y.bits a.list a.list[0] a.list[0].k a.hll b b.z b.z.n b.z.ts b.lease c]
+    rare = %w[a b c a.x]
+    3_000.times do |i|
+      now += random.rand(20).milliseconds
+      requests = Array.new(random.rand(2..12)) do
+        op = {RandomWrites::OPS.sample(random), "merge", "set"}.sample(random)
+        path = names.sample(random)
+        path = names.sample(random) if rare.includes?(path) && random.next_bool
+        child = RandomWrites.child(op)
+        path = "#{path}.#{child}" if child && !path.ends_with?(child) && !path.ends_with?(']') && random.rand(4) > 0
+        request = writes.request(op, path, tree.shard.version.to_i64)
+        op == "merge" && random.next_bool ? Request.new("merge", path.partition('.')[0], values_of({"x" => {"n" => 1, "m" => {"b" => 2}}, "y" => {"b" => {"c" => i}}, "w#{i % 5}" => {"n" => 1}})) : request
+      end
+      requests << Request.new("flush") if random.rand(200) == 0
+      before = {1, 2, 3}.map { |depth| tree.shard.everything(depth) }
+      tree.shard.record(now) do |time|
+        tree.shard.attempt do
+          requests.each do |request|
+            # Reading restarts idle expiries.
+            tree.execute(Request.new("get", names.sample(random)), time) if random.rand(4) == 0
+            tree.execute(request, time)
+          end
+          after = tree.data
+          {1, 2, 3}.each do |depth|
+            alone[tree.shard.alone?(depth)] += 1
+            (before[depth - 1] | tree.shard.everything(depth)).shuffle(random).each do |object|
+              seen = tree.shard.as_before(object, time) { tree.shard.seen(object, time) }
+              expected = tree.shard.as_before { tree.shard.seen(object, time) }
+              {tree.in_order(seen[0]), seen[1], seen[2]}.should eq({tree.in_order(expected[0]), expected[1], expected[2]})
+              differ += 1 unless expected == tree.shard.seen(object, time)
+            end
+          end
+          tree.data.should eq after
+          random.rand(3) > 0
+        end
+      end
+      tree.shard.sweep(now) if i % 20 == 0
+    end
+    # Most of it doesn't have to be taken back as a whole.
+    alone[true].should be > alone[false]
+    differ.should be > 5_000
   end
 
   it "undoes only the inner one of two" do

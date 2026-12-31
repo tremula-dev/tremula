@@ -18,6 +18,14 @@ module Tremula
           @own_bytes = @node.own_bytes
         end
 
+        getter node : Node
+        getter expires_at : Time?
+
+        # Whether it has another expiry now.
+        def moved? : Bool
+          @node.expires_at != @expires_at
+        end
+
         # Gives this to the node, and returns what that had.
         def exchange : NodeState
           current = NodeState.new(@node)
@@ -30,6 +38,9 @@ module Tremula
       end
 
       abstract class Step
+        # How deep what it changes is: 0 for the root. See `Places`.
+        property depth = 0
+
         # Exchanges what was there before the change with what came of it.
         abstract def toggle : Nil
 
@@ -48,6 +59,9 @@ module Tremula
         # `first` tells whether what was removed was the first of a small map.
         def initialize(@map : MapData, @key : String, @other : Node?, @first : Bool = false)
         end
+
+        getter key : String
+        getter other : Node?
 
         def toggle : Nil
           current = @map[@key]?
@@ -69,6 +83,11 @@ module Tremula
       class ContentStep < Step
         def initialize(@node : Node, @owned : Bool)
           @other = @node.value
+        end
+
+        # Whether there could be anything below, before or after.
+        def map? : Bool
+          @other.is_a?(MapData) || @node.value.is_a?(MapData)
         end
 
         def toggle : Nil
@@ -153,7 +172,7 @@ module Tremula
       end
 
       # Where to go back to.
-      record Point, states : Int32, steps : Int32, reminders : Int32, dead : Int32, fresh : Int32, version : UInt64, used_bytes : Int64, dirty : Bool, flushed : Bool, clock : Time
+      record Point, marks : Int32, states : Int32, steps : Int32, reminders : Int32, dead : Int32, fresh : Int32, version : UInt64, used_bytes : Int64, dirty : Bool, flushed : Bool, clock : Time
 
       getter states = Array(NodeState).new(8)
       getter steps = Array(Step).new(4)
@@ -177,6 +196,8 @@ module Tremula
       def reuse(@start : UInt64) : self
         # Something large may have been the last.
         @states.size > MAX_KEPT ? (@states = Array(NodeState).new(8)) : @states.clear
+        @marks.size > MAX_KEPT ? (@marks = Array(Mark).new(4)) : @marks.clear
+        forget_places
         @steps.size > MAX_KEPT ? (@steps = Array(Step).new(4)) : @steps.clear
         @dead.clear
         @fresh.clear
@@ -199,7 +220,7 @@ module Tremula
         (@states.size - 1).downto(from) { |i| exchange_state(i) }
       end
 
-      private def exchange_state(i : Int32) : Nil
+      def exchange_state(i : Int32) : Nil
         @states.unsafe_put(i, @states.unsafe_fetch(i).exchange)
       end
 
@@ -248,6 +269,11 @@ module Tremula
       end
     end
 
+    # A step that changes the last node of `@trail`, unless something else is said.
+    private def add_step(undo : Undo, step : Undo::Step, depth : Int32 = @trail.size - 1) : Nil
+      undo.add(step, depth)
+    end
+
     private def new_undo : Undo
       undo = @spare_undo.try(&.reuse(@version)) || Undo.new(@version)
       @spare_undo = nil
@@ -268,8 +294,7 @@ module Tremula
 
     # How many things `as_before` has to exchange, and once more to go forward.
     def undo_weight : Int32
-      undo = @undo.not_nil!
-      undo.states.size + undo.steps.sum(&.weight)
+      @undo.not_nil!.weight
     end
 
     # Runs the block with the data as the current `attempt` has left it, within `as_before`.
@@ -290,11 +315,13 @@ module Tremula
     end
 
     private def point_of(undo : Undo) : Undo::Point
-      Undo::Point.new(undo.states.size, undo.steps.size, undo.reminders.size, undo.dead.size, undo.fresh.size, @version, @used_bytes, @dirty, undo.flushed?, @clock)
+      Undo::Point.new(undo.marks.size, undo.states.size, undo.steps.size, undo.reminders.size, undo.dead.size, undo.fresh.size, @version, @used_bytes, @dirty, undo.flushed?, @clock)
     end
 
     private def take_back(undo : Undo, point : Undo::Point) : Nil
       undo.disown
+      undo.forget_places
+      undo.marks.truncate(0, point.marks)
       undo.toggle_states(from: point.states)
       undo.states.truncate(0, point.states)
       (undo.steps.size - 1).downto(point.steps) { |i| undo.steps.unsafe_fetch(i).toggle }

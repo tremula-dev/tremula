@@ -929,6 +929,24 @@ describe "Gates" do
       copy.slot.gates.map(&.asked.get).should eq [1, 1]
     end
 
+    it "don't take back everything for each object" do
+      copy = SlotCopy.new(keeper("rules")).lead
+      copy.user = "ann"
+      {
+        (0...4_000).map { |i| ["set", "orders.n#{i}", {"owner" => "ann", "state" => "new"}] },
+        (0...4_000).map { |i| ["set", "orders.n#{i}.state", "paid"] },
+      }.each do |operations|
+        Tremula::Shard.went_back = 0
+        copy.write("batch", nil, value_of(operations))
+        Tremula::Shard.went_back.should be <= 2
+      end
+      # What they see is still what was there.
+      operations = (0...100).map { |i| ["set", "orders.n#{i}.state", i == 70 ? "new" : "sent"] }
+      copy.try("batch", nil, value_of(operations)).as(Tremula::ClientError).message.not_nil!.should contain "orders.n70)"
+      copy.get("orders.n1.state").should eq "paid"
+      copy.check_copies
+    end
+
     it "have a limit for looking around, too" do
       copy = SlotCopy.new(classes(Watcher.new("orders.*"))).lead
       copy.write("set", "orders", value_of((0...5_000).to_h { |i| {"o#{i}", 1} }))

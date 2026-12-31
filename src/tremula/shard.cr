@@ -424,7 +424,7 @@ module Tremula
         validate_concrete_path!(segments)
         raise ClientError.new("BADREQUEST", "null cannot be stored") if value.nil?
         if trace(segments, now)
-          merge_into(@trail.last, value, now, @version + 1)
+          merge_into(@trail.last, value, now, @version + 1, @trail.size - 1, (@undo.try(&.marks.size) || 0) - 1)
           commit
           if expires_at
             @trail.last.expires_at = expires_at
@@ -522,8 +522,9 @@ module Tremula
         lease.expires_at = expires_at
         new_fence = lease.map?.not_nil!["fence"]
         @undo.try do |undo|
+          undo.mark_below(undo.marks.size - 1, "fence")
           undo.preserve(new_fence)
-          undo.steps << Undo::ContentStep.new(new_fence, owned: true)
+          add_step(undo, Undo::ContentStep.new(new_fence, owned: true), @trail.size)
         end
         new_fence.value = @version.to_i64
         new_fence.version = @version
@@ -590,7 +591,7 @@ module Tremula
         node = @trail.last
         current = node.value
         raise wrong_type(node, "a boolean") unless current.is_a?(Bool)
-        @undo.try { |undo| undo.steps << Undo::ContentStep.new(node, owned: true) }
+        @undo.try { |undo| add_step(undo, Undo::ContentStep.new(node, owned: true)) }
         node.value = !current
         commit
         !current
@@ -654,7 +655,7 @@ module Tremula
       synchronize do
         if undo = @undo
           settle(Node.new_map.own_bytes - @root.total_bytes)
-          undo.steps << Undo::RootStep.new(self, @root)
+          add_step(undo, Undo::RootStep.new(self, @root))
           undo.flushed = true
           @root = Node.new_map(version: @version)
           @trail.clear
@@ -891,6 +892,8 @@ module Tremula
 
     private def find_dotted(dp : DottedPath | Pathological::EncodedPath, now : Time) : Node?
       current = @root
+      # Reading restarts idle expiries.
+      @undo.try(&.mark(dp))
       dp.size.times do |i|
         map = current.map? || raise wrong_type(current, "a map")
         current = visit(map.get_bytes?(dp.segment_bytes(i)), now) || return
@@ -900,6 +903,7 @@ module Tremula
 
     private def find(segments : Path, now : Time) : Node?
       current = @root
+      @undo.try(&.mark(segments))
       segments.each { |segment| current = visit(stored_child(current, segment), now) || return }
       current
     end
@@ -910,6 +914,7 @@ module Tremula
       @trail.clear
       @trail << current
       undo = @undo
+      undo.try(&.mark(segments))
       undo.try(&.preserve(current))
       segments.each do |segment|
         current = visit(stored_child(current, segment), now) || return false
@@ -924,6 +929,7 @@ module Tremula
       @trail.clear
       @trail << current
       undo = @undo
+      undo.try(&.mark(dp))
       undo.try(&.preserve(current))
       dp.size.times do |i|
         current = visit(current.map?.try(&.get_bytes?(dp.segment_bytes(i))), now) || return false
@@ -961,6 +967,7 @@ module Tremula
     private def find_strict(segments : Path, now : Time) : {Node, Time?}?
       current = @root
       expiry : Time? = nil
+      @undo.try(&.mark(segments))
       segments.each do |segment|
         if segment.is_a?(Pathological::KeySegment)
           raise wrong_type(current, "a map") unless current.map?
@@ -1064,7 +1071,7 @@ module Tremula
         list = container.list?.not_nil!
         index = resolve_index(list, segment).not_nil!
         @undo.try do |undo|
-          undo.steps << Undo::ReplaceStep.new(list, index, list[index])
+          add_step(undo, Undo::ReplaceStep.new(list, index, list[index]))
           undo.fresh << node
         end
         settle(node.total_bytes - release_item(list[index]))
@@ -1073,11 +1080,11 @@ module Tremula
     end
 
     # Puts `node` into a map, in the place of what may be there.
-    private def put_child(parent : Node, map : MapData, key : String, node : Node) : Nil
+    private def put_child(parent : Node, map : MapData, key : String, node : Node, depth : Int32 = @trail.size - 1) : Nil
       old = map[key]?
       if undo = @undo
-        undo.steps << Undo::GrownStep.new(map) if old.nil? && map.inline? && map.size == 2
-        undo.steps << Undo::ChildStep.new(map, key, old)
+        add_step(undo, Undo::GrownStep.new(map), depth) if old.nil? && map.inline? && map.size == 2
+        add_step(undo, Undo::ChildStep.new(map, key, old), depth)
         settle(-old.total_bytes) if old
       elsif old
         settle(-old.release!(@slab))
@@ -1096,7 +1103,7 @@ module Tremula
       removed = map.delete(key) || return
       parent.own_bytes -= Node.entry_bytes(key)
       if undo = @undo
-        undo.steps << Undo::ChildStep.new(map, key, removed, first)
+        add_step(undo, Undo::ChildStep.new(map, key, removed, first))
         settle(-(removed.total_bytes + Node.entry_bytes(key)))
       else
         settle(-(removed.release!(@slab) + Node.entry_bytes(key)))
@@ -1112,7 +1119,7 @@ module Tremula
         list = @trail.last.list?.not_nil!
         index = resolve_index(list, segment).not_nil!
         item = list.delete_at(index)
-        @undo.try { |undo| undo.steps << Undo::RemoveStep.new(list, index, item) }
+        @undo.try { |undo| add_step(undo, Undo::RemoveStep.new(list, index, item)) }
         settle(-release_item(item))
       end
       commit
@@ -1127,7 +1134,7 @@ module Tremula
         replace_value_raw(node, value, false)
       in Int64, Float64, Bool, Time
         if undo = @undo
-          undo.steps << Undo::ContentStep.new(node, owned: true)
+          add_step(undo, Undo::ContentStep.new(node, owned: true))
         elsif old = node.value.as?(SlabHandle)
           @slab.free(old)
         end
@@ -1140,7 +1147,7 @@ module Tremula
     # in-place when the new payload fits in the same size class (zero alloc/free!).
     private def replace_value_raw(node : Node, data : Bytes, is_string : Bool) : Nil
       if undo = @undo
-        undo.steps << Undo::ContentStep.new(node, owned: true)
+        add_step(undo, Undo::ContentStep.new(node, owned: true))
         node.value = @slab.alloc(data, is_string: is_string)
         return recount(node)
       end
@@ -1170,22 +1177,25 @@ module Tremula
       settle(delta)
     end
 
-    private def merge_into(node : Node, value : Value, now : Time, version : UInt64) : Nil
-      @undo.try(&.preserve(node))
+    # `depth` is that of the node, and `mark` is about it if this can be undone.
+    private def merge_into(node : Node, value : Value, now : Time, version : UInt64, depth : Int32, mark : Int32) : Nil
+      undo = @undo
+      undo.try(&.preserve(node))
       map = node.map?
       if map && value.is_a?(Hash(String, Value))
         value.each do |key, item|
           next if item.nil?
           existing = map[key]?
           if existing && !existing.expired?(now)
-            merge_into(existing, item, now, version)
+            merge_into(existing, item, now, version, depth + 1, undo ? undo.mark_below(mark, key) : 0)
           else
-            put_child(node, map, key, Node.from_value(item, @slab, version))
+            # The last mark can be about something in another child, which leads here just as well.
+            put_child(node, map, key, Node.from_value(item, @slab, version), depth)
           end
         end
       else
-        if undo = @undo
-          undo.steps << Undo::ContentStep.new(node, owned: true)
+        if undo
+          add_step(undo, Undo::ContentStep.new(node, owned: true), depth)
           settle(-node.total_bytes)
         else
           settle(-node.release!(@slab))
