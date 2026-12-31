@@ -17,7 +17,7 @@ Gates only restrict. [ACLs](CLI_AND_CLIENTS.md) come first, and a gate can't all
 An order has a customer, lines, and a total. The rules:
 
 - It has these fields with the right types, and no others.
-- The total is the sum of its lines.
+- The total is the sum of its lines, of which there are at most 500.
 - It goes from `new` to `paid` to `sent`. Once it is paid, only its note and state can change.
 - No field may expire alone, and a paid order can neither be deleted nor expire.
 
@@ -107,8 +107,9 @@ Some things are easy to get wrong:
 - **Read each value in one way only.** Libraries can be more generous than you think. One for CBOR takes `{"new": []}` for the enum value `new`. A gate that
   compares texts elsewhere then finds no known state, and a rule about the next state can be avoided. The example reads the state as text everywhere.
 - **What can't be deleted must not expire either.** Otherwise, `expire` with 1 ms does the same.
-- **Don't read more than you need.** A gate that reads all of an object makes a change to one field cost as much as the object is large. The
-  example has a shortcut for `note` and `state`.
+- **Don't read more than you need.** A gate that reads all of an object makes a change to one field cost as much as the object is large. If
+  `before.accepted()`, the object was fine before the change, so it is enough to look at `change.paths`. See
+  [below](#long-objects).
 
 What a gate can't see:
 
@@ -119,6 +120,28 @@ What a gate can't see:
 Gates can't change anything, and have no files, no network, and no state of their own. The limits are those of
 [methods](OBJECTS.md#what-is-guaranteed). All gates for one request together get one second and 10,000 objects. Otherwise, it
 fails with `GATELIMIT`, and has to be split up.
+
+### Long objects
+
+When a line changes, the new total has to be the old one, less what the line was, plus what it is now. That is quick, however long the order is, but only true
+if the old total was right. `before.accepted()` tells that: whether this gate has accepted the object exactly as it was. The
+example has a function that uses this:
+
+```rust
+fn is_surely_fine(paths: &[String]) -> Result<bool, Error> {
+    if !before::accepted() { return Ok(false) }
+    // ... looks at the changed lines only
+}
+```
+
+It never refuses anything. Whatever it isn't sure about, such as a change of `""` or of all `lines`, is up to the full check. So
+every rule and its message is in one place, and it is easy to test that both agree: with random changes to two copies, one of which always
+reads everything.
+
+- The answer is false if the server doesn't know: after a restart, with a new primary, if something in the object has expired, or if more than 1,000 other
+  objects of the slot have changed since. The next change is checked in full, and then it knows again.
+- So **it must always be possible to read all of it.** An object that has only grown in small steps could otherwise exceed the limits after a restart, and nobody could
+  change it any more. This is why the example has a limit for the lines.
 
 ## Access
 
@@ -259,13 +282,13 @@ Inside one slot, without network, log files, or replicas (release build, Apple s
 
 | Operation | No gates | Gates for other paths | A gate that accepts everything | The gate for orders |
 | --- | --- | --- | --- | --- |
-| `get` of a field | 0.08 | 0.10 | 0.97 (`authorize`) | 0.09 |
-| `set` of the note | 0.22 | 0.25 | 2.6 | 3.2 |
-| One more of a line and its total, as a batch, in an order with 2 lines | 1.4 | 1.9 | 5.2 | 6.4 |
-| `set` of an order with 2 lines | 1.6 | 1.4 | 3.5 | 6.2 |
-| `set` of the note of an order with 100 lines | 0.23 | 0.25 | 2.8 | 3.1 |
-| One more of a line and its total, in an order with 100 lines | 1.2 | 1.5 | 4.7 | 52 |
-| `set` of an order with 100 lines | 40 | 34 | 39 | 94 |
+| `get` of a field | 0.05 | 0.06 | 0.59 (`authorize`) | 0.06 |
+| `set` of the note | 0.14 | 0.16 | 1.7 | 2.2 |
+| One more of a line and its total, as a batch, in an order with 2 lines | 1.3 | 1.0 | 3.5 | 5.6 |
+| `set` of an order with 2 lines | 1.1 | 1.0 | 2.5 | 4.3 |
+| `set` of the note of an order with 100 lines | 0.14 | 0.15 | 1.5 | 2.3 |
+| One more of a line and its total, in an order with 100 lines | 0.83 | 0.88 | 2.8 | 5.6 |
+| `set` of an order with 100 lines | 29 | 27 | 32 | 63 |
 
 Three nodes with 2 workers each and 64 clients on the same machine, seven interleaved rounds. The gates are compared with none in the same round:
 
@@ -282,9 +305,10 @@ Three nodes with 2 workers each and 64 clients on the same machine, seven interl
 Other programs were using the machine, so differences of about 10% mean nothing, and an idle machine is two to three times as fast.
 
 - A gate costs a few µs for each write, whatever the size of the object, if it only reads what it needs.
-- Reading an object as a whole costs about 0.5 µs for each line in the slot, and more in CPU for the garbage collector. That is what makes the change of a single line in
-  a long order expensive. A gate could avoid it by comparing just the lines in `change.paths` with `before`, and the difference with that of the total.
-- With the default limits, the gate for orders can handle about 2,000 lines. More fail with `GATEFAILED`.
+- Reading an object as a whole costs about 0.3 µs for each line in the slot, and more in CPU for the garbage collector. That is why the example
+  only looks at the lines that have changed. Without that, one more of a line would take as long as setting all 100.
+- With the default limits, a gate like this can read about 2,000 lines with short names, but only half of that if it has to compare them with what was before, and less
+  with long names. So the limit of the example is 500.
 
 ## Missing
 

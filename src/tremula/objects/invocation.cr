@@ -32,6 +32,11 @@ module Tremula
         Read
       end
 
+      # Whether the gate has accepted the object as it was before. Nil if that has never mattered to it.
+      property accepted : Bool?
+      # Whether it has asked for that.
+      getter? wants_accepted = false
+
       def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @deadline : Time::Instant, @caller : String? = nil, @access : Access = Access::Change)
         @bytes = 0
       end
@@ -40,6 +45,11 @@ module Tremula
       def before(& : -> Nil) : Nil
         raise ClientError.new("BADREQUEST", "Only check-change has something from before") unless @access.compare?
         @shard.as_before { yield }
+      end
+
+      def accepted_before? : Bool
+        @wants_accepted = true
+        @accepted == true
       end
 
       def check_time : Nil

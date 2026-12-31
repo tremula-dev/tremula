@@ -192,6 +192,11 @@ module Tremula
       guard.object_size(segments) ? @guarded : @heap
     end
 
+    # Whether a sweep might remove something, which can't be seen from versions.
+    def sweep_due?(now : Time) : Bool
+      @heap.peek?.try { |entry| entry.at <= now } || false
+    end
+
     # Whether `take_due` would yield anything.
     def due?(now : Time) : Bool
       @guarded.peek?.try { |entry| entry.at <= now } || false

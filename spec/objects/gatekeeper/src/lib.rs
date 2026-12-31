@@ -15,7 +15,7 @@ export!(Gatekeeper);
 
 static MODE: OnceLock<String> = OnceLock::new();
 
-const MODES: [&str; 15] = ["accept", "describe", "sale", "name", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public"];
+const MODES: [&str; 16] = ["accept", "describe", "sale", "name", "rules", "echo", "trap", "spin", "linger", "hoard", "sleep", "network", "meddle", "lasting", "public", "accepted"];
 
 fn mode() -> &'static str {
     MODE.get().map_or("", |mode| mode.as_str())
@@ -160,6 +160,11 @@ impl change_gate::Guest for Gatekeeper {
                 _ => refuse("name", "name must be text".into()),
             },
             "lasting" if tree::exists("")? && tree::ttl("")? != -1 => refuse("expires", format!("this must not expire, not even in {} ms", tree::ttl("")?)),
+            // Tells what it knows, once there is a field `ask`.
+            "accepted" => match (before::accepted(), tree::exists("ask")?) {
+                (accepted, true) => refuse("accepted", accepted.to_string()),
+                _ => Ok(()),
+            },
             _ => misbehave(),
         }
     }
