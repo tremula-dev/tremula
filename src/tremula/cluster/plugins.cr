@@ -14,6 +14,8 @@ module Tremula
       @unusable = Hash(String, {String, Int64}).new
       # Held while something is loaded, so that this happens only once.
       @loading = Sync::Mutex.new
+      # Compiling takes a while, in which its thread does nothing else. Everything that answers other nodes has to go on.
+      @compiler = Background::Lane.new("tremula-plugins")
       # Wakes the fiber that takes care of them.
       @plugin_news = Channel(Nil).new(1)
 
@@ -28,14 +30,14 @@ module Tremula
         manifest = @manifest
         load_plugins(manifest)
         report_plugins
+        finish_for_others
         forget_plugins(manifest)
       end
 
       # Loads all that is attached, or is about to be, and isn't here yet. Raises if the object store can't be reached.
       private def load_plugins(manifest : Manifest) : Nil
-        wanted = manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)
         found = false
-        wanted.each do |plugin|
+        manifest.all_plugins.each do |plugin|
           next if plugin.component.nil? || @loaded.has_key?(plugin.digest)
           _, again_at = @unusable[plugin.digest]? || {"", 0_i64}
           next if Cluster.clock < again_at
@@ -54,7 +56,7 @@ module Tremula
           @loaded[digest]? || begin
             component = @plugin_store.get(plugin.component.not_nil!)
             settings = plugin.settings.try { |hash| @plugin_store.get(hash) }
-            loaded = Objects::Loaded.new(plugin, component, settings, @settings.plugin_instances)
+            loaded = compile { Objects::Loaded.new(plugin, component, settings, @settings.plugin_instances) }
             all = @loaded.dup
             all[digest] = loaded
             @loaded = all
@@ -62,6 +64,20 @@ module Tremula
             loaded
           end
         end
+      end
+
+      # Runs the block where it holds up nobody else.
+      private def compile(&block : -> T) : T forall T
+        result = Channel(T | Exception).new(1)
+        @compiler.start("tremula compiler") do
+          result.send(begin
+            block.call
+          rescue ex
+            ex
+          end)
+        end
+        value = result.receive
+        value.is_a?(Exception) ? raise(value) : value
       end
 
       # Has the slots use what the manifest says. Called with `@adopting`.
@@ -72,7 +88,7 @@ module Tremula
 
       # Gives back the memory of what isn't attached any more.
       private def forget_plugins(manifest : Manifest) : Nil
-        used = (manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)).map(&.digest).to_set
+        used = manifest.all_plugins.map(&.digest).to_set
         return if @loaded.each_key.all? { |digest| used.includes?(digest) }
         before = @loading.synchronize do
           # Something may have been loaded for what comes next.
@@ -87,8 +103,7 @@ module Tremula
 
       # The plugins of a manifest that this node can use.
       private def ready_plugins(manifest : Manifest) : Array(String)
-        wanted = manifest.plugins + (manifest.pending.try(&.plugins) || Array(Objects::Plugin).new)
-        wanted.select(&.component).map(&.digest).uniq!.select { |digest| @loaded.has_key?(digest) }
+        manifest.all_plugins.select(&.component).map(&.digest).select { |digest| @loaded.has_key?(digest) }.sort!
       end
 
       # Tells the others what is ready here, and what isn't going to be.
@@ -105,7 +120,7 @@ module Tremula
 
       private def news?(manifest : Manifest) : Bool
         known = manifest.ready[@id]? || Array(String).new
-        return true unless known == ready_plugins(manifest)
+        return true unless known.sort == ready_plugins(manifest)
         !!manifest.pending.try { |pending| !pending.problems.has_key?(@id) && pending_problem(manifest) }
       end
 

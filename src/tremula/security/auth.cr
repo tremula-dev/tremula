@@ -248,7 +248,7 @@ module Tremula
       end
 
       def required_permission(op : String) : Permission
-        return Permission::Admin if op.starts_with?("cluster.") || op.starts_with?("replica.") || ADMIN_OPS.includes?(op)
+        return Permission::Admin if op.starts_with?("cluster.") || op.starts_with?("replica.") || op.starts_with?("plugin.") || ADMIN_OPS.includes?(op)
         return Permission::Subscribe if SUBSCRIBE_OPS.includes?(op)
         return Permission::Call if op == "call"
         return Permission::Write if Commands::Schema::WRITES.includes?(op)

@@ -167,7 +167,7 @@ private def run_command(client : Tremula::Client, line : String) : Bool
   path = -> { parts[1]? || raise ArgumentError.new("#{command} needs a path") }
   case command
   when "help"
-    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | call <object>.<method> [json] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | gates [path] | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
+    puts "Commands: ping | get <path> | set <path> <json_or_str> | del <path> | exists <path> | type <path> | incr <path> [delta] | call <object>.<method> [json] | expire <path> <ttl_ms> [idle] | pttl <path> | ls [path] | info | metrics | top | gates [path] | plugin ... | cluster | drain [node] | upgrade | save [all] | follow <path> | watch <path> | exit"
   when "ping"
     puts client.ping
   when "get"
@@ -211,6 +211,8 @@ private def run_command(client : Tremula::Client, line : String) : Bool
     puts format_value(client.memory_top)
   when "gates"
     puts format_value(client.gate_check(parts[1]? || "."))
+  when "plugin"
+    run_plugin_command(client, parts[1..])
   when "cluster"
     puts format_value(client.cluster_topology)
   when "drain"
@@ -234,6 +236,54 @@ private def run_command(client : Tremula::Client, line : String) : Bool
 rescue ex
   STDERR.puts "ERROR: #{ex.message}"
   false
+end
+
+PLUGIN_USAGE = <<-TEXT
+  plugin list                       what is attached to objects, and what is stored
+  plugin put FILE                   upload a component or settings, and show the hash
+  plugin attach PATTERN NAME [COMPONENT] [settings=...] [mode=report|enforce] [instructions=N] [isolated=true] [force]
+                                    COMPONENT and settings are files or hashes. What isn't given stays as it is
+  plugin rollback PATTERN NAME [force]
+  plugin detach PATTERN NAME
+  plugin prune                      delete what isn't attached, and wasn't before the last change
+  TEXT
+
+private def run_plugin_command(client : Tremula::Client, words : Array(String)) : Nil
+  # What isn't a hash is a file.
+  upload = ->(text : String) { text.matches?(/\A[0-9a-f]{64}\z/) ? text : client.plugin_put(File.read(text).to_slice) }
+  command, pattern, name = words[0]?, words[1]?, words[2]?
+  if command == "attach" && pattern && name
+    component = settings = report = instructions = isolated = nil
+    force = false
+    words.skip(3).each do |word|
+      key, separator, value = word.partition('=')
+      case key
+      when "force"        then force = value.in?("", "true")
+      when "settings"     then settings = upload.call(value)
+      when "instructions" then instructions = value.to_i64
+      when "isolated"     then isolated = value == "true"
+      when "mode"
+        raise ArgumentError.new("mode must be enforce or report") unless value.in?("enforce", "report")
+        report = value == "report"
+      else
+        raise ArgumentError.new("Unknown option #{word}. Usage:\n#{PLUGIN_USAGE}") if component || !separator.empty?
+        component = upload.call(word)
+      end
+    end
+    puts format_value(client.plugin_attach(pattern, name, component, settings, report, instructions, isolated, force))
+  elsif command == "rollback" && pattern && name
+    puts format_value(client.plugin_roll_back(pattern, name, force: words[3]? == "force"))
+  elsif command == "detach" && pattern && name
+    puts format_value(client.plugin_detach(pattern, name))
+  elsif command == "put" && pattern
+    puts client.plugin_put(File.read(pattern).to_slice)
+  elsif command == "prune"
+    puts format_value(client.plugin_prune.map(&.as(Tremula::Value)))
+  elsif command == "list"
+    puts format_value(client.plugin_list)
+  else
+    raise ArgumentError.new("Usage:\n#{PLUGIN_USAGE}")
+  end
 end
 
 # Reports mistakes in the configuration without a stack trace.

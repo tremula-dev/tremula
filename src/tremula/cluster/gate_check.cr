@@ -47,46 +47,87 @@ module Tremula
         opts = request.opts || Hash(String, Value).new
         examples = (opts["examples"]?.as?(Int64) || GATE_CHECK_EXAMPLES).clamp(0_i64, 1_000_i64)
         path = request.path || "."
+        plugins = opts["plugins"]?.as?(Array(Value)).try(&.map { |digest| digest.as?(String) || raise ClientError.new("BADREQUEST", "Plugins are given by their digests") })
         if id = opts["slot"]?.as?(Int64)
           raise ClientError.new("BADREQUEST", "There is no slot #{id}") unless 0 <= id < @slots.size
-          return check_slot(@slots[id.to_i32], path, opts["after"]?.as?(String), examples.to_i32, forwarded)
+          term, version = opts["term"]?.as?(Int64), opts["since"]?.as?(Int64)
+          since = {term, version.to_u64} if term && version && version >= 0
+          return check_slot(@slots[id.to_i32], path, opts["after"]?.as?(String), examples.to_i32, plugins, since, forwarded)
+        end
+        return Summary.new.to_value if @manifest.plugins.empty? && plugins.nil?
+        only = slot_of(path)
+        check_slots(only ? [@slots[only]] : @slots, path, examples, plugins).to_value
+      end
+
+      # What gates have said about what is there.
+      private class Summary
+        getter checked = 0_i64
+        getter refused = 0_i64
+        getter failed = 0_i64
+        getter problems = Array(Value).new
+        # The term and version of each slot before it was checked.
+        getter seen = Hash(Int32, {Int64, UInt64}).new
+
+        def add(part : Hash(String, Value)) : Nil
+          @checked += part["checked"].as(Int64)
+          @refused += part["refused"].as(Int64)
+          @failed += part["failed"].as(Int64)
+          @problems.concat(part["problems"].as(Array(Value)))
         end
 
-        only = slot_of(path)
-        total = Hash(String, Value){"checked" => 0_i64, "refused" => 0_i64, "failed" => 0_i64, "problems" => Array(Value).new.as(Value)}
-        problems = total["problems"].as(Array(Value))
-        return total if @manifest.plugins.empty?
-        (only ? [@slots[only]] : @slots).each do |slot|
+        def fine? : Bool
+          @refused == 0 && @failed == 0
+        end
+
+        def to_value : Value
+          Hash(String, Value){"checked" => @checked, "refused" => @refused, "failed" => @failed, "problems" => @problems}
+        end
+      end
+
+      # With `plugins`, these are asked, whether they are attached or not. With `before`, only what has changed since then
+      # is checked.
+      private def check_slots(slots : Array(Slot), path : String, examples : Int64, plugins : Array(String)? = nil, before : Summary? = nil) : Summary
+        summary = Summary.new
+        slots.each do |slot|
           after : String? = nil
           loop do
-            part = check_slot(slot, path, after, (examples - problems.size).to_i32, false).as(Hash(String, Value))
-            {"checked", "refused", "failed"}.each { |key| total[key] = total[key].as(Int64) + part[key].as(Int64) }
-            problems.concat(part["problems"].as(Array(Value)))
+            part = check_slot(slot, path, after, (examples - summary.problems.size).to_i32, plugins, before.try(&.seen[slot.id]?), false).as(Hash(String, Value))
+            summary.add(part)
+            summary.seen[slot.id] ||= {part["term"].as(Int64), part["version"].as(Int64).to_u64}
             break unless after = part["last"].as(String?)
           end
         end
-        total
+        summary
       end
 
       # A part of one slot, which its primary has to do.
-      private def check_slot(slot : Slot, path : String, after : String?, examples : Int32, forwarded : Bool) : Value
+      private def check_slot(slot : Slot, path : String, after : String?, examples : Int32, plugins : Array(String)?, since : {Int64, UInt64}?, forwarded : Bool) : Value
         deadline = Cluster.clock + @settings.request_timeout.total_milliseconds.to_i64
         loop do
-          if slot.writable?
-            result = slot.inspect_objects(path, after, GATE_CHECK_BATCH, examples, FastClock.now)
+          gates = plugins ? loaded_gates(plugins) : slot.gates
+          if gates && slot.writable?
+            result = slot.inspect_objects(path, after, GATE_CHECK_BATCH, examples, FastClock.now, gates, since)
             return Hash(String, Value){
               "checked" => result.checked, "refused" => result.refused, "failed" => result.failed, "problems" => result.problems, "last" => result.last,
+              "term" => result.term, "version" => result.version.to_i64,
             }
           end
           raise try_again(slot) if forwarded
           opts = Hash(String, Value){"slot" => slot.id.to_i64, "examples" => examples.to_i64}
           opts["after"] = after if after
+          opts["plugins"] = plugins.map(&.as(Value)) if plugins
+          opts["term"], opts["since"] = since[0], since[1].to_i64 if since
           reached, response, _ = forward(slot, Wire::Request.new("gate.check", path, opts: opts), false)
           raise response if reached && response.is_a?(ClientError)
           return response.as(Value) if reached
           raise try_again(slot) if Cluster.clock > deadline || @closed
           await_change(20.milliseconds)
         end
+      end
+
+      # Nil if this node doesn't have all of them.
+      private def loaded_gates(plugins : Array(String)) : Array(Objects::Gate)?
+        plugins.map { |digest| @loaded[digest]?.try(&.gate) || return }
       end
     end
   end

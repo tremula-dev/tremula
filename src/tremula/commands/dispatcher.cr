@@ -248,7 +248,7 @@ module Tremula
           end
           answer
         when "call"
-          raise ClientError.new("NOCLASS", "Objects need a server with --store and --object-class")
+          raise ClientError.new("NOCLASS", "Objects need a server with --store")
           # --- Leases with Fencing Tokens ---
         when "lease.acquire"
           path = require_path(request)

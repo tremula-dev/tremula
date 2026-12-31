@@ -581,18 +581,27 @@ module Tremula
         "#{Paths.join(object)} is above the ownership roots, so no gate can see all of it"
       end
 
-      # What came of checking objects. `last` is where to go on, if there are more.
-      record Inspection, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value), last : String?
+      # What came of checking objects. `last` is where to go on, if there are more. `version` was that of the slot in
+      # `term` before.
+      record Inspection, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value), last : String?, term : Int64, version : UInt64
 
       # Asks all gates about up to `max` objects below `path`, after the one that is called `after`. Up to `examples` problems are
       # described. The lock is only held for one object at a time.
-      def inspect_objects(path : String, after : String?, max : Int32, examples : Int32, now : Time) : Inspection
+      #
+      # `gates` don't have to be attached yet. With `since`, only what has changed after that version is checked, if this
+      # is still the same `term`.
+      def inspect_objects(path : String, after : String?, max : Int32, examples : Int32, now : Time, gates : Array(Objects::Gate) = @gates, since : {Int64, UInt64}? = nil) : Inspection
         within = segments_of(path)
-        gates = @gates.select { |gate| gate.checks? && gate.pattern.related?(within) }
+        term, version = 0_i64, 0_u64
+        gates = gates.select { |gate| gate.checks? && gate.pattern.related?(within) }
         found = Hash(String, {Shard::Path, Array(Objects::Gate)}).new
         synchronize do
+          term, version = @term, @shard.version
+          # The primary of another term may lack something that was never confirmed, and use its versions again.
+          from = since && since[0] == term ? since[1] : 0_u64
           gates.group_by(&.pattern).each do |pattern, group|
-            @shard.each_object(pattern.keys, within, now) do |object, _|
+            @shard.each_object(pattern.keys, within, now) do |object, changed|
+              next if changed <= from && from > 0
               (found[Paths.join(object)] ||= {object, Array(Objects::Gate).new})[1].concat(group)
             end
           end
@@ -613,7 +622,7 @@ module Tremula
             end
           end
         end
-        Inspection.new(checked, refused, failed, problems, names.size > max ? names[max - 1] : nil)
+        Inspection.new(checked, refused, failed, problems, names.size > max ? names[max - 1] : nil, term, version)
       end
 
       private def inspect_object(gate : Objects::Gate, object : Shard::Path, now : Time) : ClientError?

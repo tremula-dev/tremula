@@ -699,7 +699,7 @@ module Tremula
           Cluster::Consistency.for_read(name)
         end
       end
-      if request.op.starts_with?("cluster.") || request.op.starts_with?("replica.")
+      if request.op.starts_with?("cluster.") || request.op.starts_with?("replica.") || request.op.starts_with?("plugin.")
         raise ClientError.new("ERR", "This server is not part of a cluster")
       end
       @dispatcher.execute(request)

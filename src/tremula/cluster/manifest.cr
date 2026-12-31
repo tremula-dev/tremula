@@ -197,6 +197,17 @@ module Tremula
         @nodes.each_value.reject(&.suspended).map(&.id).to_a.sort!
       end
 
+      # What is attached, and what is about to be.
+      def all_plugins : Array(Objects::Plugin)
+        pending = @pending
+        pending ? @plugins | pending.plugins : @plugins
+      end
+
+      # Whether something may want to know who a request is from.
+      def asks_who? : Bool
+        !@plugins.empty? || !@pending.nil?
+      end
+
       # Whether a node can use all of these plugins.
       def ready?(node : String, plugins : Array(Objects::Plugin) = @plugins) : Bool
         return true if plugins.empty?
@@ -207,7 +218,7 @@ module Tremula
 
       # The components and settings that nobody may delete.
       def blobs : Set(String)
-        (@plugins + @former + (@pending.try(&.plugins) || Array(Objects::Plugin).new)).flat_map(&.blobs).to_set
+        (all_plugins + @former).flat_map(&.blobs).to_set
       end
 
       # Replaces the plugins. The former version of each is kept, so that it can be used again.
@@ -236,7 +247,10 @@ module Tremula
           slot.backed_since = @epoch unless before.term == slot.term && before.backups == slot.backups
           slot.alone_since = @epoch if slot.alone? && !(before.alone? && before.term == slot.term)
         end
+        # A node may let go of what isn't used any more, so it has to say it again if that comes back.
+        used = all_plugins.map(&.digest)
         @ready.select! { |id, _| @nodes.has_key?(id) }
+        @ready.transform_values!(&.select { |digest| used.includes?(digest) })
       end
 
       def encode : Bytes
