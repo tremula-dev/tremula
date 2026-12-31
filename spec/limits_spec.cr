@@ -218,8 +218,8 @@ describe "Limits" do
       cluster.check_copies
       # Too much for one frame, though each part fits.
       parts = Bytes.new(40 * 1024 * 1024)
-      2.times { |i| cluster.client(alive).set("both.p#{i}", parts, consistency: "eventual") }
-      # Copies may still wait for the second part.
+      # They take a while, in which another node may take over. That must not lose them.
+      2.times { |i| cluster.client(alive).set("both.p#{i}", parts, consistency: "replicated") }
       expect_raises(Tremula::ClientError, /TOOBIG/) { cluster.client(alive).get("both", consistency: "primary") }
       cluster.client(alive).get("both.p1", consistency: "primary").as(Bytes).size.should eq parts.size
     end
