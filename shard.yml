@@ -14,7 +14,7 @@ license: MIT
 
 dependencies:
   tremula:
-    github: tremula-dev/tremula
+    github: tremula-dev/tremula-crystal
   pathological:
     github: Qard/pathological
     version: ~> 1.0

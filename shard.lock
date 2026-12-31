@@ -49,8 +49,8 @@ shards:
     version: 1.0.0
 
   tremula:
-    git: https://github.com/tremula-dev/tremula.git
-    version: 0.1.0+git.commit.698dbb7768d0f88bd98744a31c436876d1177aca
+    git: https://github.com/tremula-dev/tremula-crystal.git
+    version: 0.1.0+git.commit.fd3542c2e75ede9cb2ecd34f65668bad993bc4f2
 
   xxhash:
     git: https://github.com/algo-cr/xxhash.git
