@@ -51,9 +51,10 @@ private class Program
   def kill : Nil
     process = @process || return
     @process = nil
-    process.terminate(graceful: false) rescue nil
+    ended = process.terminated?
+    process.terminate(graceful: false) unless ended
     status = process.wait
-    raise "Node #{@port} has ended by itself: #{status}" unless status.signal_exit?
+    raise "Node #{@port} has ended by itself: #{status}" if ended
   end
 
   # The end of what it has said.
