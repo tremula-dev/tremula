@@ -302,7 +302,7 @@ describe "Nodes of different versions" do
             settle(programs)
             writers.go_on
             check(programs[(i + 1) % 3].client, "first")
-            next if programs.map(&.old?).uniq.size == 1
+            next if programs.map(&.old?).uniq!.size == 1
             # As long as any of them is old, the others say so and leave everything as it is.
             result = programs.find! { |any| !any.old? }.client.cluster_upgrade
             result["format"].should eq 1
@@ -359,6 +359,17 @@ describe "Nodes of different versions" do
         settle(programs)
         check(programs[0].client, "first")
         programs[0].client.get("orders.o1").should eq order
+        expect_raises(Tremula::ClientError, "REFUSED") { programs[1].client.set("orders.o1.total", 1_i64) }
+
+        # A gate stays until someone says that it isn't needed any more.
+        programs.each(&.kill)
+        programs.each(&.start(false))
+        settle(programs)
+        expect_raises(Tremula::ClientError, "NOGATE") { programs[1].client.set("orders.o1.total", 1_i64) }
+        programs[2].kill
+        programs[2].start(false, ["--drop-gate=orders.*=order"])
+        settle(programs)
+        programs.each { |program| eventually { program.client.set("orders.o1.total", 1_i64) rescue false } }
         puts "#{writers.count} writes confirmed, not: #{writers.codes}"
       end
     end

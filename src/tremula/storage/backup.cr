@@ -198,10 +198,11 @@ module Tremula
 
       # Makes a new cluster in `into`, which must be empty, with the data of a backup. The data can be divided
       # into another number of slots, or in another way. It stays in its format, unless `newest_format` is true.
-      # Returns the manifest of the cluster.
+      # `classes` are attached to the new cluster in addition to what was attached to the former one. Nothing is
+      # checked here (see `check`). Returns the manifest of the cluster.
       def restore(
         info : Info, into : ObjectStorage, slots : Int32? = nil, default_depth : Int32? = nil, rules : Hash(String, Int32)? = nil,
-        newest_format : Bool = false,
+        newest_format : Bool = false, classes : Objects::Classes = Objects::Classes::NONE,
       ) : Cluster::Manifest
         raise ArgumentError.new("#{into.label} isn't empty. Restoring needs a new place") unless into.list("").empty?
         source = info.manifest
@@ -209,6 +210,8 @@ module Tremula
         raise ArgumentError.new("slots must be from 1 to 65536, not #{count}") unless 1 <= count <= 65_536
         # Until someone upgrades the cluster, it is still possible to use an older version.
         into.format = newest_format ? into.formats.end : source.format.clamp(into.formats)
+        plugins = classes.update(source.plugins)
+        into.format = Math.max(into.format, Format::PLUGINS) unless plugins.empty?
         router = ShardRouter.new(count, default_depth || source.default_depth, rules || source.rules)
         same_roots = router.default_depth == source.default_depth && router.rules == source.rules
         store = SlotStore.new(into)
@@ -230,21 +233,64 @@ module Tremula
         assignments = Array.new(count) { Cluster::Assignment.new(term: 1_i64) }
         manifest = Cluster::Manifest.new(
           assignments, source.replication_factor, router.default_depth, source.lease_ttl_ms, router.rules, indexes: source.indexes,
-          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: source.plugins
+          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: plugins
         )
         # Before this, there is no cluster.
         raise ArgumentError.new("Someone else has made a cluster in #{into.label}") unless into.create(Cluster::Control.name(1_i64), manifest.encode)
         manifest
       end
 
-      # The dump of a shard after all writes of a slot.
-      private def replay(engine : Engine, recovered : SlotStore::Recovered, id : Int32) : Value
+      # What the gates of a cluster say about its data.
+      record Check, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value)
+
+      # Asks all gates that check changes about every object in `store`, which no node may use yet. That is the same as
+      # what `gate.check` does in a running cluster. Gates of the manifest that aren't in `classes` count as failed for
+      # each of their objects. Describes up to `examples` problems.
+      def self.check(store : ObjectStorage, manifest : Cluster::Manifest, classes : Objects::Classes, examples : Int32 = 20) : Check
+        checked = refused = failed = 0_i64
+        problems = Array(Value).new
+        engine = Engine.new(shard_count: manifest.slot_count, default_depth: manifest.default_depth, depth_rules: manifest.rules)
+        slots = SlotStore.new(store)
+        now = Time.utc
+        (0...manifest.slot_count).each_slice(SLOTS) do |ids|
+          found = slots.recover(ids.to_set)
+          ids.each do |id|
+            recovered = found[id]? || raise DamagedError.new("Slot #{id} is damaged")
+            slot = load(engine, recovered, id)
+            slot.classes = classes
+            slot.plugins = manifest.plugins
+            after : String? = nil
+            loop do
+              part = slot.inspect_objects(".", after, CHECK_BATCH, examples - problems.size, now)
+              checked += part.checked
+              refused += part.refused
+              failed += part.failed
+              problems.concat(part.problems)
+              break unless after = part.last
+            end
+            slot.shard.reset!
+          end
+        end
+        Check.new(checked, refused, failed, problems)
+      end
+
+      # How many objects are looked for at once.
+      CHECK_BATCH = 2_000
+
+      # A slot after all of its writes.
+      protected def self.load(engine : Engine, recovered : SlotStore::Recovered, id : Int32) : Cluster::Slot
         dispatcher = Commands::Dispatcher.new(engine.pinned(id), SubscriptionBroker.new, manage_memory: false)
         slot = Cluster::Slot.new(engine.shards[id], dispatcher, Cluster::LogBudget.new, -> { false })
         recovered.state.try { |state| slot.load(state) { |root| engine.owner_roots(root) } }
         slot.log.reset(recovered.seq, recovered.term)
         recovered.entries.each { |entry| slot.repeat(entry) }
-        slot.shard.dump.tap { slot.shard.reset! }
+        slot
+      end
+
+      # The dump of a slot after all of its writes.
+      private def replay(engine : Engine, recovered : SlotStore::Recovered, id : Int32) : Value
+        slot = Backup.load(engine, recovered, id)
+        slot.dump[0].tap { slot.shard.reset! }
       end
 
       # Puts the ownership roots of some slots into others.
@@ -254,13 +300,18 @@ module Tremula
         @trees = Hash(Int32, Array(Value)).new
         @version : Int64 = 0_i64
         @clock : Time = Time::UNIX_EPOCH
+        # Objects of which only a class may remove what has expired (`Cluster::Slot#dump`).
+        @guarded = Set(String).new
 
         # `former` is how the data is divided so far.
         def initialize(@router : ShardRouter, @former : ShardRouter)
         end
 
-        def add(dump : Value) : Nil
-          version, clock, tree = dump.as(Array(Value))
+        # `state` is that of a slot.
+        def add(state : Value) : Nil
+          parts = state.as(Array(Value))
+          parts[3]?.try { |patterns| patterns.as(Array(Value)).each { |text| @guarded << text.as(String) } }
+          version, clock, tree = parts[0].as(Array(Value))
           @version = Math.max(@version, version.as(Int64))
           @clock = Math.max(@clock, clock.as(Time))
           divide(tree.as(Array(Value)), Array(String).new, [tree.as(Array(Value))])
@@ -326,7 +377,9 @@ module Tremula
         # written before: no client can repeat a write of the former cluster.
         def each(& : Int32, Value ->) : Nil
           @trees.each do |slot, tree|
-            yield slot, [[@version, @clock, tree] of Value, Cluster::WriteHistory.new.to_value, Cluster::Lineage.new.to_value] of Value
+            state = [[@version, @clock, tree] of Value, Cluster::WriteHistory.new.to_value, Cluster::Lineage.new.to_value] of Value
+            state << @guarded.map(&.as(Value)) unless @guarded.empty?
+            yield slot, state
           end
         end
       end

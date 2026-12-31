@@ -320,9 +320,7 @@ module Tremula
           end
           next unless gate.checks?
           changed.each do |object, paths|
-            unless @dispatcher.engine.router.route(object).slot == @id
-              raise ClientError.new("GATEFAILED", "#{Paths.join(object)} is above the ownership roots, so no gate can see all of it")
-            end
+            raise ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
             change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, paths.uniq!)
             fine = ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) do |invocation|
               invocation.accepted = accepted?(gate, object, now) if gate.remembers?
@@ -500,6 +498,15 @@ module Tremula
       # --- What is there already ---
 
       # What came of checking objects. `last` is where to go on, if there are more.
+      # Whether other slots have parts of the object, too.
+      private def above_roots?(object : Shard::Path) : Bool
+        @dispatcher.engine.router.route(object).slot != @id
+      end
+
+      private def above_roots(object : Shard::Path) : String
+        "#{Paths.join(object)} is above the ownership roots, so no gate can see all of it"
+      end
+
       record Inspection, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value), last : String?
 
       # Asks all gates about up to `max` objects below `path`, after the one that is called `after`. Up to `examples` problems are
@@ -535,6 +542,7 @@ module Tremula
       end
 
       private def inspect_object(gate : Objects::Gate, object : Shard::Path, now : Time) : ClientError?
+        return ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
         problem : ClientError? = nil
         @shard.attempt do
           invocation = Objects::Invocation.new(@shard, object, now, Time.instant + gate.time, nil, :compare)
