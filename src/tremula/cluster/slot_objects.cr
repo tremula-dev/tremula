@@ -95,6 +95,7 @@ module Tremula
           raise ClientError.new("FAILED", "The class of #{object} failed: #{ex.message}")
         end
         return result if result.is_a?(Objects::Refusal) || !@shard.dirty?
+        note_accepted(@shard.clock) if gated_object?(segments)
 
         answer = result.as(Value)
         entry = [answer, changes.map(&.to_value.as(Value)), expired] of Value

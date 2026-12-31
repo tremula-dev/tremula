@@ -1,7 +1,7 @@
 //! A gate for orders: `orders.*`. It refuses every change that would leave an order wrong.
 //!
 //! - It has the fields of `Order`, and no others.
-//! - `total` is the sum of its lines.
+//! - `total` is the sum of its lines, of which there are at most `MAX_LINES`.
 //! - It starts as `new`, and goes on to `paid` and then `sent`.
 //! - Once it is paid, only its `note` and `state` can change, and it can't be deleted or expire.
 //! - Before that, it can expire as a whole, but none of its fields alone. Nobody asks gates when that happens.
@@ -14,7 +14,7 @@ wit_bindgen::generate!({
 use exports::tremula::object::change_gate::{Change, Guest};
 use cbor4ii::serde::DecodeError;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tremula::object::types::{Detail, Error, Value};
 use tremula::object::{before, tree};
 
@@ -50,6 +50,9 @@ enum State {
 }
 
 const MAX_NOTE: usize = 200;
+/// Half of what can be read within the default limits, even if it is read twice and the names are long. Without
+/// this, an order could grow line by line until nobody can check all of it any more.
+const MAX_LINES: u64 = 500;
 
 impl Guest for Gate {
     fn check_change(change: Change) -> Result<(), Error> {
@@ -60,29 +63,77 @@ impl Guest for Gate {
                 _ => Ok(()),
             };
         }
-        // Reading a long order takes a while, and these two have nothing to do with the rest. If there was
-        // no order before, though, nobody has looked at the rest yet.
-        let small = |path: &String| path == "state" || path == "note";
-        if before::exists("")? && change.paths.iter().all(small) {
-            return check_small(&change.paths);
+        // Reading a long order takes a while.
+        if is_surely_fine(&change.paths)? {
+            return Ok(());
         }
         check_whole()
     }
 }
 
-fn check_small(paths: &[String]) -> Result<(), Error> {
-    for path in paths {
-        check_details(tree::details(path)?, path)?;
+/// Looks only at what has changed. The rest is as good as it was when this gate accepted it.
+///
+/// This never refuses anything. If it is in doubt, `check_whole` decides, so there is one place for each rule
+/// that explains what is wrong.
+fn is_surely_fine(paths: &[String]) -> Result<bool, Error> {
+    // The order may be new, or older than this gate.
+    if !before::accepted() {
+        return Ok(false);
     }
-    check_state()?;
-    match tree::get("note")? {
-        Value::Null => Ok(()),
-        Value::Text(note) => check_note(&note),
-        _ => refuse("invalid", "note must be text"),
+    let mut lines = BTreeSet::new();
+    let mut money = false;
+    for path in paths {
+        let keys: Vec<&str> = path.split('.').collect();
+        match keys[..] {
+            ["state" | "note"] => {}
+            ["total"] => money = true,
+            ["lines", line, ..] => {
+                lines.insert(format!("lines.{line}"));
+            }
+            // All of it, for example, or all lines.
+            _ => return Ok(false),
+        }
+        if !tree::details(path)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    let note_is_fine = match tree::get("note")? {
+        Value::Null => true,
+        Value::Text(note) => check_note(&note).is_ok(),
+        _ => false,
+    };
+    if !note_is_fine || check_state().is_err() || tree::size("lines")? > MAX_LINES {
+        return Ok(false);
+    }
+    if lines.is_empty() && !money {
+        return Ok(true);
+    }
+
+    let (Value::Integer(old), Value::Integer(new)) = (before::get("total")?, tree::get("total")?) else { return Ok(false) };
+    let mut expected = i128::from(old);
+    for line in &lines {
+        let (Some(old), Some(new)) = (amount_of(&before::get(line)?), amount_of(&tree::get(line)?)) else { return Ok(false) };
+        expected += new - old;
+    }
+    Ok(state_of(before::get("state")?) == Some(State::New) && i128::from(new) == expected)
+}
+
+/// What a line adds to the total, unless there is something wrong with it. A line that isn't there adds nothing.
+fn amount_of(line: &Value) -> Option<i128> {
+    match line {
+        Value::Null => Some(0),
+        Value::Cbor(bytes) => {
+            let line: Line = cbor4ii::serde::from_slice(bytes).ok()?;
+            (line.count > 0).then(|| i128::from(line.count) * i128::from(line.price))
+        }
+        _ => None,
     }
 }
 
 fn check_whole() -> Result<(), Error> {
+    if tree::size("lines")? > MAX_LINES {
+        return refuse("lines", format!("an order can't have more than {MAX_LINES} lines"));
+    }
     check_details(tree::details("")?, "")?;
     let value = tree::get("")?;
     let order = match read(&value) {

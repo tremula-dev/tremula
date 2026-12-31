@@ -189,6 +189,7 @@ module Tremula
       end
 
       private def define_before(before : Awsm::Component::Linker::Interface) : Nil
+        before.direct_func("accepted") { |call| call.result.write(current.accepted_before?) }
         {% for name in %w[get exists children kind size ttl details] %}
           define(before, {{ name }}) { |call, path| current.before { current.{{ name.id }}(path, call.result) } }
         {% end %}

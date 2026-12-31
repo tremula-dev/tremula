@@ -613,6 +613,9 @@ module Tremula
 
     # --- Maintenance ---
 
+    # How many list elements a sweep has found to be expired. It doesn't yield these.
+    getter hidden_items = 0_i64
+
     # Frees up to `max` nodes that expired by `now`, and yields their paths. Whether a
     # node was already freed makes no difference to any other operation, as long as none
     # uses an earlier time afterwards.
@@ -635,8 +638,10 @@ module Tremula
             unlink(parent, key.key)
             freed += 1
             yield entry.segments
+          else
+            # Expired list elements stay, because removing one would renumber the others.
+            @hidden_items += 1
           end
-          # Expired list elements stay, because removing one would renumber the others.
         end
         count_bookkeeping
       end

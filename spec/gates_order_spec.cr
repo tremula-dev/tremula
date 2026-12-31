@@ -38,6 +38,50 @@ private def with_order : SlotCopy
   SlotCopy.new(rules).lead.tap(&.write("set", "orders.1", value_of(good)))
 end
 
+# Something that could happen to an order, with about half of it being wrong.
+private def random_change(random : Random, order : String) : {String, Tremula::Value, NamedTuple(ttl_ms: Int64)?}
+  name = {"a", "b", "c", "d"}.sample(random)
+  case random.rand(20)
+  when 0 then return {"set", value_of(good), nil}
+  when 1 then return {"del", nil, nil}
+  when 2 then return {"set", value_of(good.merge({"total" => 40})), nil}
+  when 3 then return {"expire", nil, {ttl_ms: random.rand(1..400).to_i64}}
+  when 4 then return {"merge", value_of({"lines" => {name => line(1)}, "total" => 50}), nil}
+  end
+  count = random.rand(1..3)
+  # Often what fits to a new line. The rest is up to chance.
+  operations = case random.rand(4)
+               when 0 then [value_of(["incr", "#{order}.lines.#{name}.count", count]), value_of(["incr", "#{order}.total", count * 10])]
+               when 1 then [value_of(["set", "#{order}.lines.#{name}#{random.rand(100)}", line(count)]), value_of(["incr", "#{order}.total", count * 10])]
+               else        [] of Tremula::Value
+               end
+  random.rand((operations.empty? ? 1 : 0)..2).times do
+    operations << value_of(
+      case random.rand(18)
+      when  0 then ["del", "#{order}.lines.#{name}"]
+      when  1 then ["decr", "#{order}.total", {10, 20, 30}.sample(random)]
+      when  2 then ["set", "#{order}.state", {"new", "new", "paid", "sent", "lost"}.sample(random)]
+      when  3 then ["set", "#{order}.note", "x" * {5, 200, 201}.sample(random)]
+      when  4 then ["set", "#{order}.lines.#{name}", line({0, 1, 4_000_000_000}.sample(random), {0, 10, 9_000_000_000_000_000_000}.sample(random))]
+      when  5 then ["set", "#{order}.lines.#{name}.price", {10, 20, -1}.sample(random)]
+      when  6 then ["set", "#{order}.lines.#{name}.sku", "new"]
+      when  7 then ["set", "#{order}.lines.#{name}.more", 1]
+      when  8 then ["del", "#{order}.lines"]
+      when  9 then ["set", "#{order}.customer", {"ann", "bob"}.sample(random)]
+      when 10 then ["expire", "#{order}.lines.#{name}", nil, {"ttl_ms" => random.rand(1..50)}]
+      when 11 then ["hll.add", "#{order}.#{{"total", "note", "lines.#{name}.count"}.sample(random)}", ["a"]]
+      when 12 then ["set", "#{order}.total", {50, 60, "50"}.sample(random)]
+      when 13 then ["del", "#{order}.#{{"note", "total", "state", "lines.#{name}.sku"}.sample(random)}"]
+      when 14 then ["toggle", "#{order}.lines.my line"]
+      when 15 then ["set", "#{order}.lines.#{name}", {1, "text", [1]}.sample(random)]
+      when 16 then ["set", "#{order}.note.deep", 1]
+      else         ["incr", "#{order}.lines.#{name}.count", 1]
+      end
+    )
+  end
+  {"batch", value_of(operations), nil}
+end
+
 describe "The gate for orders" do
   it "checks whole orders, however they get there" do
     copy = SlotCopy.new(rules).lead
@@ -87,7 +131,7 @@ describe "The gate for orders" do
     sum = ->(number : Int32) { "total: total is #{number}, but the lines add up to 50" }
     {
       {"set", "note", "hello", nil, nil},
-      {"set", "note", 5, nil, "invalid: note must be text"},
+      {"set", "note", 5, nil, "invalid: something isn't a str"},
       {"set", "note", "x", {ttl_ms: 1_000_i64}, "expires: note can't expire alone"},
       {"hll.add", "tip", ["a"], nil, "invalid: tip can't be a hll"},
       {"del", "note", nil, nil, nil},
@@ -112,7 +156,7 @@ describe "The gate for orders" do
       {"del", "lines.c", nil, nil, nil},
       {"del", "lines.b", nil, nil, "total: total is 50, but the lines add up to 20"},
       {"del", "customer", nil, nil, "invalid: missing field `customer`"},
-      {"del", "state", nil, nil, "state: state must be new, paid, or sent"},
+      {"del", "state", nil, nil, "invalid: missing field `state`"},
       {"expire", "state", nil, {ttl_ms: 1_000_i64}, "expires: state can't expire alone"},
       {"expire", "customer", nil, {ttl_ms: 1_000_i64}, "expires: customer can't expire alone"},
       {"expire", "lines.a.sku", nil, {idle_ttl_ms: 1_000_i64}, "expires: lines.a.sku can't expire alone"},
@@ -186,21 +230,75 @@ describe "The gate for orders" do
     ]
     problem(copy, "set", "orders.b.customer", "bob").should be_nil
     problem(copy, "del", "orders.c").should be_nil
-    # Nobody is asked when it expires. The next change to the same thing notices it.
+    # Nobody is asked when it expires. The next change notices it.
     copy.after(2.seconds).sweep
     copy.get("orders.a.customer").should be_nil
-    problem(copy, "set", "orders.a.note", "x").should be_nil
-    problem(copy, "set", "orders.a.total", 50_i64).should eq "invalid: missing field `customer`"
+    problem(copy, "set", "orders.a.note", "x").should eq "invalid: missing field `customer`"
     problem(copy, "set", "orders.a.customer", "ann").should be_nil
+  end
+
+  it "decides about single lines like it does about the whole order" do
+    random = Random.new(1)
+    quick, full = SlotCopy.new(rules).lead, SlotCopy.new(rules).lead
+    accepted = refused = 0
+    # Orders that nobody has checked are among them.
+    {quick, full}.each do |copy|
+      lax = SlotCopy.new(Objects::Classes::NONE).lead
+      lax.write("set", "orders", value_of((0...100).to_h { |i| {"old#{i}", good.merge({"total" => 60})} }))
+      copy.lead(2_i64, from: lax)
+    end
+    6_000.times do |i|
+      # Those that are paid or sent don't change much any more.
+      order = "orders.#{{"a", "b", "old"}.sample(random)}#{i // 60}"
+      op, value, opts = random_change(random, order)
+      results = {quick, full}.map do |copy|
+        # It doesn't know any more what it has accepted, so it reads everything.
+        copy.slot.classes = copy.slot.classes if copy == full
+        copy.after(random.rand(30).milliseconds) if copy == quick
+        copy.now = quick.now
+        copy.sweep if i % 7 == 0
+        result = copy.try(op, op == "batch" ? nil : order, value, opts)
+        # If there are several problems, which one is found first depends on the order of a map.
+        result.is_a?(Tremula::ClientError) ? result.message.not_nil!.partition("REFUSED invalid")[1].presence || result.message : result
+      end
+      fail "#{i}: #{op} #{order} #{value} #{opts}: #{results[0].inspect}, but #{results[1].inspect}" unless results[0] == results[1]
+      results[0].is_a?(String) ? (refused += 1) : (accepted += 1)
+      quick.state.should eq full.state if i % 100 == 0
+    end
+    quick.state.should eq full.state
+    accepted.should be > 1_000
+    refused.should be > 1_000
+    quick.check_copies
+  end
+
+  it "doesn't read all lines when one changes" do
+    limits = Objects::Limits.new(instructions: 500_000_u64, time: 1.second)
+    classes = Objects::Classes.new.tap(&.add(Objects::ObjectClass.new(Objects::Pattern.new("orders.*"), ORDER, limits, "order")))
+    copy = SlotCopy.new(classes).lead
+    copy.write("set", "orders.1", value_of(good))
+    more = ->(from : Int32, count : Int32) do
+      lines = (from...from + count).map { |i| ["set", "orders.1.lines.l#{i}", line(1)] }
+      value_of(lines.map { |operation| value_of(operation) } + [value_of(["incr", "orders.1.total", count * 10])])
+    end
+    # Until it is too long to be read within these limits.
+    11.times { |i| copy.write("batch", nil, more.call(i * 40, 40)) }
+    copy.write("batch", nil, more.call(440, 58))
+    copy.write("set", "orders.1.note", "long")
+    # It has to be possible to read all of it, because that may become necessary.
+    problem(copy, "batch", nil, more.call(498, 1)).should eq "lines: an order can't have more than 500 lines"
+    copy.slot.classes = classes
+    copy.refused("set", "orders.1.note", "longer").should eq "GATEFAILED"
+    copy.slot.classes = rules
+    problem(copy, "set", "orders.1.note", "longer").should be_nil
   end
 
   it "stands up to large and deep values" do
     copy = with_order
     many = ->(size : Int32) { value_of(good.merge({"total" => size * 10, "lines" => (0...size).to_h { |i| {"l#{i}", line(1)} }})) }
-    problem(copy, "set", "orders.2", many.call(2_000)).should be_nil
-    problem(copy, "del", "orders.2.lines.l7").should eq "total: total is 20000, but the lines add up to 19990"
+    problem(copy, "set", "orders.2", many.call(500)).should be_nil
+    problem(copy, "del", "orders.2.lines.l7").should eq "total: total is 5000, but the lines add up to 4990"
     before = copy.state
-    copy.try("set", "orders.3", many.call(100_000)).as(Tremula::ClientError).code.should eq "GATEFAILED"
+    problem(copy, "set", "orders.3", many.call(100_000)).should eq "lines: an order can't have more than 500 lines"
     copy.state.should eq before
     deep = value_of({"a" => 1})
     60.times { deep = value_of({"a" => deep}) }

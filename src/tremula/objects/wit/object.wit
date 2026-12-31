@@ -86,6 +86,10 @@ interface tree {
 interface before {
   use types.{value, detail, error};
 
+  /// Whether this gate has accepted the object just as it was, so that only what has changed since needs a look.
+  /// False if nobody knows, such as after a restart: then all of it needs one.
+  accepted: func() -> bool;
+
   get: func(path: string) -> result<value, error>;
   exists: func(path: string) -> result<bool, error>;
   children: func(path: string) -> result<list<string>, error>;

@@ -460,6 +460,53 @@ describe "Gates" do
       copy.check_copies
     end
 
+    it "know whether they have accepted what was before" do
+      copy = SlotCopy.new(keeper("accepted")).lead
+      known = ->(object : String) { copy.try("set", "orders.#{object}.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
+      # Nobody knows yet that it matters.
+      known.call("1").should be_false
+      copy.write("set", "orders.1", value_of({"a" => 1, "b" => {"c" => 1}, "list" => [1, 2]}))
+      # What was refused doesn't change that, and neither does another object, or reading.
+      3.times { known.call("1").should be_true }
+      known.call("2").should be_false
+      copy.write("set", "orders.2.a", 1_i64)
+      copy.read("get", "orders.1")
+      {"1", "2"}.each { |object| known.call(object).should be_true }
+
+      # Everything that is accepted counts, including what came from above.
+      copy.write("incr", "orders.1.a")
+      known.call("1").should be_true
+      copy.write("set", "orders", value_of({"1" => {"a" => 1, "list" => [1, 2]}, "3" => {"a" => 1}}))
+      {"1", "3"}.each { |object| known.call(object).should be_true }
+      copy.write("del", "orders.3")
+      known.call("3").should be_false
+
+      # Gates aren't asked about these.
+      copy.send(Request.new("del", "orders.1.b").by(Request::Caller::INTERNAL))
+      known.call("1").should be_true
+      copy.send(Request.new("del", "orders.1.a").by(Request::Caller::INTERNAL))
+      known.call("1").should be_false
+      {"orders.1.x", "orders.1.list[0]"}.each do |path|
+        copy.write("set", path, 1_i64)
+        copy.write("expire", path, nil, {ttl_ms: 10_i64})
+        known.call("1").should be_true
+        copy.after(20.milliseconds)
+        known.call("1").should be_false
+        copy.sweep
+        known.call("1").should be_false
+      end
+
+      # Another primary, or this one after it has lost the slot, starts from nothing.
+      copy.write("set", "orders.1.a", 1_i64)
+      known.call("1").should be_true
+      copy.slot.follow(2_i64)
+      copy.slot.take_over(3_i64)
+      copy.slot.replicas(Array(String).new, Array(String).new)
+      known.call("1").should be_false
+      copy.write("set", "orders.1.a", 1_i64)
+      known.call("1").should be_true
+    end
+
     it "know what they need to know" do
       copy = SlotCopy.new(keeper("echo", report: true)).lead
       copy.write("set", "orders.1.x", 1_i64)

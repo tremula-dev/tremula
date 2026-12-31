@@ -39,6 +39,8 @@ module Tremula
       getter asked = Atomic(Int64).new(0_i64)
       getter refused = Atomic(Int64).new(0_i64)
       getter failed = Atomic(Int64).new(0_i64)
+      # Whether it wants to know what it has accepted before. See `Slot#accepted?`.
+      property? remembers = false
 
       # One message in this time.
       LOG_INTERVAL = 1.second

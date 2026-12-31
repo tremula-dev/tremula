@@ -46,6 +46,13 @@ module Tremula
       @registration_due = false
       @gate_depth = 0
 
+      # The version of objects that a gate has accepted, for gates that want to know. Only what this primary
+      # has seen itself. The last ones that have changed are enough.
+      MAX_ACCEPTED = 1_000
+      @accepted = Hash({Objects::Gate, Shard::Path}, UInt64).new
+      # What gates have just accepted, but isn't final yet.
+      @accepting = Array({Objects::Gate, Shard::Path}).new
+
       def classes=(@classes : Objects::Classes) : Objects::Classes
         synchronize { arrange_gates }
         @classes
@@ -59,6 +66,7 @@ module Tremula
         @registration_due = @registered.to_set != gates_to_register(missing).to_set
         @gate_depth = gates.max_of?(&.pattern.size) || 0
         @gates = gates
+        @accepted.clear
         @watchful = gates.any?(&.authorizes?)
       end
 
@@ -222,6 +230,7 @@ module Tremula
           return response
         end
         if @shard.dirty?
+          note_accepted(now)
           log_write(request, version, id)
           @history.add(id, @log.last_seq, response.as(Value), @shard.clock) if id
         end
@@ -295,6 +304,7 @@ module Tremula
       # Raises if a gate refuses what the current attempt has changed. Without `enforce`, that is only
       # counted.
       private def judge(gates : Array(Objects::Gate), places : Array(Place), operation : String, caller : Wire::Request::Caller, now : Time, effort : Effort, allowed : Hash(Objects::Gate, Set(Shard::Path))? = nil, enforce : Bool = true) : Nil
+        @accepting.clear
         gates.each do |gate|
           changed = changed_objects(gate, places, now, effort)
           next if changed.empty?
@@ -311,7 +321,43 @@ module Tremula
               raise ClientError.new("GATEFAILED", "#{Paths.join(object)} is above the ownership roots, so no gate can see all of it")
             end
             change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, paths.uniq!)
-            ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) { |invocation| gate.check(invocation, change) }
+            fine = ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) do |invocation|
+              invocation.accepted = accepted?(gate, object, now) if gate.remembers?
+              gate.check(invocation, change).tap { gate.remembers = true if invocation.wants_accepted? }
+            end
+            @accepting << {gate, object} if fine && gate.remembers?
+          end
+        end
+      end
+
+      # Whether a gate has accepted an object as it was before the current attempt.
+      private def accepted?(gate : Objects::Gate, object : Shard::Path, now : Time) : Bool
+        # Something in it may be over. That changes no version.
+        return false if @shard.sweep_due?(now)
+        version = @accepted[{gate, object}]?
+        !version.nil? && version == @shard.as_before { @shard.version_within(object, now) }
+      end
+
+      # What gates have accepted is final now.
+      private def note_accepted(now : Time) : Nil
+        @accepting.each do |key|
+          @accepted.delete(key)
+          version = @shard.version_within(key[1], now) || next
+          @accepted.shift if @accepted.size >= MAX_ACCEPTED
+          @accepted[key] = version
+        end
+        @accepting.clear
+      end
+
+      # Something has been removed because its time was over, without asking gates.
+      private def forget_accepted(removed : Shard::Path) : Nil
+        return if @accepted.empty?
+        @gates.each do |gate|
+          size = gate.pattern.size
+          if gate.pattern.matches?(removed)
+            @accepted.delete({gate, removed[0, size]})
+          elsif gate.pattern.related?(removed)
+            @accepted.clear
           end
         end
       end
@@ -347,13 +393,14 @@ module Tremula
         result
       end
 
-      # Asks a gate something. Raises if the answer is no, or can't be had.
-      private def ask(gate : Objects::Gate, object : Shard::Path, code : String, caller : Wire::Request::Caller, now : Time, effort : Effort, access : Objects::Invocation::Access, named : Bool = true, enforce : Bool = true, & : Objects::Invocation -> Objects::Refusal?) : Nil
+      # Asks a gate something. Raises if the answer is no, or can't be had. Returns false if that would be so,
+      # but doesn't matter.
+      private def ask(gate : Objects::Gate, object : Shard::Path, code : String, caller : Wire::Request::Caller, now : Time, effort : Effort, access : Objects::Invocation::Access, named : Bool = true, enforce : Bool = true, & : Objects::Invocation -> Objects::Refusal?) : Bool
         problem = begin
           effort.check
           gate.asked.add(1_i64)
           refusal = yield Objects::Invocation.new(@shard, object, now, Time.instant + gate.time, caller.name, access)
-          return unless refusal
+          return true unless refusal
           gate.refused.add(1_i64)
           # Who can't see all of something isn't told what it is.
           detail = named ? "#{refusal.code}: #{refusal.message} (gate #{gate.name} of #{Paths.join(object)})" : "not-all: not everything here is for you (gate #{gate.name})"
@@ -371,6 +418,7 @@ module Tremula
         report = gate.report? || !enforce
         gate.log("#{"would refuse, " if report}#{Paths.join(object)}#{" for #{caller.name}" if caller.name}: #{problem.message}") if report || !problem.code.in?("REFUSED", "DENIED")
         raise problem unless report
+        false
       end
 
       # Whether methods and expiries of an object have to be judged.
@@ -380,6 +428,7 @@ module Tremula
 
       # What a method has changed, with the change still being an attempt.
       private def judge_call(object : Shard::Path, changes : Array(Objects::Change), expired : Shard::Path?, caller : Wire::Request::Caller, now : Time, allowed : Hash(Objects::Gate, Set(Shard::Path))?) : Nil
+        @accepting.clear
         places = changes.map { |change| Place.new(object + Objects.relative(change.path), "call", true) }
         places << Place.new(expired, "expired", true) if expired
         return if places.empty?
