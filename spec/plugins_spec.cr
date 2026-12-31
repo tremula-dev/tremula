@@ -190,6 +190,102 @@ describe "Plugins" do
     end
   end
 
+  it "are changed in the order in which a connection asks for it" do
+    with_nodes(3) do |cluster|
+      server = cluster.servers[1]
+      client = cluster.client(server)
+      attach_names(client)
+      names = cluster.manifest.plugins[0]
+      attach = Tremula::Wire::Request.new("plugin.attach", opts: Fields{"pattern" => "users.*", "name" => "names", "instructions" => 7_000_000_i64})
+      back = Tremula::Wire::Request.new("plugin.attach", opts: Fields{"pattern" => "users.*", "name" => "names", "former" => true})
+      detach = Tremula::Wire::Request.new("plugin.detach", opts: Fields{"pattern" => "users.*", "name" => "names"})
+      list = Tremula::Wire::Request.new("plugin.list")
+      listed = ->(value : Tremula::Value) do
+        value.as(Fields)["plugins"].as(Array(Tremula::Value)).map { |plugin| {plugin.as(Fields)["instructions"], plugin.as(Fields)["former"]?.try(&.as(Fields)["instructions"])} }
+      end
+      5.times do
+        results = client.pipeline([attach, list, back, list])
+        listed.call(results[1]).should eq [{7_000_000, 10_000_000}]
+        listed.call(results[3]).should eq [{10_000_000, 7_000_000}]
+        cluster.manifest.plugins.should eq [names]
+      end
+
+      # Nothing else has to wait, also on the same connection.
+      reached, go = Channel(Nil).new, Channel(Nil).new
+      cluster.node(server).on_switch = ->(phase : String) { (reached.send(nil); go.receive) if phase == "ready"; nil }
+      results = Channel(Array(Tremula::Value)).new(1)
+      spawn { results.send(client.pipeline([attach, list])) }
+      reached.receive
+      client.set("users.a.name", "x")
+      client.get("users.a.name").should eq "x"
+      client.exists?("users").should be_true
+      # Another connection isn't kept from asking.
+      cluster.client(cluster.servers[2]).plugin_list["pending"]?.should_not be_nil
+      go.send(nil)
+      listed.call(results.receive[1])[0][0].should eq 7_000_000
+      cluster.node(server).on_switch = nil
+
+      # An error doesn't end that.
+      outcomes = client.pipeline_outcomes([detach, detach, list])
+      outcomes[1].as(Tremula::ClientError).code.should eq "BADPLUGIN"
+      listed.call(outcomes[2].as(Tremula::Value)).should be_empty
+    end
+  end
+
+  it "aren't changed because of what was attached before somebody else's change" do
+    with_nodes(3) do |cluster|
+      first, second, _ = cluster.servers
+      client, other = cluster.client(first), cluster.client(second)
+      attach_names(client)
+      attach_names(client, other: true)
+      # Between looking and changing something, somebody else gets there first.
+      meanwhile = ->(work : ->) do
+        cluster.node(first).on_switch = ->(phase : String) do
+          if phase == "described"
+            cluster.node(first).on_switch = nil
+            work.call
+          end
+          nil
+        end
+      end
+      meanwhile.call(-> { other.plugin_attach("users.*", "names", instructions: 6_000_000_i64); nil })
+      # That would be the version before the one that is the former version by now.
+      code { client.plugin_roll_back("users.*", "names") }.should eq "SWITCHING"
+      cluster.manifest.plugins.map(&.instructions).should eq [6_000_000]
+      cluster.manifest.former.map(&.instructions).should eq [5_000_000]
+
+      meanwhile.call(-> { other.plugin_attach("users.*", "names", report: true); nil })
+      code { client.plugin_attach("users.*", "names", instructions: 8_000_000_i64) }.should eq "SWITCHING"
+      cluster.manifest.plugins.map { |plugin| {plugin.instructions, plugin.report} }.should eq [{6_000_000, true}]
+      client.plugin_attach("users.*", "names", instructions: 8_000_000_i64)
+      cluster.manifest.plugins.map { |plugin| {plugin.instructions, plugin.report} }.should eq [{8_000_000, true}]
+
+      # Something else doesn't matter.
+      meanwhile.call(-> { other.plugin_attach("users.*", "methods-only"); nil })
+      client.plugin_roll_back("users.*", "names")
+      cluster.manifest.plugins.map(&.name).should eq ["methods-only", "names"]
+    end
+  end
+
+  it "can be attached by a node that hasn't heard of the upgrade yet" do
+    cluster = SplitCluster.new(3)
+    begin
+      cluster.settle
+      first, second, third = cluster.servers
+      cluster.stores[second].unreachable = true
+      cluster.split([first, third], [second])
+      cluster.client(first).cluster_upgrade["format"].should eq 2
+      cluster.node(second).manifest.format.should eq 1
+      code { cluster.client(second).plugin_put(KEEPER) }.should eq "NOSTORE"
+      cluster.stores[second].unreachable = false
+      cluster.client(second).plugin_put(KEEPER)
+      cluster.heal
+      attach_names(cluster.client(second))["changed"].should be_true
+    ensure
+      cluster.close
+    end
+  end
+
   it "are attached everywhere or nowhere if a node can't be ready" do
     with_nodes(3, timeout: 1.second) do |cluster|
       client, last = cluster.client(cluster.servers[0]), cluster.servers[2]

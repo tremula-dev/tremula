@@ -267,7 +267,7 @@ Every object has a checksum, and this one doesn't match. That mustn't happen, an
 
 1. The log names the object. As long as a node has the slot in memory, clients don't notice anything. **Don't restart that node.** Have the cluster write or check everything anew: `tremula shell -e "save all"`. That replaces what is damaged.
 2. Make a backup right after that. It reads everything, so if it succeeds, the damage is gone.
-3. If the slot was in no memory any more, it can't be loaded. If the bucket keeps former versions, restore the last good version of that object. Otherwise, use the latest backup, or make one with `--skip-damaged` and restore that: it has everything but the damaged slots.
+3. If the slot was in no memory any more, it can't be loaded. If the bucket keeps former versions, restore the last good version of that object. Otherwise, use the latest backup, or make one with `--skip-damaged` and restore that: it has everything but the damaged slots, and `tremula backup` names the components that it lacks, too.
 
 ### TremulaSlotsNotLoaded
 

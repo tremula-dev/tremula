@@ -139,7 +139,7 @@ tremula shell [options]
 | `gates [path]` | Ask the gates about what is there, via `gate.check`. |
 | `plugin list` | What is attached to objects, on which nodes it is missing, and what is stored. |
 | `plugin put FILE` | Upload a component or settings, and print the hash. |
-| `plugin attach PATTERN NAME [COMPONENT] [settings=…] [mode=report\|enforce] [instructions=N] [isolated=true] [force]` | [Attach](GATES.md#attaching-one) a plugin, or change one. `COMPONENT` and `settings` are files or hashes. What isn't given stays as it is. |
+| `plugin attach PATTERN NAME [COMPONENT] [settings=…] [mode=report\|enforce] [instructions=N] [isolated=true] [force]` | [Attach](GATES.md#attaching-one) a plugin, or change one. `COMPONENT` and `settings` are files or hashes. What isn't given stays as it is, and `settings=` removes the settings. |
 | `plugin rollback PATTERN NAME [force]` | Go back to the version before the last change. |
 | `plugin detach PATTERN NAME` | Remove one. |
 | `plugin prune` | Delete components and settings that aren't in use, nor former versions. |

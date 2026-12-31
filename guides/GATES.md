@@ -206,10 +206,11 @@ What is attached to which objects belongs to the cluster, not to the options of 
 ```
 
 `plugin attach PATTERN NAME [COMPONENT]` adds a plugin, or replaces the one with this pattern and name. Whatever isn't given stays as it is, so the second line only
-changes the mode. The component and the settings are files, which the shell uploads, or hashes of what is stored already.
+changes the mode. That goes for a new component, too: a gate that only reports keeps doing so, with its settings and limits. The component and the settings are files, which the shell uploads, or hashes of what is stored already.
 
 - `settings` is any file. The component gets its content in `setup.configure`, once for each instance, and Tremula doesn't look at it. So one component can serve several
   patterns with different rules, in whatever format it likes. If it returns an error, the plugin isn't attached.
+  `settings=` without a file removes them.
 - `NAME` appears in errors and metrics.
 - `mode=report` refuses nothing. See [below](#starting-to-use-one).
 - `instructions=N` and `isolated=true` are the limits of a call, like `--object-instructions` and `--object-isolation`.
@@ -232,10 +233,13 @@ order: [`methods-only`](#only-methods), then the others in the order in which th
 4. A second manifest makes it effective, for all plugins of the cluster at once. The command waits until every node has confirmed that it goes by it.
 5. What has changed between 3 and 4 is checked again.
 
-There is one change at a time. Others get `SWITCHING` meanwhile.
+There is one change at a time. Others get `SWITCHING` meanwhile, and nothing of them has happened. That is also the answer if somebody else has changed the same plugin since the node looked what it is like.
+
+Only the requests of one connection wait for each other: everything about plugins is carried out in the order in which it was sent, so a pipeline can attach something, go back, and list the result. Other requests of that connection go on meanwhile.
+To watch a change with `plugin list`, use another connection than the one that makes it.
 
 **If anything goes wrong before the fourth step, nothing has changed.** If the node with the command crashes, others cancel the change: when it has been given up by the cluster, or hasn't been heard
-for 30 seconds. From the fourth step on, the change is made. If the connection is lost, `plugin list` tells which it was, and the same command can be repeated: it does nothing if everything is that way already.
+for 30 seconds. From the fourth step on, the change is made. If the connection is lost, `plugin list` tells which it was, and the same command can be repeated: it does nothing if everything is that way already. Only `plugin rollback` must not be, because doing it twice leads back.
 
 **What is guaranteed** once `plugin attach` of an enforced gate has returned:
 
@@ -243,6 +247,7 @@ for 30 seconds. From the fourth step on, the change is made. If the connection i
 - Every object that was there is valid, except what the result lists: `before` has what was refused in step 3, which can only be something with `force`, and `late` what was written by step 5
   without having been judged by the new version. Those writes were confirmed, so they stay, and it is up to you to repair them. `late` is nearly always without problems,
   because there are only milliseconds between the steps. If the old version was as strict, it always is.
+  If it has `incomplete`, a part of a slot couldn't be asked, for example because its node has just failed: the new version is in use all the same.
   Its `checked` counts what it had to look at again. Both list up to 20 problems. `gates` in the shell finds all of them.
 - If `unconfirmed` isn't empty, these nodes haven't confirmed the change within another 30 seconds, although the others can still hear them. Until they do, they may judge by the old version. Repeating the command doesn't
   check again. Use `gates` once they respond.
@@ -262,7 +267,7 @@ While a change is going on, each write is judged by one version, never by none: 
 The version before the last change is kept for each plugin, with its settings and limits, so `plugin rollback` needs no file. It is a change like any other, with the same checks, and doing it twice leads back. Detaching a plugin ends that: there is
 no former version afterwards.
 
-Components and settings are stored under their hash in `plugins/` of the object store, up to 16 MiB each. `plugin prune` deletes those that are neither attached, nor a former version, nor part of a change that is going on. That includes
+Components and settings are stored in `plugins/` of the object store, up to 16 MiB each, by their hash and something random. So what was deleted and is uploaded again is another object, which nothing that was meant for the first one can hit. `plugin prune` deletes those that are neither attached, nor a former version, nor part of a change that is going on. That includes
 what was only uploaded with `plugin put`. Nothing is ever deleted without this command.
 
 ### Options of the server

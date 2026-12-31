@@ -21,7 +21,8 @@ private class Program
 
   # Whether there is one, or the history to build it from.
   def self.old_one? : Bool
-    ENV.has_key?("TREMULA_OLD_BIN") || Process.run("git", ["cat-file", "-e", "#{OLD_REVISION}^{commit}"], chdir: ROOT).success?
+    # In CI, it has to be there.
+    ENV.has_key?("TREMULA_OLD_BIN") || ENV["CI"]? == "true" || Process.run("git", ["cat-file", "-e", "#{OLD_REVISION}^{commit}"], chdir: ROOT).success?
   end
 
   class_getter built = Array(String).new
