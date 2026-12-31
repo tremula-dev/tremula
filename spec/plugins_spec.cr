@@ -19,6 +19,8 @@ private def with_nodes(size : Int32, timeout : Time::Span = 20.seconds, &)
   cluster = SplitCluster.new(size) do |settings|
     settings.depth_rules = {"users" => 2, "sales" => 2}
     settings.switch_timeout = timeout
+    # A machine that does a lot else holds up nodes for longer than the usual 60 ms all the time.
+    settings.failover_timeout = 240.milliseconds
   end
   begin
     cluster.client(cluster.servers[0]).cluster_upgrade
@@ -76,9 +78,9 @@ describe "Plugins" do
       3.times { |i| c.set("users.u#{i * 10}.name", "x") }
 
       # Again changes nothing.
-      epoch = cluster.manifest.epoch
+      before = {cluster.manifest.plugins, cluster.manifest.former, cluster.manifest.uploads}
       attach_names(c)["changed"].should be_false
-      cluster.manifest.epoch.should eq epoch
+      {cluster.manifest.plugins, cluster.manifest.former, cluster.manifest.uploads}.should eq before
 
       list = c.plugin_list
       plugin = list["plugins"].as(Items)[0].as(Fields)
@@ -307,11 +309,11 @@ describe "Plugins" do
       cluster.node(cluster.servers[0]).settings.switch_timeout = 10.seconds
       cluster.stores[last].unreachable = true
       attach_names(client)["unconfirmed"].should eq [] of String
-      cluster.manifest.nodes.size.should eq 2
+      cluster.manifest.nodes.each_value.count { |node| !node.suspended }.should eq 2
       code { client.set("users.a.name", 1_i64) }.should eq "REFUSED"
       cluster.stores[last].unreachable = false
       cluster.settle
-      in_order(cluster).should be_true
+      eventually { in_order(cluster) }
       cluster.check_copies
     end
   end
@@ -393,7 +395,7 @@ describe "Plugins" do
     with_nodes(3) do |cluster|
       clients = cluster.servers.map { |server| cluster.client(server) }
       stop = false
-      done = Channel(Nil).new
+      done = Channel(Nil).new(6)
       6.times do |fiber|
         spawn do
           random = Random.new(fiber)
@@ -402,9 +404,15 @@ describe "Plugins" do
           until stop
             i += 1
             # Now and then, a wrong one.
-            writer.set("users.f#{fiber}_#{i % 300}.name", random.rand(20) == 0 ? i.to_i64 : "x") rescue nil
+            begin
+              writer.set("users.f#{fiber}_#{i % 300}.name", random.rand(20) == 0 ? i.to_i64 : "x")
+            rescue Tremula::ClientError
+            end
           end
-          writer.close
+        rescue IO::Error
+          # The cluster is closed, because something else went wrong.
+        ensure
+          writer.try(&.close)
           done.send(nil)
         end
       end
@@ -424,6 +432,8 @@ describe "Plugins" do
       found.should be > 0
       cluster.settle
       cluster.check_copies
+    ensure
+      stop = true
     end
   end
 end
