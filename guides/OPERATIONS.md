@@ -161,7 +161,7 @@ The same goes for the shard depth of namespaces (`--shard-depth`), which decides
 
 Replace one node after the other. `helm upgrade` does that: each pod gives its slots away, restarts with the new version, and has to be ready before the next one follows. Clients that are connected to a pod have to reconnect; `ClusterClient` does so by itself.
 
-A new version may store or send something in a new format. Nodes only use the newest format that has been *enabled* for the cluster, so versions can be mixed, and going back to the former version is possible at first. When all nodes have the new version and you are sure that you want to keep it:
+A new version may store or send something in a new format. Nodes only use the newest format that has been *enabled* for the cluster, so versions can be mixed, and going back to the former version is possible at first. While they are, nodes can answer in another order where a version changed how ties are ordered. When all nodes have the new version and you are sure that you want to keep it:
 
 ```shell
 tremula shell -e upgrade
@@ -245,7 +245,7 @@ The alerts are in [alerts.yaml](../deploy/helm/tremula/files/alerts.yaml). The c
 
 ### TremulaObjectStoreUnreachable
 
-Durable writes fail with `NOSTORE`. Reads go on, and so do `replicated` writes for as long as the leases last.
+Durable writes fail with `NOSTORE`. Reads go on, and so do `replicated` writes for as long as the leases last. If a node fails meanwhile, or doesn't answer for `failover_timeout_ms`, no other can be put in its place without the object store. Then all writes can fail until it is back.
 
 1. If only one node has this, its network or credentials are the problem. The others have already taken over.
 2. Look for the reason in the log. `403` means wrong or expired credentials.
