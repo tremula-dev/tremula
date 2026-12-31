@@ -261,7 +261,8 @@ describe "A node with a journal" do
   end
 
   it "keeps writing when it had to join again" do
-    with_journals(3, lease_ttl: 2.seconds) do |cluster|
+    # A failover can't be recorded without the object store, and writes would wait for it: not because of a busy machine
+    with_journals(3, lease_ttl: 2.seconds, failover_timeout: 240.milliseconds) do |cluster|
       a, b, c = cluster.servers
       old = cluster.node(c).id
       cluster.stores[c].unreachable = true
