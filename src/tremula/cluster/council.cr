@@ -702,7 +702,6 @@ module Tremula
             Planner.suspend(draft, ill & draft.voters.to_set, @id)
           end
           Log.warn { "Nodes #{ill.join(", ")} can't reach the object store. Others take over" }
-          @control.failovers.add(ill.size.to_i64)
           @relieving_since = nil
         end
         true
@@ -744,10 +743,7 @@ module Tremula
             next changed = false unless draft.voters.includes?(@id)
             changed = suspend(draft, silent)
           end
-          if changed
-            Log.warn { "Nodes #{silent.join(", ")} don't respond. Others take over" }
-            @control.failovers.add(silent.size.to_i64)
-          end
+          Log.warn { "Nodes #{silent.join(", ")} don't respond. Others take over" } if changed
         end
         true
       end
