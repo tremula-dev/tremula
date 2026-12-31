@@ -1,5 +1,4 @@
 *
 !shard.yml
 !shard.lock
-!vendor
 !src

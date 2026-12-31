@@ -63,6 +63,7 @@ jobs:
           mkdir -p bin
           crystal build src/cli.cr -o bin/tremula -Dexecution_context --release --no-debug
           crystal build benchmarks/bench.cr --no-codegen
+          crystal build deploy/test/load.cr --no-codegen -Dexecution_context
       - name: Specs
         env:
           TREMULA_BIN: bin/tremula
