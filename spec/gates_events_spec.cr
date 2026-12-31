@@ -168,14 +168,15 @@ describe "Events for somebody who isn't the application itself" do
       requests = [Request.new("set", "orders.1.public", false)]
       200.times { |i| requests << Request.new("incr", "orders.1.n") << Request.new("stream.add", "orders.1.log", i.to_i64) }
       asked = gate.asked.get
-      app.pipeline(requests)
+      # All of these are in the queue at once.
+      app.batch(requests)
       {query, watch}.each do |sub|
         event = sub.receive?(3.seconds).as(Fields)
         {event["event"], event["reason"]}.should eq({"closed", "refused"})
         sub.receive?(100.milliseconds).should be_nil
       end
-      # Once for each write, and for what each of the two could have seen until then.
-      (gate.asked.get - asked).should be <= requests.size + 4
+      # Once for the write, and for the first event that each of the two would have seen.
+      (gate.asked.get - asked).should be <= 5
     end
   end
 end

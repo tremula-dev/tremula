@@ -67,6 +67,15 @@ private def error_code(frame : Tremula::Wire::Frame) : String
   Tremula::Wire::Codec.decode_error(frame.payload).code
 end
 
+# The last event is sent right before the subscription is taken away.
+private def expect_no_subscriptions(server : Tremula::Server) : Nil
+  deadline = Time.instant + 3.seconds
+  until server.broker.subscription_count == 0 || Time.instant > deadline
+    sleep 1.millisecond
+  end
+  server.broker.subscription_count.should eq 0
+end
+
 describe "Wire protocol" do
   describe "header" do
     it "is 8 bytes: version|type, flags, id, payload length" do
@@ -346,7 +355,7 @@ describe "Wire protocol" do
         conn.read.id.should eq 12_u16
         conn.request(13, "81 64 70696e67")
         conn.read.id.should eq 13_u16
-        server.broker.subscription_count.should eq 0
+        expect_no_subscriptions(server)
         conn.close
       end
     end
@@ -393,7 +402,7 @@ describe "Wire protocol" do
         push = [conn.read, conn.read].find!(&.type.push?)
         push.flags.end_of_stream?.should be_true
         value_of(push).as(Hash(String, Tremula::Value))["reason"].should eq "del"
-        server.broker.subscription_count.should eq 0
+        expect_no_subscriptions(server)
         conn.close
       end
     end
