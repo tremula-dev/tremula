@@ -35,18 +35,40 @@ module Tremula
       # Something to compare the gates of different nodes with.
       getter digest = ""
 
-      # How often it was asked, has refused something, and has failed.
+      # How often it was asked, has refused something, and has failed, and how often an admin didn't have to
+      # care about that.
       getter asked = Atomic(Int64).new(0_i64)
       getter refused = Atomic(Int64).new(0_i64)
       getter failed = Atomic(Int64).new(0_i64)
+      getter bypassed = Atomic(Int64).new(0_i64)
       # Whether it wants to know what it has accepted before. See `Slot#accepted?`.
       property? remembers = false
 
-      # One message in this time.
-      LOG_INTERVAL = 1.second
-      @logged_at : Time::Instant?
-      @unlogged = 0
-      @log_mutex = Sync::Mutex.new
+      # Lets one message through in a second.
+      private class Throttle
+        INTERVAL = 1.second
+        @last : Time::Instant?
+        @left_out = 0
+        @mutex = Sync::Mutex.new
+
+        # Yields how many have been left out before this one, or not at all.
+        def pass(& : Int32 ->) : Nil
+          left_out = @mutex.synchronize do
+            now = Time.instant
+            if (last = @last) && now - last < INTERVAL
+              @left_out += 1
+              return
+            end
+            @last = now
+            @left_out.tap { @left_out = 0 }
+          end
+          yield left_out
+        end
+      end
+
+      @problems = Throttle.new
+      # On their own, so that nothing else hides them.
+      @bypasses = Throttle.new
 
       def initialize(@pattern : Pattern, @name : String, @report : Bool = false)
       end
@@ -72,27 +94,29 @@ module Tremula
 
       # Logs a refusal or failure, unless there was one just now.
       def log(message : String) : Nil
-        left_out = @log_mutex.synchronize do
-          now = Time.instant
-          if (last = @logged_at) && now - last < LOG_INTERVAL
-            @unlogged += 1
-            return
-          end
-          @logged_at = now
-          @unlogged.tap { @unlogged = 0 }
-        end
+        @problems.pass { |left_out| warn(message, left_out) }
+      end
+
+      # Counts and logs that an admin did something in spite of this gate.
+      def bypass(message : String) : Nil
+        @bypassed.add(1_i64)
+        @bypasses.pass { |left_out| warn(message, left_out) }
+      end
+
+      private def warn(message : String, left_out : Int32) : Nil
         Log.warn { "Gate #{@name} of #{@pattern.text}: #{message}#{" (and #{left_out} more before)" if left_out > 0}" }
       end
 
       def to_value : Value
         Hash(String, Value){
-          "pattern" => @pattern.text,
-          "name"    => @name,
-          "mode"    => @report ? "report" : "enforce",
-          "digest"  => @digest,
-          "asked"   => @asked.get,
-          "refused" => @refused.get,
-          "failed"  => @failed.get,
+          "pattern"  => @pattern.text,
+          "name"     => @name,
+          "mode"     => @report ? "report" : "enforce",
+          "digest"   => @digest,
+          "asked"    => @asked.get,
+          "refused"  => @refused.get,
+          "failed"   => @failed.get,
+          "bypassed" => @bypassed.get,
         }
       end
     end

@@ -105,6 +105,11 @@ module Tremula
       def initialize(@digest : String, @name : String, @rules : Array(AclRule), @peer : Bool = false)
       end
 
+      # Whether it can administer everything, not only a part of the data.
+      def admin? : Bool
+        @rules.any?(&.allows?(Permission::Admin, nil))
+      end
+
       def self.digest(secret : String) : String
         Digest::SHA256.hexdigest(secret)
       end

@@ -1,4 +1,5 @@
 require "spec"
+require "log/spec"
 require "../src/tremula-server"
 require "./objects/slot_copy"
 require "./objects/random_writes"
@@ -424,6 +425,69 @@ describe "Gates" do
         fail "#{path} shows #{response}" unless response.is_a?(Tremula::ClientError) && response.code == "DENIED"
       end
       copy.read("get", "b..secret").should_not be_a Tremula::ClientError
+    end
+
+    it "are asked about admins, but don't stop them" do
+      gate = Watcher.new("orders.*", authorizing: true)
+      copy = SlotCopy.new(classes(gate)).lead
+      copy.write("set", "orders", value_of({"a" => {"n" => 1}, "b" => {"n" => 1}}))
+      copy.write("set", "other", 1_i64)
+      gate.clear.closed = true
+      by_admin = ->(op : String, path : String?, value : Tremula::Value) do
+        before = gate.bypassed.get
+        response = op == "get" ? copy.read(op, path, by: "root", admin: true) : copy.try(op, path, value, by: "root", admin: true)
+        raise response if response.is_a?(Tremula::ClientError)
+        {response, gate.bypassed.get - before}
+      end
+      ::Log.capture("tremula.objects.gate") do |logs|
+        by_admin.call("get", "orders.a.n", nil).should eq({1, 1})
+        logs.check(:warn, "Gate watcher of orders.*: admin root did get orders.a.n in spite of DENIED closed: nobody may do anything (gate watcher of orders.a)")
+        by_admin.call("set", "orders.a.n", 2_i64)[1].should eq 1
+        # One reason is enough, however much there is.
+        by_admin.call("get", "orders", nil)[1].should eq 1
+        by_admin.call("get", "other", nil)[1].should eq 0
+        by_admin.call("batch", nil, value_of([["incr", "orders.a.n"], ["incr", "orders.b.n"]]))[1].should eq 2
+        # Something new, which nobody could ask about before.
+        by_admin.call("set", "orders", value_of({"c" => {"n" => 1}}))[1].should eq 2
+        # Not more than once in a second.
+        logs.empty
+      end
+      # The gate has said the same about everybody, and what it says about the result still counts.
+      gate.refused.get.should eq gate.bypassed.get
+      gate.strict = true
+      copy.refused("set", "orders.c.n", 5_i64).should eq "DENIED"
+      copy.try("set", "orders.c.n", 5_i64, by: "root", admin: true).as(Tremula::ClientError).code.should eq "REFUSED"
+      # Their name alone doesn't help.
+      copy.read("get", "orders.c.n", by: "root").as(Tremula::ClientError).code.should eq "DENIED"
+      gate.closed = gate.strict = false
+      by_admin.call("get", "orders.c.n", nil).should eq({1, 0})
+    end
+
+    it "don't stop admins either if they fail, are missing, or would have too much to do" do
+      root = ->(copy : SlotCopy, op : String, path : String, value : Tremula::Value) do
+        response = op == "get" ? copy.read(op, path, by: "root", admin: true) : copy.try(op, path, value, by: "root", admin: true)
+        response.as?(Tremula::ClientError).try(&.code)
+      end
+      copy = SlotCopy.new(keeper("trap")).lead
+      copy.write("set", "orders.1.x", 1_i64)
+      copy.send(Request.new("set", "orders.1.trigger", 1_i64).by(Request::Caller::INTERNAL))
+      copy.read("get", "orders.1.x").as(Tremula::ClientError).code.should eq "GATEFAILED"
+      root.call(copy, "get", "orders.1.x", nil).should be_nil
+      # This one also checks changes.
+      root.call(copy, "set", "orders.1.x", 1_i64).should eq "GATEFAILED"
+
+      missing = SlotCopy.new(Objects::Classes::NONE).lead(from: copy)
+      missing.read("get", "orders.1.x").as(Tremula::ClientError).code.should eq "NOGATE"
+      root.call(missing, "get", "orders.1.x", nil).should be_nil
+      missing.slot.gates.first.bypassed.get.should eq 1
+      root.call(missing, "set", "orders.1.x", 1_i64).should eq "NOGATE"
+
+      gate = Watcher.new("orders.*", authorizing: true)
+      copy = SlotCopy.new(classes(gate)).lead
+      copy.send(Request.new("set", "orders", value_of((0..10_000).to_h { |i| {"o#{i}", 1} })).by(Request::Caller::INTERNAL))
+      copy.read("get", "orders").as(Tremula::ClientError).code.should eq "GATELIMIT"
+      root.call(copy, "get", "orders", nil).should be_nil
+      gate.bypassed.get.should eq 1
     end
 
     it "never allow more than there was" do

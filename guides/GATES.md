@@ -158,6 +158,22 @@ impl access_gate::Guest for Gate {
 
 `access` also has the operation of the client and the path within the object. `tree` is the object as it is before the operation.
 
+### Admins
+
+`authorize` doesn't stop admins: tokens with the permission `a` for `*`. Somebody has to be able to repair things. The gate is asked nevertheless, and if it refuses, fails, is
+missing, or has too much to look at, that is counted in `tremula_gate_bypassed_total` and logged, at most once per second for each gate:
+
+```text
+WARN Gate rules of orders.*: admin root did get orders.17.secret in spite of DENIED not-yours: 17 is not for root (gate rules of orders.17)
+```
+
+- The log has the name of the token, never the token.
+- **`check-change` applies to admins like to everybody else**, because the data has to be valid for everybody. So does `--methods-only`.
+- `a` for only a part of the data, such as `orders=a`, isn't enough, and without tokens nobody is an admin.
+- Which token somebody has is decided by the node that they are connected to. Other nodes believe it only if it comes from a node, which has the secret of the cluster.
+- For a request that is about many objects, one reason is enough: the gate isn't asked about the others after that. If it allows everything, that takes about
+  0.6 µs for each object, as for other callers. A read of 10,000 objects in one slot takes 7 ms longer.
+
 ## Options
 
 ```text
@@ -235,7 +251,6 @@ A read is allowed or refused as a whole. Nothing is ever left out of a value, be
   don't exist, too.
 - An index on a field tells whoever may query it only about objects that they may read. An error of a write
   can still show what a gate knows, if the gate says so in its message.
-- Admins are asked like everybody else.
 
 ## If something goes wrong
 
@@ -274,7 +289,7 @@ Gates fail closed:
 
 3. Remove `mode=report`.
 
-The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, and `tremula_gate_failed_total`, with the labels `pattern`, `gate`, `mode`, and `digest`.
+The metrics are `tremula_gate_asked_total`, `tremula_gate_refused_total`, `tremula_gate_failed_total`, and `tremula_gate_bypassed_total`, with the labels `pattern`, `gate`, `mode`, and `digest`.
 
 ## What it costs
 
