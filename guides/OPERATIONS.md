@@ -169,6 +169,8 @@ tremula shell -e upgrade
 
 `tremula_cluster_upgradable` is 1 as long as that is waiting. If nodes with an older version are left, the answer names them as `waiting_for`, and nothing changes. That includes nodes that are down, until the cluster has given them up. Afterwards, nodes that don't know the format can't join any more, and there is no way back other than an older backup.
 
+As long as nodes with an older version are left, those and new ones can treat a key differently that has an idle expiry and was given more time than that, by `expire` for example: an old node takes the additional time away when the key is used, and a new one doesn't. So such a key can expire earlier than it should, or on one copy before the other, until all nodes have the new version.
+
 Nothing urges you to do that. New clusters start with the first format, too, so that they can be used by older versions. You only need the second one for [objects](OBJECTS.md) and [gates](GATES.md):
 
 1. Replace all nodes with the new version, without `--object-class` and `--methods-only`. With them, a node refuses to start.
