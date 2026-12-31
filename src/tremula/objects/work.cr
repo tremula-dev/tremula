@@ -19,7 +19,7 @@ module Tremula
       TIME = 150
       # As many bytes are checked and copied for a unit.
       BYTES = 2
-      # Telling a guest what it did wrong.
+      # Telling a guest what it did wrong, besides the text.
       ERROR = 5_000
       # Each byte of a path.
       PATH = 2

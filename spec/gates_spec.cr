@@ -35,6 +35,16 @@ class Tremula::Objects::Invocation
   end
 end
 
+# Going back to what was there before takes as long as all that a write has done.
+class Tremula::Shard
+  class_property went_back = 0
+
+  def as_before(& : -> T) : T forall T
+    @@went_back += 1
+    previous_def { yield }
+  end
+end
+
 # Notes what it is asked about, and refuses if that is wanted.
 private class Watcher < Objects::Gate
   property? strict = false
@@ -438,6 +448,54 @@ describe "Gates" do
       copy.read("get", "orders", as: "ann").as(Hash(String, Tremula::Value)).keys.should eq ["1"]
     end
 
+    it "are asked about a call by the object that has the method, and not by its name" do
+      outer, own, inner = Watcher.new("shop.*", "outer", authorizing: true), Watcher.new("shop.*.carts.*", "own", authorizing: true), Watcher.new("shop.*.carts.*.items.*", "inner", authorizing: true)
+      all = classes(outer, own, inner)
+      all.add(Objects::ObjectClass.new(Objects::Pattern.new("shop.*.carts.*"), PROBE))
+      copy = SlotCopy.new(all).lead
+      copy.write("set", "shop.a.carts.b.items", value_of({"c" => {"x" => 7}, "d" => {"x" => 8}}))
+      copy.user = "ann"
+      # This one has a method that is called like what the others are in.
+      {"get", "items"}.each do |method|
+        {outer, own, inner}.each(&.clear)
+        answer = copy.try("call", "shop.a.carts.b.#{method}", value_of({"path" => "items.c.x"}))
+        method == "get" ? answer.should(eq 7) : answer.as(Tremula::ClientError).message.not_nil!.should(contain "no-method")
+        {outer.accesses, own.accesses, inner.accesses}.should eq({[{"a", "call", "carts.b.#{method}"}], [{"b", "call", method}], [] of {String, String, String}})
+      end
+      # It can return what this one would deny, but not change it.
+      inner.closed = true
+      copy.refused("get", "shop.a.carts.b.items.c.x").should eq "DENIED"
+      copy.try("call", "shop.a.carts.b.get", value_of({"path" => "items.c.x"})).should eq 7
+      copy.refused("call", "shop.a.carts.b.put", value_of({"path" => "items.c.x", "value" => 1})).should eq "DENIED"
+      copy.write("call", "shop.a.carts.b.put", value_of({"path" => "other", "value" => 1}))
+    end
+
+    it "leave something out of what an index finds only if they deny it" do
+      copy = SlotCopy.new(keeper("rules")).lead
+      copy.engine.index_create("state", "orders", "state")
+      {"a" => "ann", "b" => "bob"}.each { |name, owner| copy.write("set", "orders.#{name}", value_of({"state" => "new", "owner" => owner, "secret" => 1})) }
+      query = ->(copy : SlotCopy, user : String?) do
+        request = Request.new("index.query", nil, "new", {"name" => "state".as(Tremula::Value)})
+        request = request.by(SlotCopy.caller(nil, user)) unless user == "?"
+        copy.slot.read_part(Tremula::Commands::Dispatcher.new(copy.engine), request, copy.now)
+      end
+      query.call(copy, "ann").should eq ["orders.a"]
+      query.call(copy, nil).as(Array(Tremula::Value)).size.should eq 2
+      query.call(copy, "?").as(Tremula::ClientError).code.should eq "TRYAGAIN"
+
+      # As a read of one of them would.
+      copy.write("set", "orders.a.trigger", 1_i64)
+      {Objects::Classes::NONE => "NOGATE", keeper("trap") => "GATEFAILED"}.each do |own, code|
+        broken = SlotCopy.new(own)
+        broken.lead(from: copy)
+        broken.engine.index_create("state", "orders", "state")
+        broken.plugins = (own.plugins.empty? ? copy : broken).plugins
+        broken.attach(own) unless own.plugins.empty?
+        broken.read("get", "orders.a", as: "ann").as(Tremula::ClientError).code.should eq code
+        query.call(broken, "ann").as(Tremula::ClientError).code.should eq code
+      end
+    end
+
     it "aren't avoided by paths that don't say how deep they go" do
       gate = Watcher.new("a.*.b.*", authorizing: true)
       copy = SlotCopy.new(classes(gate)).lead
@@ -523,7 +581,7 @@ describe "Gates" do
       end
       copy.state.should eq before
       gate.accesses.should be_empty
-      copy.slot.visible?("orders.a.n", "watch", Request::Caller::UNKNOWN, copy.now).should be_false
+      expect_raises(Tremula::Cluster::Slot::Ended) { copy.slot.visible_change("orders", "orders.a.n", Hash(String, Tremula::Value).new, Request::Caller::UNKNOWN, copy.now) }
       expect_raises(Tremula::ClientError, "TRYAGAIN") { copy.slot.admit_follower("orders.a", "watch", Request::Caller::UNKNOWN, copy.now) }
       # It is nothing to them.
       copy.send(Request.new("set", "others", 2_i64)).should be_true
@@ -609,6 +667,51 @@ describe "Gates" do
       known.call("1").should be_false
       copy.write("set", "orders.1.a", 1_i64)
       known.call("1").should be_true
+    end
+
+    it "know that something has expired in a list, wherever that has moved" do
+      copy = SlotCopy.new(keeper("accepted")).lead
+      known = -> { copy.try("set", "orders.1.ask", 1_i64).as(Tremula::ClientError).message.not_nil!.includes?("accepted: true") }
+      accept = -> { copy.write("incr", "orders.1.n"); known.call }
+      prepare = -> do
+        copy.write("set", "orders.1", value_of({"list" => [1, {"a" => 1}, 3]}))
+        accept.call
+        accept.call.should be_true
+      end
+      over = ->(time : Time::Span) do
+        before = copy.get("orders.1")
+        copy.after(time).sweep
+        copy.get("orders.1").should_not eq before
+        known.call.should be_false
+      end
+      prepare.call
+      copy.write("expire", "orders.1.list[0]", nil, {ttl_ms: 10_i64})
+      copy.write("list.push", "orders.1.list", value_of([0]), {left: true})
+      known.call.should be_true
+      over.call(20.milliseconds)
+      # Once all of it is over, it counts again.
+      copy.after(20.milliseconds)
+      accept.call
+      accept.call.should be_true
+
+      prepare.call
+      copy.write("set", "orders.1.list[1].b", 1_i64, {ttl_ms: 10_i64})
+      copy.write("list.pop", "orders.1.list", nil, {left: true})
+      over.call(20.milliseconds)
+
+      # It gets more time where it is now, but the reminder is for where it was.
+      prepare.call
+      copy.write("expire", "orders.1.list[0]", nil, {ttl_ms: 10_i64})
+      copy.write("list.push", "orders.1.list", value_of([0]), {left: true})
+      copy.write("expire", "orders.1.list[1]", nil, {ttl_ms: 1_000_i64})
+      copy.after(20.milliseconds).sweep
+      copy.write("incr", "orders.1.n")
+      over.call(2.seconds)
+
+      # Pushed and moved by the same write.
+      prepare.call
+      copy.write("batch", nil, value_of([["expire", "orders.1.list[0]", nil, {"ttl_ms" => 10}], ["list.push", "orders.1.list", [0], {"left" => true}]]))
+      over.call(20.milliseconds)
     end
 
     it "know what they need to know" do
@@ -750,6 +853,53 @@ describe "Gates" do
         # Without that, some of these would take minutes.
         Time.measure { copy.refused("set", "orders.1.trigger", what).should eq "GATEFAILED" }.should be < 2.seconds
       end
+    end
+
+    it "pay for what is large before it is copied" do
+      copy = SlotCopy.new(keeper("hog", limits: Objects::Limits.new(instructions: 10_000_000_u64))).lead
+      long = Hash(String, Tremula::Value).new
+      4.times { |i| long["k#{i}" + "x" * 1_000_000] = value_of({"at" => Time.utc(2030, 1, 1)}) }
+      copy.write("set", "orders.1.long", long)
+      copied = ->(work : ->) do
+        before = GC.stats.total_bytes
+        work.call
+        GC.stats.total_bytes - before
+      end
+      {"get long", "children long", "details long"}.each do |what|
+        copied.call(-> { copy.refused("set", "orders.1.trigger", what).should eq "GATEFAILED" }).should be < 60_000_000
+      end
+
+      all = Objects::Classes.new
+      all.add(Objects::ObjectClass.new(Objects::Pattern.new("probe.*"), PROBE, Objects::Limits.new(instructions: 10_000_000_u64)))
+      copy = SlotCopy.new(all).lead
+      copy.write("set", "probe.a.text", "text")
+      {"not a path", "text.in", "x" * 1_000_000 + " "}.each do |path|
+        copied.call(-> { copy.refused("call", "probe.a.hog", {"what" => "set", "path" => path, "value" => "x" * 4_000_000}.transform_values(&.as(Tremula::Value))).should eq "FAILED" }).should be < 100_000_000
+      end
+    end
+
+    it "look back once for all of a write, however many objects aren't there" do
+      copy = SlotCopy.new(classes(Watcher.new("orders.*", "a"), Watcher.new("orders.*", "b"))).lead
+      operations = [["set.add", "orders.1.set", (0...20_000).to_a], ["del", "orders"], ["set", "orders.2.x", 1]].map { |operation| value_of(operation) }
+      3_000.times { |i| operations << value_of(["del", "orders.none#{i}"]) << value_of(["del", "orders.none#{i}.x"]) }
+      Tremula::Shard.went_back = 0
+      copy.write("batch", nil, operations.map(&.as(Tremula::Value)))
+      Tremula::Shard.went_back.should be <= 4
+      copy.slot.gates.map(&.asked.get).should eq [1, 1]
+    end
+
+    it "have a limit for looking around, too" do
+      copy = SlotCopy.new(classes(Watcher.new("orders.*"))).lead
+      copy.write("set", "orders", value_of((0...5_000).to_h { |i| {"o#{i}", 1} }))
+      # Only what comes last matters, but all of these have to be looked for in the same map.
+      pairs = Array(Tremula::Value).new(1_500) { |i| value_of(["merge", "orders", {"n#{i}" => 1}, {"ttl_ms" => 1_000_000}]) }
+      copy.write("batch", nil, pairs.first(50))
+      copy.user = "ann"
+      gate = Watcher.new("orders.*", authorizing: true)
+      copy.attach(classes(gate))
+      copy.refused("batch", nil, pairs).should eq "GATELIMIT"
+      # The limit is reached long before each has been looked at 1500 times.
+      gate.asked.get.should be < 1_000_000
     end
 
     it "have a limit for all of them together" do

@@ -82,12 +82,19 @@ module Tremula
       # Reads a `value`.
       def read(place : Place, work : Work) : Value
         case Case.new(place.case_index)
-        in Case::Null      then nil
-        in Case::Boolean   then place.payload.read(Bool)
-        in Case::Integer   then place.payload.read(Int64)
-        in Case::Float     then place.payload.read(Float64)
-        in Case::Text      then place.payload.read(String)
-        in Case::Bytes     then place.payload.read(::Bytes)
+        in Case::Null    then nil
+        in Case::Boolean then place.payload.read(Bool)
+        in Case::Integer then place.payload.read(Int64)
+        in Case::Float   then place.payload.read(Float64)
+        in Case::Text
+          place.payload.read_text do |text|
+            work.pay(text.size)
+            String.new(text)
+          end
+        in Case::Bytes
+          bytes = place.payload.bytes
+          work.pay(bytes.size // Work::BYTES)
+          bytes.dup
         in Case::Timestamp then time(place.payload.read(Int64))
         in Case::Cbor
           bytes = place.payload.bytes
@@ -100,7 +107,13 @@ module Tremula
       def read_answer(place : Place, work : Work) : Value
         return read(place.payload, work) if place.case_index == 0
         result = Hash(String, Value).new
-        place.payload.each { |field| result[field[0].read(String)] = read(field[1], work) }
+        place.payload.each do |field|
+          name = field[0].read_text do |text|
+            work.pay(Work::NODE + text.size)
+            String.new(text)
+          end
+          result[name] = read(field[1], work)
+        end
         result
       end
     end

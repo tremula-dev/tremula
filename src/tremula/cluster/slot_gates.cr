@@ -33,6 +33,22 @@ module Tremula
           @left -= work
           raise LimitError.new("The gates have too much to do for this. Split it up") if @left <= 0
         end
+
+        # Has to be called before the block looks at what was there before, with what that costs.
+        def go_back(shard : Shard) : Nil
+          spend(Objects::Work::UNDO * 2_i64 * shard.undo_weight)
+        end
+      end
+
+      # An object that the current attempt has changed: the paths in it, and its version before, or nil if it is new. That
+      # is only known if the gate wants to know what it has accepted.
+      private class Changed
+        getter paths = Array(String).new
+        property former : UInt64?
+
+        def self.add(all : Hash(Shard::Path, Changed), object : Shard::Path, path : String) : Changed
+          (all[object] ||= new).tap(&.paths.<<(path))
+        end
       end
 
       # What is attached to objects, as far as this node knows. See `Node#classes`.
@@ -259,7 +275,8 @@ module Tremula
             gates.each do |gate|
               next unless gate.checks? && gate.pattern.matches?(segments)
               object, path = part_of(segments, gate.pattern.size, object, path)
-              judge_object(gate, object, request.op, [path], caller, time, effort) if changed?(object, time)
+              changed = changed_object(gate, object, path, time, effort) || next
+              judge_object(gate, object, request.op, changed, caller, time, effort)
             end
             true
           end
@@ -284,13 +301,19 @@ module Tremula
         {segments[0, size], size + 1 == segments.size && plain?(last) ? last : within(segments, size)}
       end
 
-      # Whether the current attempt has changed, created or removed an object.
-      private def changed?(object : Shard::Path, now : Time) : Bool
-        if version = @shard.version_within(object, now)
-          version > @shard.version_before
-        else
-          @shard.as_before { !@shard.version_within(object, now).nil? }
+      # The same as `changed_objects` for a single one.
+      private def changed_object(gate : Objects::Gate, object : Shard::Path, path : String, now : Time, effort : Effort) : Changed?
+        version = @shard.version_within(object, now)
+        return if version && version <= @shard.version_before
+        if version.nil? || gate.remembers?
+          effort.go_back(@shard)
+          former = @shard.as_before { @shard.version_within(object, now) }
+          return if version.nil? && former.nil?
         end
+        changed = Changed.new
+        changed.paths << path
+        changed.former = former
+        changed
       end
 
       private def announce_gated(places : Array(Place), events : Array(Proc(Nil))) : Nil
@@ -326,34 +349,54 @@ module Tremula
               admit(gate, object, place, within(place.segments, gate.pattern.size), caller, now, effort)
             elsif gate.pattern.related?(place.segments)
               path = place.segments.size > gate.pattern.size ? within(place.segments, gate.pattern.size) : ""
-              each_object(gate, place.segments, now, effort) do |found, _|
-                asked << found
-                admit(gate, found, place, path, caller, now, effort, direct: false)
+              found = within_limits(gate) { objects_of(gate, place.segments, now, effort) } || next
+              found.each do |object, _|
+                asked << object
+                admit(gate, object, place, path, caller, now, effort, direct: false)
               end
             end
           end
         end
       end
 
-      private def each_object(gate : Objects::Gate, within : Shard::Path, now : Time, effort : Effort, & : Shard::Path, UInt64 ->) : Nil
-        found = objects_of(gate, within, now) || return
-        # The block may look at another state.
-        found.each { |object, version| yield object, version }
+      # The same for a call of a method, which is up to the gates of the object that has it, and of those that this is in.
+      # Objects within it have nothing to do with that: what the method changes there is judged when it is done.
+      private def authorize_call(object : Shard::Path, path : Shard::Path, caller : Wire::Request::Caller, now : Time) : Hash(Objects::Gate, Set(Shard::Path))?
+        return unless @watchful
+        place, effort = Place.new(path, "call", true), Effort.new
+        pass_by(@gates, [Place.new(object, "call", true)]) if caller.application?
+        return unless caller.user?
+        @gates.each_with_object(Hash(Objects::Gate, Set(Shard::Path)).new) do |gate, allowed|
+          next unless gate.authorizes?
+          asked = allowed[gate] = Set(Shard::Path).new
+          next unless gate.pattern.matches?(object)
+          outer = object[0, gate.pattern.size]
+          asked << outer
+          admit(gate, outer, place, within(path, gate.pattern.size), caller, now, effort)
+        end
       end
 
-      # The objects of a gate at or below a path, with their versions. Nil if there are too many for a gate
-      # that only reports.
-      private def objects_of(gate : Objects::Gate, within : Shard::Path, now : Time) : Array({Shard::Path, UInt64})?
+      # The objects of a gate at or below a path, with their versions.
+      private def objects_of(gate : Objects::Gate, within : Shard::Path, now : Time, effort : Effort) : Array({Shard::Path, UInt64})
         found = Array({Shard::Path, UInt64}).new
-        @shard.each_object(gate.pattern.keys, within, now) do |object, version|
+        looks = @shard.each_object(gate.pattern.keys, within, now, max: effort.left // LOOK) do |object, version|
           raise LimitError.new("There are more than #{MAX_OBJECTS} objects here that gates have to look at. Split it up") if found.size >= MAX_OBJECTS
           found << {object, version}
         end
+        effort.spend(looks * LOOK)
         found
+      end
+
+      # What it costs to look at a node on the way to objects.
+      LOOK = 100_i64
+
+      # Returns nil if the block finds that there is too much to do for a gate that only reports.
+      private def within_limits(gate : Objects::Gate, enforce : Bool = true, & : -> T) : T? forall T
+        yield
       rescue ex : LimitError
         gate.failed.add(1_i64)
         gate.log(ex.detail)
-        raise ex unless gate.report?
+        raise ex if enforce && !gate.report?
       end
 
       # Raises unless the caller may do something with an object. If it is only one of many, they aren't told which.
@@ -369,39 +412,41 @@ module Tremula
         gates.each do |gate|
           asked = allowed.try(&.[gate]?)
           next unless gate.checks? || asked
-          changed = changed_objects(gate, places, now, effort)
-          next if changed.empty?
+          changed = within_limits(gate, enforce) { changed_objects(gate, places, now, effort) }
+          next if changed.nil? || changed.empty?
           if asked
             # Those that are new, for example.
             fresh = changed.keys.reject { |object| asked.includes?(object) }
+            effort.go_back(@shard) unless fresh.empty?
             @shard.as_before do
               fresh.each { |object| admit(gate, object, Place.new(object, operation, true), "", caller, now, effort, direct: false) }
             end unless fresh.empty?
           end
           next unless gate.checks?
-          changed.each do |object, paths|
-            judge_object(gate, object, operation, paths.uniq!, caller, now, effort, enforce)
-          end
+          changed.each { |object, change| judge_object(gate, object, operation, change, caller, now, effort, enforce) }
         end
       end
 
       # Raises if a gate refuses what the current attempt has made of an object.
-      private def judge_object(gate : Objects::Gate, object : Shard::Path, operation : String, paths : Array(String), caller : Wire::Request::Caller, now : Time, effort : Effort, enforce : Bool = true) : Nil
+      private def judge_object(gate : Objects::Gate, object : Shard::Path, operation : String, changed : Changed, caller : Wire::Request::Caller, now : Time, effort : Effort, enforce : Bool = true) : Nil
         raise ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
-        change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, paths)
+        change = Objects::ChangeOf.new(gate.pattern.name_of(object), operation, changed.paths.uniq!)
         fine = ask(gate, object, "REFUSED", caller, now, effort, Objects::Invocation::Access::Compare, enforce: enforce) do |invocation|
-          invocation.accepted = accepted?(gate, object, now) if gate.remembers?
+          invocation.accepted = accepted?(gate, object, changed.former, now) if gate.remembers?
           gate.check(invocation, change).tap { gate.remembers = true if invocation.wants_accepted? }
         end
         @accepting << {gate, object} if fine && gate.remembers?
       end
 
-      # Whether a gate has accepted an object as it was before the current attempt.
-      private def accepted?(gate : Objects::Gate, object : Shard::Path, now : Time) : Bool
+      # Whether a gate has accepted an object as it was before the current attempt, when it had the version `former`.
+      private def accepted?(gate : Objects::Gate, object : Shard::Path, former : UInt64?, now : Time) : Bool
         # Something in it may be over. That changes no version.
-        return false if @shard.sweep_due?(now)
-        version = @accepted[{gate, object}]?
-        !version.nil? && version == @shard.as_before { @shard.version_within(object, now) }
+        return false if former.nil? || @shard.sweep_due?(now)
+        if @shard.hides_something?(now)
+          @accepted.clear
+          return false
+        end
+        @accepted[{gate, object}]? == former
       end
 
       # What gates have accepted is final now.
@@ -429,31 +474,42 @@ module Tremula
       end
 
       # The objects of a gate that the current attempt has changed, and where.
-      private def changed_objects(gate : Objects::Gate, places : Array(Place), now : Time, effort : Effort) : Hash(Shard::Path, Array(String))
-        result = Hash(Shard::Path, Array(String)).new
+      #
+      # Going back to what was there before takes as long as all that the attempt has done, so that happens
+      # only once.
+      private def changed_objects(gate : Objects::Gate, places : Array(Place), now : Time, effort : Effort) : Hash(Shard::Path, Changed)
+        result = Hash(Shard::Path, Changed).new
         pattern = gate.pattern
         before = @shard.version_before
+        # Those that aren't there now, and what is above objects, with those that are.
+        absent = Array({Shard::Path, String}).new
+        above = Hash(Shard::Path, { {Bool, Time?}, Array({Shard::Path, UInt64}) }).new
         places.each do |place|
           # Reading a node restarts its idle expiry, too.
           next if !place.writes || place.op == "touch"
           if pattern.matches?(place.segments)
-            object = place.segments[0, pattern.size]
-            next unless changed?(object, now)
-            (result[object] ||= Array(String).new) << within(place.segments, pattern.size)
+            effort.spend(LOOK)
+            object, path = place.segments[0, pattern.size], within(place.segments, pattern.size)
+            if version = @shard.version_within(object, now)
+              Changed.add(result, object, path) if version > before
+            else
+              absent << {object, path}
+            end
           elsif place.segments.size < pattern.size && pattern.related?(place.segments)
-            expiry = @shard.expiry_within(place.segments, now)
-            all = expiry != @shard.as_before { @shard.expiry_within(place.segments, now) }
-            there = Set(Shard::Path).new
-            each_object(gate, place.segments, now, effort) do |found, changed|
-              there << found
-              (result[found] ||= Array(String).new) << "" if all || changed > before
-            end
-            @shard.as_before do
-              each_object(gate, place.segments, now, effort) do |found, _|
-                (result[found] ||= Array(String).new) << "" unless there.includes?(found)
-              end
-            end
+            above[place.segments] ||= {@shard.expiry_within(place.segments, now), objects_of(gate, place.segments, now, effort)}
           end
+        end
+        return result if absent.empty? && above.empty? && (result.empty? || !gate.remembers?)
+        effort.go_back(@shard)
+        @shard.as_before do
+          absent.each { |object, path| Changed.add(result, object, path) if @shard.version_within(object, now) }
+          above.each do |segments, (expiry, found)|
+            all = expiry != @shard.expiry_within(segments, now)
+            there = found.to_set(&.[0])
+            found.each { |object, version| Changed.add(result, object, "") if all || version > before }
+            objects_of(gate, segments, now, effort).each { |object, _| Changed.add(result, object, "") unless there.includes?(object) }
+          end
+          result.each { |object, changed| changed.former = @shard.version_within(object, now) } if gate.remembers?
         end
         result
       end
@@ -541,23 +597,102 @@ module Tremula
         end
       end
 
+      # Raises if that can't be found out.
       private def visible?(path : String, op : String, caller : Wire::Request::Caller, now : Time, effort : Effort) : Bool
         # The application itself was noted once for all that is found.
         return true unless caller.user? || caller.unknown?
         authorize(@gates, [Place.new(segments_of(path), op, false)], caller, Math.max(now, @shard.clock), effort)
         true
-      rescue ex : LimitError
-        raise ex
-      rescue ClientError
+      rescue ex : ClientError
+        raise ex unless ex.code == "DENIED"
         false
       end
 
-      # Whether somebody who follows changes may know about one at `path`, given what is there now.
-      def visible?(path : String, op : String, caller : Wire::Request::Caller, now : Time) : Bool
-        return true unless @watchful
-        synchronize { visible?(path, op, caller, now, Effort.new) }
-      rescue LimitError
-        false
+      # --- Those who follow changes ---
+      #
+      # They hear of a change some time after it was made. What they get is decided by what is there then, so it
+      # must not be more than what they could read at the same moment.
+
+      # The part of an event at `path` that a user who watches `watched` may see, or nil.
+      def visible_change(watched : String, path : String, event : Hash(String, Value), caller : Wire::Request::Caller, now : Time) : Hash(String, Value)?
+        decide_event(caller) do
+          effort = Effort.new
+          if visible?(path, "watch", caller, now, effort)
+            next event unless event.has_key?("value")
+            now = Math.max(now, @shard.clock)
+            there = @shard.inspect_within(segments_of(path), now) { |node| node && there?(node, event["value"], event["op"]?, now) }
+            there ? event : event.reject("value")
+          elsif watched.starts_with?("#{path}.") && visible?(watched, "watch", caller, now, effort)
+            # It has replaced what they watch, along with other things.
+            event.reject("value")
+          end
+        end
+      end
+
+      # Whether a user who follows a stream may see an entry. If not, `Ended` tells why.
+      def visible_entry?(path : String, id : Data::StreamId, payload : Value, caller : Wire::Request::Caller, now : Time) : Nil
+        decide_event(caller) do
+          authorize(@gates, [Place.new(segments_of(path), "stream.follow", false)], caller, Math.max(now, @shard.clock), Effort.new)
+          stream = @shard.inspect_within(segments_of(path), Math.max(now, @shard.clock)) { |node| node.try(&.value.as?(Data::StreamData)) }
+          raise Ended.new("del") unless stream
+          entry = stream.range(id, id, 1).first?
+          # It is gone, so there would be a gap.
+          raise Ended.new("lagged") unless entry && entry.payload == payload
+        end
+      end
+
+      # Raises unless somebody may follow a stream, and returns what is there already.
+      def follow_stream(path : String, after : Data::StreamId?, caller : Wire::Request::Caller, now : Time) : Array(Data::StreamEntry)
+        synchronize do
+          admit_follower(path, "stream.follow", caller, now)
+          after ? @dispatcher.engine.stream_after(path, after) : Array(Data::StreamEntry).new
+        end
+      end
+
+      # Somebody can't follow something any more.
+      class Ended < Exception
+        getter reason : String
+
+        def initialize(@reason : String)
+          super("This has ended: #{@reason}")
+        end
+      end
+
+      private def decide_event(caller : Wire::Request::Caller, & : -> T) : T forall T
+        synchronize do
+          # Another node knows more than this one by now.
+          raise Ended.new("moved") unless @role.primary?
+          raise Ended.new("node_lost") unless writable?
+          # The node that this is for didn't have to say who follows when it began. Now it has to.
+          raise Ended.new("node_lost") if caller.unknown?
+          yield
+        end
+      rescue ex : ClientError
+        raise Ended.new(ex.code == "DENIED" ? "refused" : "failed")
+      end
+
+      # Whether a node still has what an event says about it.
+      private def there?(node : Tremula::Node, value : Value, op : Value, now : Time) : Bool
+        case content = node.value
+        when Data::StreamData
+          id = value.as?(Hash(String, Value)).try(&.["id"]?).as?(String)
+          return content.range(Data::StreamId.parse(id), Data::StreamId.parse(id), 1).first?.try(&.to_value) == value if op == "stream.add" && id
+        when Data::TimeSeriesData
+          ms = value.as?(Array(Value)).try(&.first?).as?(Int64)
+          return content.range(ms, ms).any? { |sample| sample.to_value == value } if op == "ts.add" && ms
+        when MapData
+          return merged?(node, value, now) if op == "merge"
+        end
+        node.to_value(now) == value
+      end
+
+      private def merged?(node : Tremula::Node?, value : Value, now : Time) : Bool
+        node = nil if node.try(&.expired?(now))
+        # A merge leaves that alone, so it says nothing about what is there.
+        return true if value.nil?
+        return false unless node
+        return node.to_value(now) == value unless value.is_a?(Hash(String, Value)) && (children = node.map?)
+        value.all? { |key, item| merged?(children[key]?, item, now) }
       end
 
       # Raises unless somebody may start to follow changes at `path`. Above objects, that depends on each

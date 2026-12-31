@@ -35,6 +35,16 @@ module Tremula
 
     # --- Within a transaction ---
 
+    # Raises if `put_within` would, whatever the value is.
+    def check_within(segments : Path, now : Time) : Nil
+      node = @root
+      segments.each do |segment|
+        raise wrong_type(node, "a map") unless node.map?
+        node = stored_child(node, segment) || return
+        return if node.expired?(now)
+      end
+    end
+
     # Creates or replaces something, and the maps that lead there.
     def put_within(segments : Path, value : Value, expires_at : Time?, now : Time) : Nil
       undo = @undo.not_nil!
@@ -127,11 +137,13 @@ module Tremula
     end
 
     # Yields the paths of what is there at a pattern, whose keys are nil if they can be any, and the
-    # version of each. Only looks at what `within` leads to, as far as that consists of keys.
-    def each_object(keys : Array(String?), within : Path, now : Time, & : Path, UInt64 ->) : Nil
+    # version of each. Only looks at what `within` leads to, as far as that consists of keys. Returns how many nodes
+    # it has looked at. If that is more than `max`, it has given up.
+    def each_object(keys : Array(String?), within : Path, now : Time, max : Int64 = Int64::MAX, & : Path, UInt64 ->) : Int64
       # What comes after that can be at any depth.
       depth = within.index(&.is_a?(Pathological::RecursiveSegment)) || within.size
       stack = [{@root, Path.new}]
+      looks = 0_i64
       while entry = stack.pop?
         node, path = entry
         if path.size == keys.size
@@ -144,9 +156,12 @@ module Tremula
           child = map[wanted]?
           stack << {child, path + [Pathological::KeySegment.new(wanted).as(Pathological::PathSegment)]} if child && !child.expired?(now)
         else
+          looks += map.size
+          return looks if looks > max
           map.each { |key, item| stack << {item, path + [Pathological::KeySegment.new(key).as(Pathological::PathSegment)]} unless item.expired?(now) }
         end
       end
+      looks
     end
 
     # The version of something, or nil if it isn't there.
@@ -203,6 +218,15 @@ module Tremula
     private def heap_for(segments : Path) : ExpiryHeap
       guard = @guard || return @heap
       guard.object_size(segments) ? @guarded : @heap
+    end
+
+    # Whether something in a list may have expired by `now`. Nothing removes that, because it would renumber the
+    # rest, and there is no reminder that could be relied on, because it moves. Once all of it is over, this returns true
+    # only one more time.
+    def hides_something?(now : Time) : Bool
+      return false unless (hides = @hides) && hides[0] <= now
+      @hides = nil if hides[1] < now
+      true
     end
 
     # Whether a sweep might remove something, which can't be seen from versions.

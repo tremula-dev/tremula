@@ -45,6 +45,7 @@ module Tremula
           Wire::Codec.write_head(io, Wire::Codec::MAJOR_MAP, count.to_u64)
           content.each do |key, child|
             next if child.expired?(now)
+            work.try(&.pay(key.bytesize // Objects::Work::BYTES))
             Wire::Codec.write_text(io, key)
             encode_value_of(child, now, io, work)
           end

@@ -433,7 +433,8 @@ Every event has `kind`, `event`, and `path`:
 | `del`, `flush`, `expired` | What was being followed was deleted, or expired |
 | `moved` | Another node has become the primary for the path |
 | `lagged` | The client read too slowly and events were dropped. Everything before this event was delivered |
-| `failed` | The query of a `live_query` could not be run again after a change, so its last result may be outdated |
+| `failed` | The query of a `live_query` could not be run again after a change, so its last result may be outdated. Or it couldn't be found out whether the user that the request is for may see a change |
+| `refused` | That user may not follow this any more |
 | `node_lost` | The connection to the cluster node that owns the path was lost |
 
 After `lagged`, `moved`, or `node_lost`, a client can resume a stream without a gap by following it again

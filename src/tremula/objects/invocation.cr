@@ -65,12 +65,6 @@ module Tremula
       # Something to put values into on their way to the guest, which can be used again and again.
       setter buffer : IO::Memory = IO::Memory.new(0)
 
-      # For paths that came from the guest.
-      def path(path : String) : String
-        pay(path.bytesize * Work::PATH)
-        path
-      end
-
       def path_within(text : Bytes) : DottedPath?
         pay(text.size * Work::PATH)
         Objects.path_within(text)
@@ -94,7 +88,13 @@ module Tremula
           names = result.payload
           pay(Work::NODE * children.size)
           count = 0
-          children.each { |_, child| count += 1 unless child.expired?(@now) }
+          bytes = 0_i64
+          children.each do |key, child|
+            next if child.expired?(@now)
+            count += 1
+            bytes += key.bytesize
+          end
+          pay(bytes // Work::BYTES)
           names.allocate(count)
           i = 0
           children.each do |key, child|
@@ -137,7 +137,10 @@ module Tremula
           detail = list[i]
           names = detail[0]
           names.allocate(keys.size)
-          keys.each_with_index { |key, j| names[j].write(key) }
+          keys.each_with_index do |key, j|
+            pay(key.bytesize // Work::BYTES)
+            names[j].write(key)
+          end
           detail[1].write(node.type_name)
           detail[2].write(node.expires_at.try { |time| milliseconds_until(time) } || -1_i64)
         end
@@ -167,11 +170,13 @@ module Tremula
         keys.pop
       end
 
-      def set(path : String, value : Value, ttl_ms : Int64?, result : Result) : Nil
-        check_writable
-        raise ClientError.new("BADREQUEST", "null can't be stored") if value.nil?
+      # Yields for the value, which can be large, so that this comes last.
+      def set(path : String, ttl_ms : Int64?, result : Result, & : -> Value) : Nil
         expires_at = expiry(ttl_ms)
         segments = resolve(path)
+        @shard.check_within(segments, @now)
+        value = yield
+        raise ClientError.new("BADREQUEST", "null can't be stored") if value.nil?
         pay(Work::CHANGE + Work.of(value))
         @shard.put_within(segments, value, expires_at, @now)
         note(Change.new(:put, path, value, expires_at))
@@ -179,7 +184,6 @@ module Tremula
       end
 
       def add(path : String, delta : Int64, result : Result) : Nil
-        check_writable
         pay(Work::CHANGE)
         segments = resolve(path)
         old = @shard.inspect_within(segments, @now) do |node|
@@ -194,7 +198,6 @@ module Tremula
       end
 
       def delete(path : String, result : Result) : Nil
-        check_writable
         pay(Work::CHANGE)
         there = @shard.remove_within(resolve(path), @now)
         note(Change.new(:remove, path)) if there
@@ -202,7 +205,6 @@ module Tremula
       end
 
       def expire(path : String, ttl_ms : Int64?, result : Result) : Nil
-        check_writable
         pay(Work::CHANGE)
         expires_at = expiry(ttl_ms)
         there = @shard.expire_within(resolve(path), expires_at, @now)
@@ -223,7 +225,8 @@ module Tremula
         Random::Secure.hex(16)
       end
 
-      private def check_writable : Nil
+      # Has to be called before anything of what the guest wants to change is looked at.
+      def check_writable : Nil
         raise ClientError.new("READ-ONLY", "Gates can't change anything") unless @access.change?
       end
 

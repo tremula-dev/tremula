@@ -60,7 +60,7 @@ module Tremula
         arguments = request.value.as?(Hash(String, Value)) || Hash(String, Value).new
         if gated_object?(segments)
           time = Math.max(now, @shard.clock)
-          allowed = authorize(@gates, [Place.new(path, "call", true)], request.caller, time, Effort.new)
+          allowed = authorize_call(segments, path, request.caller, time)
         end
         result = record_call(segments, object, now, id, announce, route.owner_key, caller: request.caller, allowed: allowed) do |invocation|
           object_class.call(invocation, method, arguments)
@@ -131,6 +131,8 @@ module Tremula
 
       private def expire_at(path : String, op : String, now : Time) : Nil
         segments = @dispatcher.engine.parse_path(path)
+        # The last part is the name of the method, which can change anything in its object.
+        segments = segments[0...-1] if op == "call"
         @overdue.keys.each do |object|
           base = @dispatcher.engine.parse_path(object)
           # Removing the object, or everything above it, needs no class.
