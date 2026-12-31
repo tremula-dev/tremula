@@ -382,7 +382,7 @@ module Tremula
     # Notes who has made the request. Other nodes say on whose behalf they send it, which nobody else can.
     private def identify(request : Wire::Request, frame : Wire::Frame, connection : ClientConnection) : Wire::Request
       token = connection.auth_token
-      return request.by(Wire::Request::Caller.new(token.name)) if token && !token.peer?
+      return request.by(Wire::Request::Caller.new(token.name, token.admin? ? Wire::Request::Caller::Kind::Admin : Wire::Request::Caller::Kind::Client)) if token && !token.peer?
       opts = request.opts
       stated = opts.try(&.[Wire::Request::Caller::OPTION]?) if token && frame.flags.forwarded?
       return request if opts.nil? || stated.nil?

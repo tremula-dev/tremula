@@ -22,6 +22,10 @@ class SlotCopy
   def self.options(pairs : Nil) : Nil
   end
 
+  def self.caller(name : String?, admin : Bool) : Request::Caller
+    Request::Caller.new(name, admin ? Request::Caller::Kind::Admin : Request::Caller::Kind::Client)
+  end
+
   getter slot : Tremula::Cluster::Slot
   getter engine : Tremula::Engine
   getter broker = Tremula::SubscriptionBroker.new
@@ -47,8 +51,8 @@ class SlotCopy
     self
   end
 
-  def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil) : Tremula::Commands::Response
-    send(Request.new(op, path, value, SlotCopy.options(opts)).by(Request::Caller.new(by)), id)
+  def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, admin = false) : Tremula::Commands::Response
+    send(Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, admin)), id)
   end
 
   def send(request : Request, id : WriteId? = nil) : Tremula::Commands::Response
@@ -60,8 +64,8 @@ class SlotCopy
     try(op, path, value, opts, by: by).as?(Tremula::ClientError).try(&.code)
   end
 
-  def read(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil) : Tremula::Commands::Response
-    request = Request.new(op, path, value, SlotCopy.options(opts)).by(Request::Caller.new(by))
+  def read(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, by : String? = nil, admin = false) : Tremula::Commands::Response
+    request = Request.new(op, path, value, SlotCopy.options(opts)).by(SlotCopy.caller(by, admin))
     @slot.read(request, @now, Tremula::Cluster::Consistency::Outdated, 0_i64).response
   end
 
