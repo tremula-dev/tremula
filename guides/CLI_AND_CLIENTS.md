@@ -74,8 +74,7 @@ All nodes of a cluster need the same ones. See [Objects with Behaviour](OBJECTS.
 | `--object-class=PATTERN=FILE` | `object_classes` | `[]` | list of text | Component with methods, validation, or access rules for the objects that match, e.g. `sales.*=flash_sale.wasm`. Can be followed by `,settings=FILE` (content of any format for the component), `,mode=report`, and `,name=NAME`. Repeatable. Needs `--store`. |
 | `--methods-only=PATTERN` | `methods_only` | `[]` | list of text | Objects that only `call` can change. Repeatable. Needs `--store`. |
 | `--drop-gate=PATTERN=NAME` | `dropped_gates` | `[]` | list of text | A gate that is no longer configured and that slots shouldn't ask for any more. Repeatable. |
-| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call, or one decision of a gate, may take. |
-| `--object-time=MS` | `object_time_ms` | `50` | int | Milliseconds that it may take. |
+| `--object-instructions=N` | `object_instructions` | `10000000` | int | Instructions that a call, or one decision of a gate, may take. What it has Tremula do counts, too. |
 | `--object-isolation` | `object_isolation` | `false` | bool | A fresh memory for each call, which takes about 1 ms more. |
 
 ### Security and TLS
@@ -185,7 +184,7 @@ tremula restore --from=URI --store=URI [--name=NAME | --at=TIME] [--slots=N] [--
 | `--default-depth=N` | Change default ownership-root depth on restore. |
 | `--shard-depth=PREFIX=N` | Repeatable rule replacing all previous shard-depth rules on restore. |
 | `--newest-format` | Use the newest storage format, which older versions can't read (default: that of the backup). |
-| `--object-class`, `--methods-only`, `--drop-gate`, `--object-instructions`, `--object-time` | As for the server: the gates of the new cluster, which are [asked about everything](GATES.md#restoring) after it has been restored. |
+| `--object-class`, `--methods-only`, `--drop-gate`, `--object-instructions` | As for the server: the gates of the new cluster, which are [asked about everything](GATES.md#restoring) after it has been restored. |
 | `--config=FILE` | Take these five from the configuration file of the server. |
 | `--examples=N` | How many objects with problems are shown (default `20`). |
 | `--strict` | Exit with status `3` if gates object to anything. It is restored nevertheless. |

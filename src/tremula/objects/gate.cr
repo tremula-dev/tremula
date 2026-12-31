@@ -64,9 +64,9 @@ module Tremula
       abstract def check(invocation : Invocation, change : ChangeOf) : Refusal?
       abstract def authorize(invocation : Invocation, access : AccessTo) : Refusal?
 
-      # How long one decision may take.
-      def time : Time::Span
-        Limits.new.time
+      # What it costs to ask, besides what the gate itself does. See `Work`.
+      def overhead : Int64
+        500_i64
       end
 
       def key : {String, String}
@@ -128,8 +128,8 @@ module Tremula
         @object_class.authorizes?
       end
 
-      def time : Time::Span
-        @object_class.limits.time
+      def overhead : Int64
+        @object_class.limits.isolated ? ObjectClass::NEW_INSTANCE : super
       end
 
       def plugin : Plugin

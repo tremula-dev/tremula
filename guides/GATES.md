@@ -118,8 +118,9 @@ What a gate can't see:
 - other objects
 
 Gates can't change anything, and have no files, no network, and no state of their own. The limits are those of
-[methods](OBJECTS.md#what-is-guaranteed). All gates for one request together get one second and 10,000 objects. Otherwise, it
-fails with `GATELIMIT`, and has to be split up.
+[methods](OBJECTS.md#what-is-guaranteed): what a gate does counts, not how long it takes, so its answer doesn't depend on how busy a machine is. All gates for one
+request together get 500 million instructions, about half a second, and 10,000 objects. Otherwise, it fails with `GATELIMIT`, and has to be split up. The gate of the example
+uses about 14,000 for an order with 2 lines, 360,000 for one with 100, and 5,000 for its note, however long it is.
 
 ### Long objects
 

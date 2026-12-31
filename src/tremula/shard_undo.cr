@@ -33,6 +33,11 @@ module Tremula
         # Exchanges what was there before the change with what came of it.
         abstract def toggle : Nil
 
+        # How many things that is.
+        def weight : Int32
+          1
+        end
+
         # Frees the state that isn't in use.
         def release(slab : SlabAllocator) : Nil
         end
@@ -92,6 +97,10 @@ module Tremula
         def initialize(@set : SetData, @members : Array(Value), @there : Bool)
         end
 
+        def weight : Int32
+          @members.size
+        end
+
         def toggle : Nil
           @members.each { |member| @there ? @set.delete(member) : @set.add(member) }
           @there = !@there
@@ -104,6 +113,11 @@ module Tremula
       class ScoresStep < Step
         def initialize(@set : Data::SortedSetData, @changes : Array(Score))
           @after = true
+        end
+
+        def weight : Int32
+          # They have to be put in order.
+          @changes.size * 4
         end
 
         def toggle : Nil
@@ -125,6 +139,10 @@ module Tremula
           @after = true
         end
 
+        def weight : Int32
+          1 + @change.removed.size
+        end
+
         def toggle : Nil
           @after ? @stream.take_back(@change) : @stream.repeat(@change)
           @after = !@after
@@ -143,6 +161,10 @@ module Tremula
       class SeriesStep < Step
         def initialize(@series : Data::TimeSeriesData, @change : Data::TimeSeriesData::Change)
           @after = true
+        end
+
+        def weight : Int32
+          1 + @change.removed.size
         end
 
         def toggle : Nil
@@ -260,6 +282,12 @@ module Tremula
       ensure
         undo.forward unless rewound
       end
+    end
+
+    # How many things `as_before` has to exchange, and once more to go forward.
+    def undo_weight : Int32
+      undo = @undo.not_nil!
+      undo.states.size + undo.steps.sum(&.weight)
     end
 
     # Runs the block with the data as the current `attempt` has left it, within `as_before`.

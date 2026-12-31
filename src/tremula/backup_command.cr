@@ -86,7 +86,6 @@ module Tremula
         parser.on("--methods-only=PATTERN", "Objects that only their methods can change (repeatable)") { |v| changes << ->(target : Config) { target.methods_only << v; nil } }
         parser.on("--drop-gate=GATE", "Leave out a gate that the backup has, given as PATTERN=NAME (repeatable)") { |v| changes << ->(target : Config) { target.dropped_gates << v; nil } }
         parser.on("--object-instructions=N", "Instructions that a call of an object may take") { |v| changes << ->(target : Config) { target.object_instructions = v.to_i64; nil } }
-        parser.on("--object-time=MS", "Milliseconds that it may take") { |v| changes << ->(target : Config) { target.object_time_ms = v.to_i64; nil } }
         parser.on("--examples=N", "How many objects with problems are shown (default: 20)") { |v| examples = v.to_i }
         parser.on("--strict", "Exit with status #{PROBLEMS} if gates object to anything. It is restored nevertheless") { strict = true }
       end

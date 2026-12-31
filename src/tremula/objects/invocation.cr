@@ -1,11 +1,14 @@
 require "random/secure"
 require "awsm-component-runtime"
 require "./change"
+require "./work"
 
 module Tremula
   module Objects
     # A call of a class that is running, as its host functions see it. The slot is locked.
     class Invocation
+      include Work
+
       # Where the result of a host function goes, a `result` whose first case is what they say it is.
       alias Result = Awsm::Component::DirectValue
 
@@ -19,9 +22,8 @@ module Tremula
 
       # Gates have none.
       getter changes : Array(Change) { Array(Change).new }
-      # After so many calls of host functions, it is time to look at the clock.
-      CLOCK_INTERVAL = 8
-      @steps = 0
+      # What it costs to look at what was before.
+      @going_back : Int32?
 
       getter now : Time
       # The name of the token of whoever asked for it.
@@ -42,13 +44,14 @@ module Tremula
       # Whether it has asked for that.
       getter? wants_accepted = false
 
-      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @deadline : Time::Instant, @caller : String? = nil, @access : Access = Access::Change)
+      def initialize(@shard : Shard, @object : Shard::Path, @now : Time, @caller : String? = nil, @access : Access = Access::Change, @allowance : Int64 = Int64::MAX)
         @bytes = 0
       end
 
       # Runs the block with the data as it was before the change that has to be judged.
       def before(& : -> Nil) : Nil
         raise ClientError.new("BADREQUEST", "Only check-change has something from before") unless @access.compare?
+        pay(@going_back ||= Work::UNDO * 2 * @shard.undo_weight)
         @shard.as_before { yield }
       end
 
@@ -60,16 +63,21 @@ module Tremula
       # Something to put values into on their way to the guest, which can be used again and again.
       setter buffer : IO::Memory = IO::Memory.new(0)
 
-      def check_time : Nil
-        # Looking at the clock takes as long as looking something up.
-        return unless (@steps &+= 1) % CLOCK_INTERVAL == 0
-        raise LimitError.new("the call takes too long") if Time.instant > @deadline
+      # For paths that came from the guest.
+      def path(path : String) : String
+        pay(path.bytesize * Work::PATH)
+        path
+      end
+
+      def path_within(text : Bytes) : DottedPath?
+        pay(text.size * Work::PATH)
+        Objects.path_within(text)
       end
 
       def get(path : DottedPath?, result : Result) : Nil
         @shard.inspect_within(@object, path, @now) do |node|
           result.write_case(0)
-          node ? Values.write(result.payload, node, @now, @buffer) : Values.write(result.payload, nil)
+          node ? Values.write(result.payload, node, @now, @buffer, self) : Values.write(result.payload, nil)
         end
       end
 
@@ -82,6 +90,7 @@ module Tremula
           result.write_case(0)
           next unless children = node.try(&.map?)
           names = result.payload
+          pay(Work::NODE * children.size)
           count = 0
           children.each { |_, child| count += 1 unless child.expired?(@now) }
           names.allocate(count)
@@ -99,7 +108,10 @@ module Tremula
       end
 
       def size(path : DottedPath?, result : Result) : Nil
-        @shard.inspect_within(@object, path, @now) { |node| result.write_case(0, node ? node.size(@now).to_u64 : 0_u64) }
+        @shard.inspect_within(@object, path, @now) do |node|
+          node.try(&.map?).try { |children| pay(Work::LOOK * children.size) }
+          result.write_case(0, node ? node.size(@now).to_u64 : 0_u64)
+        end
       end
 
       def ttl(path : DottedPath?, result : Result) : Nil
@@ -117,6 +129,7 @@ module Tremula
         @shard.inspect_within(@object, path, @now) { |node| find_details(node, Array(String).new, found) if node }
         result.write_case(0)
         list = result.payload
+        pay(Work::DETAIL * found.size)
         list.allocate(found.size)
         found.each_with_index do |(keys, node), i|
           detail = list[i]
@@ -131,9 +144,11 @@ module Tremula
       private def find_details(node : Node, keys : Array(String), found : Array({Array(String), Node})) : Nil
         case content = node.value
         when MapData
+          pay(Work::NODE * content.size)
           found << {keys.dup, node} if node.expires_at
           content.each { |key, child| find_details_in(child, key, keys, found) }
         when ListData
+          pay(Work::NODE * content.size)
           found << {keys.dup, node} if node.expires_at
           content.each_with_index { |child, i| find_details_in(child, i.to_s, keys, found) }
         when SlabHandle, String, Bytes, Int64, Float64, Bool
@@ -155,6 +170,7 @@ module Tremula
         raise ClientError.new("BADREQUEST", "null can't be stored") if value.nil?
         expires_at = expiry(ttl_ms)
         segments = resolve(path)
+        pay(Work::CHANGE + Work.of(value))
         @shard.put_within(segments, value, expires_at, @now)
         note(Change.new(:put, path, value, expires_at))
         result.write_case(0)
@@ -162,6 +178,7 @@ module Tremula
 
       def add(path : String, delta : Int64, result : Result) : Nil
         check_writable
+        pay(Work::CHANGE)
         segments = resolve(path)
         old = @shard.inspect_within(segments, @now) do |node|
           next 0_i64 unless node
@@ -176,6 +193,7 @@ module Tremula
 
       def delete(path : String, result : Result) : Nil
         check_writable
+        pay(Work::CHANGE)
         there = @shard.remove_within(resolve(path), @now)
         note(Change.new(:remove, path)) if there
         result.write_case(0, there)
@@ -183,6 +201,7 @@ module Tremula
 
       def expire(path : String, ttl_ms : Int64?, result : Result) : Nil
         check_writable
+        pay(Work::CHANGE)
         expires_at = expiry(ttl_ms)
         there = @shard.expire_within(resolve(path), expires_at, @now)
         note(Change.new(:expire, path, nil, expires_at)) if there
@@ -190,6 +209,7 @@ module Tremula
       end
 
       def random_id : String
+        pay(Work::RANDOM)
         Random::Secure.hex(16)
       end
 

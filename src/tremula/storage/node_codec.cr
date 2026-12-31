@@ -1,4 +1,5 @@
 require "../node"
+require "../objects/work"
 require "tremula/wire/codec"
 
 module Tremula
@@ -33,23 +34,30 @@ module Tremula
       end
 
       # Writes what `Wire::Codec.encode_value(node.to_value(now), io)` would, without copying it first.
-      def self.encode_value_of(node : Node, now : Time, io : IO) : Nil
+      # Before it does much, it tells `work` how much that is.
+      def self.encode_value_of(node : Node, now : Time, io : IO, work : Objects::Work? = nil) : Nil
         return Wire::Codec.encode_value(nil, io) if node.expired?(now)
         case content = node.value
         when MapData
+          work.try(&.pay_for(node))
           count = 0
           content.each { |_, child| count += 1 unless child.expired?(now) }
           Wire::Codec.write_head(io, Wire::Codec::MAJOR_MAP, count.to_u64)
           content.each do |key, child|
             next if child.expired?(now)
             Wire::Codec.write_text(io, key)
-            encode_value_of(child, now, io)
+            encode_value_of(child, now, io, work)
           end
         when ListData
+          work.try(&.pay_for(node))
           Wire::Codec.write_head(io, Wire::Codec::MAJOR_ARRAY, content.size.to_u64)
-          content.each { |child| encode_value_of(child, now, io) }
-        when SlabHandle then Wire::Codec.encode_slab_handle(content, io)
-        else                 Wire::Codec.encode_value(node.to_value(now), io)
+          content.each { |child| encode_value_of(child, now, io, work) }
+        when SlabHandle
+          work.try(&.pay(content.len // Objects::Work::BYTES))
+          Wire::Codec.encode_slab_handle(content, io)
+        else
+          work.try(&.pay_for(node))
+          Wire::Codec.encode_value(node.to_value(now), io)
         end
       end
 

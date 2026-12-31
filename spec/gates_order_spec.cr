@@ -9,7 +9,7 @@ private PAID  = "paid: this can't change once the order is paid"
 private STEP  = "step: an order goes from new to paid to sent"
 
 private def rules(report = false) : Objects::Classes
-  limits = Objects::Limits.new(time: 200.milliseconds)
+  limits = Objects::Limits.new
   Objects::Classes.new.tap(&.add(Objects::ObjectClass.new(Objects::Pattern.new("orders.*"), ORDER, limits, "order"), report))
 end
 
@@ -272,7 +272,7 @@ describe "The gate for orders" do
   end
 
   it "doesn't read all lines when one changes" do
-    limits = Objects::Limits.new(instructions: 500_000_u64, time: 1.second)
+    limits = Objects::Limits.new(instructions: 500_000_u64)
     classes = Objects::Classes.new.tap(&.add(Objects::ObjectClass.new(Objects::Pattern.new("orders.*"), ORDER, limits, "order")))
     copy = SlotCopy.new(classes).lead
     copy.write("set", "orders.1", value_of(good))
@@ -281,8 +281,8 @@ describe "The gate for orders" do
       value_of(lines.map { |operation| value_of(operation) } + [value_of(["incr", "orders.1.total", count * 10])])
     end
     # Until it is too long to be read within these limits.
-    11.times { |i| copy.write("batch", nil, more.call(i * 40, 40)) }
-    copy.write("batch", nil, more.call(440, 58))
+    24.times { |i| copy.write("batch", nil, more.call(i * 20, 20)) }
+    copy.write("batch", nil, more.call(480, 18))
     copy.write("set", "orders.1.note", "long")
     # It has to be possible to read all of it, because that may become necessary.
     problem(copy, "batch", nil, more.call(498, 1)).should eq "lines: an order can't have more than 500 lines"

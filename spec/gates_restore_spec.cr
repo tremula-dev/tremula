@@ -9,7 +9,7 @@ private alias Command = Tremula::BackupCommand
 
 private ORDER  = "orders.*=#{__DIR__}/../examples/objects/order/order.wasm"
 private SALE   = "sales.*=#{__DIR__}/../examples/objects/flash-sale/flash_sale.wasm"
-private LIMITS = Objects::Limits.new(time: 1.second)
+private LIMITS = Objects::Limits.new
 
 private def classes(*specs : String) : Objects::Classes
   Objects::Classes.new.tap { |all| specs.each { |spec| all.add(spec, LIMITS) } }
@@ -65,7 +65,7 @@ end
 describe "Restoring a backup with gates" do
   it "always restores everything, and tells what gates would have refused" do
     with_backup do |directory, restore|
-      status, output = restore.call(["--object-class=#{ORDER}", "--object-time=1000"])
+      status, output = restore.call(["--object-class=#{ORDER}"])
       status.should eq 0
       output.should contain "into 16 slots"
       output.lines.count(&.matches?(/^  orders\.o\d+: REFUSED .*total.*\(gate order\)$/)).should eq 5
@@ -82,7 +82,7 @@ describe "Restoring a backup with gates" do
       end
 
       # For scripts, with only a few of them, and into other slots.
-      status, output = restore.call(["--object-class=#{ORDER}", "--object-time=1000", "--strict", "--examples=2", "--slots=7"])
+      status, output = restore.call(["--object-class=#{ORDER}", "--strict", "--examples=2", "--slots=7"])
       status.should eq Command::PROBLEMS
       output.lines.size.should eq 5
       output.lines[-2].should eq "  and 3 more"
@@ -90,7 +90,7 @@ describe "Restoring a backup with gates" do
       with_node(ObjectStorage.open("file://#{directory}/new2")) { |client| client.get("orders.o8.total").should eq 21 }
 
       # It can also only be tried.
-      status, output = restore.call(["--object-class=#{ORDER},mode=report", "--object-time=1000", "--strict"])
+      status, output = restore.call(["--object-class=#{ORDER},mode=report", "--strict"])
       {status, output.lines[-1]}.should eq({Command::PROBLEMS, "gates checked=40 refused=5 failed=0 complete=true"})
     end
   end
@@ -107,7 +107,7 @@ describe "Restoring a backup with gates" do
   it "knows which gates there were" do
     with_backup(classes(ORDER)) do |directory, restore|
       # They are the same, and everything is fine.
-      status, output = restore.call(["--object-class=#{ORDER}", "--object-time=1000", "--strict"])
+      status, output = restore.call(["--object-class=#{ORDER}", "--strict"])
       {status, output.lines[-1]}.should eq({0, "gates checked=40 refused=0 failed=0 complete=true"})
 
       # Nobody has said what they are.
@@ -130,7 +130,7 @@ describe "Restoring a backup with gates" do
 
   it "takes gates from the configuration of the server, and writes nothing if they are no good" do
     with_backup do |directory, restore|
-      File.write("#{directory}/server.yml", "port: 7000\nobject_classes: [\"#{ORDER}\"]\nobject_time_ms: 1000\n")
+      File.write("#{directory}/server.yml", "port: 7000\nobject_classes: [\"#{ORDER}\"]\n")
       restore.call(["--config=#{directory}/server.yml"])[1].lines[-1].should eq "gates checked=40 refused=5 failed=0 complete=true"
       expect_raises(ArgumentError) { restore.call(["--object-class=orders.*=#{directory}/missing.wasm"]) }
       Dir.exists?("#{directory}/new2").should be_false

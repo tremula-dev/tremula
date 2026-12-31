@@ -77,7 +77,7 @@ describe "Objects" do
       "change_and_refuse" => "REFUSED no: on purpose",
       "change_and_trap"   => "FAILED",
       "change_and_spin"   => "FAILED",
-      "change_and_linger" => "takes too long",
+      "change_and_linger" => "limit exceeded",
       "change_and_sleep"  => "can't wait",
       "flood"             => "changes more than",
       "hoard"             => "FAILED",

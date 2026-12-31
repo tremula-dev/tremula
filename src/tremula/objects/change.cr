@@ -77,7 +77,7 @@ module Tremula
     # Nil for the object itself. Refers to the bytes.
     def self.path_within(path : Bytes) : DottedPath?
       return if path.empty?
-      DottedPath.try_parse(path) || raise InvalidPathError.new("#{String.new(path).inspect} isn't a path of simple keys")
+      DottedPath.try_parse(path) || raise InvalidPathError.new("#{String.new(path[0, Math.min(path.size, 200)]).inspect} isn't a path of simple keys")
     end
 
     # Whether a recorded call is about something whose time was over.

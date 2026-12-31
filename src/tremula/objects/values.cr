@@ -2,6 +2,7 @@ require "awsm-component-runtime"
 require "tremula/wire/codec"
 require "../node"
 require "../storage/node_codec"
+require "./work"
 
 module Tremula
   module Objects
@@ -23,19 +24,21 @@ module Tremula
       end
 
       # Writes the content of a node as a `value`. The buffer is for what takes more than a number or text.
-      def write(place : Place, node : Node, now : Time, buffer : IO::Memory) : Nil
+      def write(place : Place, node : Node, now : Time, buffer : IO::Memory, work : Work) : Nil
         case content = node.value
         when Int64, Float64, Bool, Time then write(place, content)
         when SlabHandle
           bytes = content.to_bytes_view
+          work.pay(bytes.size // Work::BYTES)
           text = content.is_string?
           raise ClientError.new("BADREQUEST", "Text must be valid UTF-8") if text && !Unicode.valid?(bytes)
           place.write_case((text ? Case::Text : Case::Bytes).value, bytes)
         when MapData, ListData
           buffer.clear
-          Storage::NodeCodec.encode_value_of(node, now, buffer)
+          Storage::NodeCodec.encode_value_of(node, now, buffer, work)
           place.write_case(Case::Cbor.value, buffer.to_slice)
         else
+          work.pay_for(node)
           write(place, node.to_value(now))
         end
       end
@@ -77,7 +80,7 @@ module Tremula
       end
 
       # Reads a `value`.
-      def read(place : Place) : Value
+      def read(place : Place, work : Work) : Value
         case Case.new(place.case_index)
         in Case::Null      then nil
         in Case::Boolean   then place.payload.read(Bool)
@@ -86,15 +89,18 @@ module Tremula
         in Case::Text      then place.payload.read(String)
         in Case::Bytes     then place.payload.read(::Bytes)
         in Case::Timestamp then time(place.payload.read(Int64))
-        in Case::Cbor      then decode(place.payload.bytes)
+        in Case::Cbor
+          bytes = place.payload.bytes
+          work.pay(Work.of_cbor(bytes))
+          decode(bytes)
         end
       end
 
       # Reads an `answer`.
-      def read_answer(place : Place) : Value
-        return read(place.payload) if place.case_index == 0
+      def read_answer(place : Place, work : Work) : Value
+        return read(place.payload, work) if place.case_index == 0
         result = Hash(String, Value).new
-        place.payload.each { |field| result[field[0].read(String)] = read(field[1]) }
+        place.payload.each { |field| result[field[0].read(String)] = read(field[1], work) }
         result
       end
     end

@@ -73,12 +73,11 @@ module Tremula
       # Runs something of a class and records it. The block returns the answer, or a refusal, which undoes
       # everything.
       private def record_call(segments : Shard::Path, object : String, now : Time, id : WriteId?, announce : Bool, owner_key : String?, expired : String? = nil, caller : Wire::Request::Caller = Wire::Request::Caller::INTERNAL, allowed : Hash(Objects::Gate, Set(Shard::Path))? = nil, & : Objects::Invocation -> Value | Objects::Refusal) : Value | Objects::Refusal
-        deadline = Time.instant + limits_of(segments).time
         version = @shard.version
         result : Value | Objects::Refusal = nil
         changes = Array(Objects::Change).new
         @shard.record(now) do |time|
-          invocation = Objects::Invocation.new(@shard, segments, time, deadline, caller.name)
+          invocation = Objects::Invocation.new(@shard, segments, time, caller.name)
           @shard.transaction do
             gone = expired.try { |path| segments + Objects.relative(path) }
             gone.try { |leaving| @shard.revive_within(leaving) }
@@ -104,10 +103,6 @@ module Tremula
         # Indexes are there with every copy, but only one announces what has changed.
         Objects.announce(@dispatcher.engine, announce ? @dispatcher.broker : nil, object, changes, expired, @shard.clock)
         answer
-      end
-
-      private def limits_of(segments : Shard::Path) : Objects::Limits
-        @classes.find(segments).try(&.limits) || Objects::Limits.new
       end
 
       # --- Expiry ---

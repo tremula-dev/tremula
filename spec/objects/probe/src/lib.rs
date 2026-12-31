@@ -78,6 +78,20 @@ impl object::Guest for Probe {
                 }
                 one(Value::Null)
             }
+            // Does something again and again.
+            "hog" => {
+                let (what, path) = (text(&arguments, "what"), text(&arguments, "path"));
+                let value = arguments.iter().find(|field| field.name == "value").map_or(Value::Null, |field| field.value.clone());
+                loop {
+                    match &what[..] {
+                        "set" => drop(tree::set(&path, &value, None)),
+                        "add" => drop(tree::add(&path, 1)),
+                        "expire" => drop(tree::expire(&path, Some(1000))),
+                        "delete" => drop(tree::delete(&path)),
+                        _ => return refuse("hog"),
+                    }
+                }
+            }
             "hoard" => {
                 let mut all: Vec<Vec<u8>> = Vec::new();
                 loop {
