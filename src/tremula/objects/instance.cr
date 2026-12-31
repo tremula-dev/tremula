@@ -227,7 +227,7 @@ module Tremula
         {% for name in %w[get exists children kind size ttl details] %}
           define_reading(tree, {{ name }}) { |call, path| current.{{ name.id }}(path, call.result) }
         {% end %}
-        define(tree, "set") do |call, path|
+        define(tree, "set", text: 1) do |call, path|
           current.set(path, duration(call[2]), call.result) { Values.read(call[1], current) }
         end
         define(tree, "add") do |call, path|
@@ -253,11 +253,15 @@ module Tremula
       end
 
       # Defines a function whose first parameter is a path. What the guest did wrong becomes the result.
-      private def define(tree : Awsm::Component::Linker::Interface, name : String, &block : Awsm::Component::DirectHostCall, String ->) : Nil
+      # The parameter `text` is a value that isn't read if anything else is wrong. The runtime has checked its text by then.
+      private def define(tree : Awsm::Component::Linker::Interface, name : String, text : Int32? = nil, &block : Awsm::Component::DirectHostCall, String ->) : Nil
         tree.direct_func(name) do |call|
           answering(call) do
             current.check_writable
-            block.call(call, call[0].read_text { |text| paid(text, Work::PATH) })
+            block.call(call, call[0].read_text { |path| paid(path, Work::PATH) })
+          rescue ex : ClientError
+            text.try { |index| Values.pay_for_text(call[index], current) }
+            raise ex
           end
         end
       end

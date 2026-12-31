@@ -103,6 +103,11 @@ module Tremula
         end
       end
 
+      # For text in a `value` that nobody wants to have.
+      def pay_for_text(place : Place, work : Work) : Nil
+        place.payload.read_text { |text| work.pay(text.size) } if Case.new(place.case_index).text?
+      end
+
       # Reads an `answer`.
       def read_answer(place : Place, work : Work) : Value
         return read(place.payload, work) if place.case_index == 0
