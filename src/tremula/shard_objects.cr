@@ -245,6 +245,11 @@ module Tremula
       false
     end
 
+    # Has the sweep look at what `take_due` has yielded, unless something else is there by now.
+    def remind(segments : Path) : Nil
+      synchronize { stored_node(segments).try { |node| schedule(node, segments) if node.queued_at.nil? } }
+    end
+
     # Notes that an ownership root was used, for eviction.
     def accessed(owner_key : String?, now : Time) : Nil
       synchronize { track_access(owner_key, now) }

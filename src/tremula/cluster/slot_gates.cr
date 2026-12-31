@@ -35,16 +35,14 @@ module Tremula
         end
       end
 
-      # The classes that this node has.
+      # What is attached to objects, as far as this node knows. See `Node#classes`.
       getter classes : Objects::Classes = Objects::Classes::NONE
 
-      # All that have to be asked: those of this node, and those that it should have. Never changed in place,
-      # so that it can be read without the lock.
+      # All that have to be asked, even if this node lacks them. Never changed in place, so that it can be read
+      # without the lock.
       getter gates = Array(Objects::Gate).new
       # Whether any of them wants to know about reads.
       @watchful = false
-      # What the cluster knows about plugins.
-      @plugins = Array(Objects::Plugin).new
       @gate_depth = 0
 
       # The version of objects that a gate has accepted, for gates that want to know. Only what this primary
@@ -56,35 +54,16 @@ module Tremula
       # What the current write has to announce. Used again for the next.
       @events = Array(Proc(Nil)).new
 
-      def classes=(@classes : Objects::Classes) : Objects::Classes
-        synchronize { arrange_gates }
-        @classes
-      end
-
-      # Which plugins the cluster has. What this node lacks can't be asked, so it refuses everything that is up
-      # to it.
-      def plugins=(@plugins : Array(Objects::Plugin)) : Array(Objects::Plugin)
-        synchronize { arrange_gates }
-        @plugins
-      end
-
-      private def arrange_gates : Nil
-        # What is missing comes first, because nothing else matters then.
-        gates = missing_gates
-        gates.concat(@classes.gates)
-        @gate_depth = gates.max_of?(&.pattern.size) || 0
-        @gates = gates
-        @accepted.clear
-        @watchful = gates.any?(&.authorizes?)
-      end
-
-      private def missing_gates : Array(Objects::Gate)
-        known = @classes.gates.map(&.key).to_set
-        @plugins.select { |plugin| plugin.required? && !known.includes?(plugin.key) }.map do |plugin|
-          # Every node can do what needs no component.
-          gate = plugin.component ? Objects::MissingGate.new(plugin) : Objects::MethodsGate.new(Objects::Pattern.new(plugin.pattern))
-          gate.as(Objects::Gate)
+      # Takes effect between two writes.
+      def classes=(classes : Objects::Classes) : Objects::Classes
+        synchronize do
+          @classes = classes
+          @gates = gates = classes.gates.dup
+          @gate_depth = gates.max_of?(&.pattern.size) || 0
+          @accepted.clear
+          @watchful = gates.any?(&.authorizes?)
         end
+        classes
       end
 
       # --- What a request is about ---

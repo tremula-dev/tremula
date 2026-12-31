@@ -190,12 +190,8 @@ describe "The format of what is stored" do
         cluster.servers << third
         spawn third.start
         cluster.settle
-        eventually { cluster.manifest.plugins.map(&.name) == methods_only.plugins.map(&.name) }
-        # Also where the node had been started without it.
-        eventually { cluster.alive.all? { |server| cluster.node(server).slots.all?(&.gates.size.==(1)) } }
-        cluster.alive.each do |server|
-          expect_raises(Tremula::ClientError, "methods-only") { cluster.client(server).set("orders.1.x", 2_i64) }
-        end
+        # It isn't the only node, so its options don't matter any more.
+        cluster.manifest.plugins.should be_empty
         cluster.check_copies
       ensure
         cluster.close

@@ -3,6 +3,7 @@ require "../cluster/slot"
 require "../commands/dispatcher"
 require "../engine"
 require "../pubsub"
+require "./plugin_store"
 require "./slot_store"
 
 module Tremula
@@ -14,7 +15,7 @@ module Tremula
     # moment, but not all at the same one.
     #
     # It exists once its index does, which is written last. The data is kept as it is: the last snapshot of
-    # each slot, and the writes after that.
+    # each slot, and the writes after that. With it are the components and settings of all plugins.
     class Backup
       Log = ::Log.for(self)
 
@@ -60,6 +61,10 @@ module Tremula
         "#{PREFIX}#{name}/slots/#{slot.to_s.rjust(6, '0')}"
       end
 
+      private def plugins_of(name : String) : PluginStore
+        PluginStore.new(@target, "#{PREFIX}#{name}/#{PluginStore::PREFIX}")
+      end
+
       # Makes a backup of the cluster in `source`. Fails if anything there is damaged. With `skip_damaged`,
       # it goes on without these slots.
       def create(source : ObjectStorage, name : String = Time.utc.to_s(TIME), skip_damaged : Bool = false) : Info
@@ -94,16 +99,27 @@ module Tremula
         format, manifest = manifest.format, Cluster::Control.latest(source) || manifest
         # Something new may be in what was just stored as something old.
         raise ArgumentError.new("The cluster was upgraded to format #{manifest.format} in the meantime. Start the backup again") unless manifest.format == format
+        copy_plugins(manifest, PluginStore.new(source), plugins_of(name), skip_damaged)
         info = Info.new(name, started, VERSION, portable(manifest), sizes, skipped)
         @target.create(index_name(name), Wire::Codec.encode_value(info.to_value))
         info
+      end
+
+      private def copy_plugins(manifest : Cluster::Manifest, from : PluginStore, to : PluginStore, skip_damaged : Bool) : Nil
+        manifest.blobs.each do |digest|
+          to.put(from.get(digest))
+        rescue ex : DamagedError | PluginStore::MissingError
+          raise DamagedError.new("A plugin can't be copied: #{ex.message}") unless skip_damaged
+          Log.warn { "A plugin is left out: #{ex.message}" }
+        end
       end
 
       # The settings of a cluster without its nodes and its secret.
       private def portable(manifest : Cluster::Manifest) : Cluster::Manifest
         Cluster::Manifest.new(
           Array.new(manifest.slot_count) { Cluster::Assignment.new }, manifest.replication_factor, manifest.default_depth, manifest.lease_ttl_ms,
-          manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format, plugins: manifest.plugins
+          manifest.rules, secret: "", indexes: manifest.indexes, failover_ms: manifest.failover_ms, format: manifest.format, plugins: manifest.plugins,
+          former: manifest.former, sole: manifest.plugins.empty? ? "" : nil
         )
       end
 
@@ -158,6 +174,8 @@ module Tremula
       # Reads all of a backup, and raises if anything is missing or damaged. Returns the number of writes that
       # come after the snapshots.
       def verify(info : Info) : Int64
+        plugins = plugins_of(info.name)
+        info.manifest.blobs.each { |digest| plugins.get(digest) }
         info.slots.keys.sum(0_i64) { |id| read_slot(info.name, id).entries.size.to_i64 }
       end
 
@@ -198,11 +216,11 @@ module Tremula
 
       # Makes a new cluster in `into`, which must be empty, with the data of a backup. The data can be divided
       # into another number of slots, or in another way. It stays in its format, unless `newest_format` is true.
-      # `classes` are attached to the new cluster in addition to what was attached to the former one. Nothing is
-      # checked here (see `check`). Returns the manifest of the cluster.
+      # What was attached to objects still is, but nothing is checked here (see `check`). Returns the manifest of the
+      # cluster.
       def restore(
         info : Info, into : ObjectStorage, slots : Int32? = nil, default_depth : Int32? = nil, rules : Hash(String, Int32)? = nil,
-        newest_format : Bool = false, classes : Objects::Classes = Objects::Classes::NONE,
+        newest_format : Bool = false,
       ) : Cluster::Manifest
         raise ArgumentError.new("#{into.label} isn't empty. Restoring needs a new place") unless into.list("").empty?
         source = info.manifest
@@ -210,8 +228,7 @@ module Tremula
         raise ArgumentError.new("slots must be from 1 to 65536, not #{count}") unless 1 <= count <= 65_536
         # Until someone upgrades the cluster, it is still possible to use an older version.
         into.format = newest_format ? into.formats.end : source.format.clamp(into.formats)
-        plugins = classes.update(source.plugins)
-        into.format = Math.max(into.format, Format::PLUGINS) unless plugins.empty?
+        copy_plugins(source, plugins_of(info.name), PluginStore.new(into), skip_damaged: true)
         router = ShardRouter.new(count, default_depth || source.default_depth, rules || source.rules)
         same_roots = router.default_depth == source.default_depth && router.rules == source.rules
         store = SlotStore.new(into)
@@ -233,7 +250,8 @@ module Tremula
         assignments = Array.new(count) { Cluster::Assignment.new(term: 1_i64) }
         manifest = Cluster::Manifest.new(
           assignments, source.replication_factor, router.default_depth, source.lease_ttl_ms, router.rules, indexes: source.indexes,
-          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: plugins
+          epoch: 1_i64, author: Random::Secure.hex(8), failover_ms: source.failover_ms, format: into.format, plugins: source.plugins,
+          former: source.former, sole: source.sole
         )
         # Before this, there is no cluster.
         raise ArgumentError.new("Someone else has made a cluster in #{into.label}") unless into.create(Cluster::Control.name(1_i64), manifest.encode)
@@ -244,8 +262,8 @@ module Tremula
       record Check, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value)
 
       # Asks all gates that check changes about every object in `store`, which no node may use yet. That is the same as
-      # what `gate.check` does in a running cluster. Gates of the manifest that aren't in `classes` count as failed for
-      # each of their objects. Describes up to `examples` problems.
+      # what `gate.check` does in a running cluster. Gates that `classes` lacks count as failed for each of their objects.
+      # Describes up to `examples` problems.
       def self.check(store : ObjectStorage, manifest : Cluster::Manifest, classes : Objects::Classes, examples : Int32 = 20) : Check
         checked = refused = failed = 0_i64
         problems = Array(Value).new
@@ -258,7 +276,6 @@ module Tremula
             recovered = found[id]? || raise DamagedError.new("Slot #{id} is damaged")
             slot = load(engine, recovered, id)
             slot.classes = classes
-            slot.plugins = manifest.plugins
             after : String? = nil
             loop do
               part = slot.inspect_objects(".", after, CHECK_BATCH, examples - problems.size, now)
@@ -272,6 +289,19 @@ module Tremula
           end
         end
         Check.new(checked, refused, failed, problems)
+      end
+
+      # What is attached to the objects of a cluster. Yields the plugins that can't be used, and why not.
+      def self.load_plugins(store : ObjectStorage, manifest : Cluster::Manifest, & : Objects::Plugin, String ->) : Objects::Classes
+        blobs = PluginStore.new(store)
+        loaded = Hash(String, Objects::Loaded).new
+        manifest.plugins.each do |plugin|
+          component = plugin.component || next
+          loaded[plugin.digest] = Objects::Loaded.new(plugin, blobs.get(component), plugin.settings.try { |hash| blobs.get(hash) })
+        rescue ex : ArgumentError | DamagedError | PluginStore::MissingError
+          yield plugin, ex.message || "it can't be loaded"
+        end
+        Objects::Classes.arrange(manifest.plugins, loaded)
       end
 
       # How many objects are looked for at once.

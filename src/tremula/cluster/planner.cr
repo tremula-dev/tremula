@@ -9,7 +9,7 @@ module Tremula
       record Copy, slot : Int32, node : String
 
       # How many slots and primaries each node has. Nodes that are leaving or suspended are
-      # not candidates for more.
+      # not candidates for more, and neither are those that lack a plugin, unless all do.
       #
       # A slot has one copy too many while a copy moves. All nodes agree on which one goes, and
       # it doesn't count any more. Otherwise, more would be moved than needed until it's gone.
@@ -26,6 +26,8 @@ module Tremula
 
         def initialize(manifest : Manifest, unreachable = Set(String).new)
           @available = manifest.nodes.values.reject { |node| node.leaving || node.suspended || unreachable.includes?(node.id) }.map(&.id).sort!
+          equipped = @available.select { |id| manifest.ready?(id) }
+          @available = equipped unless equipped.empty?
           manifest.slots.each do |slot|
             slot.primary.try do |id|
               @primaries[id] += 1

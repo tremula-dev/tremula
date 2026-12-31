@@ -39,7 +39,7 @@ class SlotCopy
     @engine = Tremula::Engine.new(shard_count: 1, eviction_policy: eviction, max_memory_bytes: eviction.no_eviction? ? 0_i64 : 1_i64 << 30)
     dispatcher = Tremula::Commands::Dispatcher.new(@engine, @broker)
     @slot = Tremula::Cluster::Slot.new(@engine.shards[0], dispatcher, Tremula::Cluster::LogBudget.new, -> { true })
-    @slot.classes = classes
+    @own = classes
     self.plugins = classes.plugins
     @slot.on_lost = ->(writes : Tremula::Cluster::LostWrites) { @lost << writes; nil }
   end
@@ -53,17 +53,26 @@ class SlotCopy
     @slot.replicas(Array(String).new, Array(String).new)
     if from
       @now = from.now
-      # What a node does when it joins a cluster.
-      self.plugins = @slot.classes.update(from.plugins)
+      # The cluster says what is attached, and not this node, unless nothing was until now.
+      self.plugins = from.plugins unless from.plugins.empty?
     end
     self
   end
 
+  # What this node has loaded, whether it is attached or not.
+  getter own : Classes
   getter plugins = Array(Tremula::Objects::Plugin).new
 
   # What the manifest of the cluster has.
   def plugins=(@plugins : Array(Tremula::Objects::Plugin)) : Array(Tremula::Objects::Plugin)
-    @slot.plugins = @plugins
+    @slot.classes = @own.arrange(@plugins)
+    @plugins
+  end
+
+  # Attaches these instead, as if they had been loaded.
+  def attach(@own : Classes) : self
+    self.plugins = @own.plugins
+    self
   end
 
   def try(op : String, path : String? = nil, value : Tremula::Value = nil, opts = nil, id : WriteId? = nil, by : String? = nil, as user = nil) : Tremula::Commands::Response

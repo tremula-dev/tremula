@@ -1,6 +1,7 @@
 require "sync"
 require "log"
 require "../storage/object_storage"
+require "../storage/plugin_store"
 require "./manifest"
 require "./settings"
 require "./background"
@@ -60,7 +61,10 @@ module Tremula
             author: Random::Secure.hex(8),
             failover_ms: settings.failover_timeout.total_milliseconds.to_i64,
             format: storage.format,
+            plugins: settings.classes.plugins,
           )
+          store = Storage::PluginStore.new(storage)
+          settings.classes.each_blob { |bytes| store.put(bytes) }
           return new(storage, first) if storage.create(name(1_i64), first.encode)
         end
       end

@@ -1,4 +1,6 @@
+require "digest/sha256"
 require "tremula/types"
+require "tremula/wire/codec"
 require "../storage/envelope"
 
 module Tremula
@@ -6,8 +8,9 @@ module Tremula
     # What is attached to the objects at a pattern, as all nodes of a cluster know it
     # (`Cluster::Manifest#plugins`), whether they have it or not.
     #
-    # `component` and `settings` are SHA-256 hashes in hex, so it is certain what is meant. What is part of
-    # Tremula has no component, and what gets no settings has none.
+    # `component` and `settings` are SHA-256 hashes in hex, so it is certain what is meant, and the object store has
+    # both under these names (`Storage::PluginStore`). What is part of Tremula has no component, and what gets no
+    # settings has none.
     record Plugin,
       pattern : String,
       name : String,
@@ -23,6 +26,11 @@ module Tremula
       INTERFACES = {"object", "expiry", "change-gate", "access-gate"}
       FIELDS     = {"pattern", "name", "component", "settings", "interfaces", "mode", "instructions", "isolated"}
 
+      # Names exactly this version: two plugins with the same digest do the same.
+      def digest : String
+        Digest::SHA256.hexdigest(Wire::Codec.encode_value(to_value))
+      end
+
       # There can only be one with this pattern and name.
       def key : {String, String}
         {@pattern, @name}
@@ -34,6 +42,21 @@ module Tremula
 
       def authorizes? : Bool
         @interfaces.includes?("access-gate")
+      end
+
+      # Whether it calls something when a part of its objects expires.
+      def expires? : Bool
+        @interfaces.includes?("expiry")
+      end
+
+      # Whether it is the class of its objects. An object can only have one.
+      def behaves? : Bool
+        expires? || @interfaces.includes?("object")
+      end
+
+      # The hashes of what the object store has to have for it.
+      def blobs : Array(String)
+        [@component, @settings].compact
       end
 
       # Whether objects must not be used without it.

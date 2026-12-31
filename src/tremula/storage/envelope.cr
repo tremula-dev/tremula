@@ -20,7 +20,7 @@ module Tremula
     # `INITIAL` what a new cluster uses that needs nothing newer.
     #
     # 1. The first one.
-    # 2. Plugins: `Cluster::Manifest#plugins`, the operations `object.apply` and `object.guard` in the log, and a
+    # 2. Plugins: `Cluster::Manifest#plugins` and what comes after that there, `PluginStore`, the operations `object.apply` and `object.guard` in the log, and a
     #    fourth part of the state of a slot, with what `object.guard` said last.
     module Format
       CURRENT = 2

@@ -192,7 +192,7 @@ describe "Gates in a cluster" do
     end
   end
 
-  it "go on after failovers, also on nodes that come later" do
+  it "go on after failovers, also on nodes that come later and were started without them" do
     classes = Tremula::Objects::Classes.new
     # This one only judges changes, so whoever lacks it can still answer reads.
     classes.add("users.*=#{__DIR__}/../examples/objects/order/order.wasm", Tremula::Objects::Limits.new)
@@ -215,18 +215,81 @@ describe "Gates in a cluster" do
         code { client.set("locked.u#{i}.n", 1_i64) }.should eq "REFUSED"
       end
 
-      # A node without the gates has all of the data, but doesn't let anybody change it.
+      # A node that comes later gets them from the object store, whatever its options are.
       known = false
       late = cluster.add
       cluster.settle
       owned = (0...20).select { |i| cluster.primary("users.u#{i}") == late }
       owned.should_not be_empty
       owned.each do |i|
-        {client, cluster.client(late)}.each { |any| code { any.set("users.u#{i}.note", "y") }.should eq "NOGATE" }
-        client.get("users.u#{i}.customer", consistency: "primary").should_not be_nil
+        {client, cluster.client(late)}.each { |any| code { any.incr("users.u#{i}.total", 1_i64) }.should eq "REFUSED" }
+        code { client.set("users.u#{i}.note", "y") }.should be_nil
       end
-      cluster.client(late).set("free", 1_i64)
       cluster.check_copies
+
+      # If it can't have them, it doesn't get any data.
+      component = classes.plugins.find!(&.component).component.not_nil!
+      store = Tremula::Storage::PluginStore.new(Tremula::Storage::ObjectStorage.new(cluster.store))
+      store.delete([component])
+      later = cluster.add
+      eventually { cluster.manifest.nodes.size == cluster.alive.size }
+      cluster.node(later).ready?.should be_false
+      sleep 500.milliseconds
+      cluster.manifest.slots.none?(&.holds?(cluster.node(later).id)).should be_true
+      # It can still pass on what it is asked for.
+      code { cluster.client(later).incr("users.u1.total", 1_i64) }.should eq "REFUSED"
+      cluster.client(later).set("free", 1_i64)
+      # As soon as it has them, it takes its share.
+      store.put(File.read("#{__DIR__}/../examples/objects/order/order.wasm").to_slice).should eq component
+      eventually { cluster.node(later).ready? }
+      cluster.settle
+      cluster.node(later).ready?.should be_true
+      cluster.manifest.slots.any?(&.holds?(cluster.node(later).id)).should be_true
+      cluster.check_copies
+    ensure
+      cluster.close
+    end
+  end
+
+  it "stay as they are if a node is started again with other options" do
+    classes = Tremula::Objects::Classes.new
+    keeper(classes, "orders.*", "rules")
+    old, new = classes, Tremula::Objects::Classes.new
+    keeper(new, "orders.*", "accept")
+    keeper(new, "users.*", "name")
+    cluster = TestCluster.new { |settings| settings.classes = classes }
+    begin
+      attached = -> { cluster.manifest.plugins.map(&.name) }
+      # As long as there is only one, its options count.
+      single = cluster.add
+      cluster.settle
+      attached.call.should eq ["rules"]
+      classes = new
+      single.close
+      single = cluster.add(name: "n0")
+      cluster.settle
+      attached.call.should eq ["accept", "name"]
+      cluster.manifest.sole.should eq "n0"
+      # The same after a crash.
+      classes = old
+      single.abort
+      single = cluster.add(name: "n0")
+      cluster.settle
+      attached.call.should eq ["rules"]
+      cluster.manifest.former.should be_empty
+
+      # From then on, they don't.
+      classes = new
+      cluster.add
+      cluster.settle
+      attached.call.should eq ["rules"]
+      cluster.manifest.sole.should be_nil
+      single.close
+      cluster.alive.each(&.close)
+      cluster.add(name: "n0")
+      cluster.settle
+      attached.call.should eq ["rules"]
+      code { cluster.client(cluster.alive[0]).with_identity("ann").set("orders.a", {"owner" => "bob"}) }.should_not be_nil
     ensure
       cluster.close
     end

@@ -391,3 +391,49 @@ describe Tremula::Cluster::Planner do
     end
   end
 end
+
+describe "Planning with plugins" do
+  it "gives nothing to nodes that lack one, unless all do" do
+    plugin = Tremula::Objects::Plugin.new("orders.*", "gate", "c" * 64, interfaces: ["change-gate"])
+    builtin = Tremula::Objects::Plugin.new("orders.*", "methods-only", interfaces: ["change-gate"])
+    draft = Tremula::Cluster::Manifest.new(Array.new(8) { Tremula::Cluster::Assignment.new }, 1, 1, 1000_i64, Hash(String, Int32).new, plugins: [builtin, plugin])
+    {"a", "b", "c"}.each { |id| draft.nodes[id] = Tremula::Cluster::NodeInfo.new(id, id, "h", 1) }
+    draft.ready["b"] = [plugin.digest]
+    draft.ready["c"] = [plugin.copy_with(report: true).digest]
+    copy = Tremula::Cluster::Manifest.decode(draft.encode)
+    copy.encode.should eq draft.encode
+    Tremula::Cluster::Planner.place(copy)
+    copy.slots.map(&.primary).uniq!.should eq ["b"]
+    # They get their share once they have it.
+    copy.ready["a"] = [plugin.digest]
+    Tremula::Cluster::Planner.handoffs(copy, "b", 8).should be_empty
+    learning = copy.copy
+    16.times { Tremula::Cluster::Planner.adjust(learning, "b", Set(Tremula::Cluster::Planner::Copy).new, Set(Tremula::Cluster::Planner::Copy).new) }
+    learning.slots.flat_map(&.learners).uniq!.should eq ["a"]
+
+    draft.ready.clear
+    Tremula::Cluster::Planner.place(draft)
+    draft.slots.map(&.primary).uniq!.size.should eq 3
+    draft.plugins = [builtin]
+    draft.ready?("a").should be_true
+  end
+
+  it "keeps the version of a plugin that was there before" do
+    versions = (1..4).map { |i| Tremula::Objects::Plugin.new("orders.*", "gate", i.to_s * 64, interfaces: ["change-gate"]) }
+    other = Tremula::Objects::Plugin.new("users.*", "gate", "a" * 64, "b" * 64)
+    manifest = Tremula::Cluster::Manifest.new([Tremula::Cluster::Assignment.new], 1, 1, 1000_i64, Hash(String, Int32).new, plugins: [versions[0]])
+    manifest.switch([versions[1], other])
+    manifest.former.should eq [versions[0]]
+    manifest.switch([versions[2], other])
+    manifest.former.should eq [versions[1]]
+    manifest.switch([other, versions[2]])
+    manifest.former.should eq [versions[1]]
+    manifest.pending = Tremula::Cluster::PluginSwitch.new("x", "n", [versions[3]], {"n" => "no"})
+    manifest.cleanup = Tremula::Cluster::PluginCleanup.new("n", ["c" * 64])
+    manifest.blobs.should eq Set{"2" * 64, "3" * 64, "4" * 64, "a" * 64, "b" * 64}
+    copy = Tremula::Cluster::Manifest.decode(manifest.encode)
+    {copy.pending, copy.cleanup, copy.former}.should eq({manifest.pending, manifest.cleanup, manifest.former})
+    manifest.switch([other])
+    manifest.former.should be_empty
+  end
+end

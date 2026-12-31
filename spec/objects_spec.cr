@@ -289,6 +289,7 @@ describe "Objects" do
       without.slot.shard.nearest_version(without.engine.parse_path("sales.shoes.holds.a"))[1].should be_true
       without.slot.overdue_objects.should eq 1
       without.refusal("sales.shoes.reserve").should start_with "OVERDUE"
+      without.refusal("sales.boots.open", stock: 1_i64).should start_with "NOGATE"
       without.try("set", "sales.shoes.stock", 1_i64).as(Tremula::ClientError).code.should eq "OVERDUE"
       without.try("merge", "sales", map(shoes: map(stock: 1_i64))).as(Tremula::ClientError).code.should eq "OVERDUE"
       # Everything else goes on.
@@ -306,6 +307,33 @@ describe "Objects" do
       without.sweep
       without.slot.overdue_objects.should eq 0
       without.check_copies
+    end
+
+    it "happens as for plain data once the class is detached, also if it had failed before" do
+      copy = Copy.new.lead
+      copy.call("sales.shoes.open", stock: 9_i64)
+      copy.call("sales.shoes.reserve", hold: "a", ttl_ms: 1_000_i64)
+      copy.call("sales.shoes.reserve", hold: "b", ttl_ms: 3_000_i64)
+      copy.call("sales.shoes.reserve", hold: "c", ttl_ms: 60_000_i64)
+      stuck = Copy.new(Objects::Classes::NONE).lead(2_i64, copy).after(2.seconds)
+      stuck.sweep
+      stuck.slot.overdue_objects.should eq 1
+
+      stuck.attach(Objects::Classes::NONE).sweep.should be_true
+      stuck.slot.overdue_objects.should eq 0
+      stuck.get("sales.shoes.holds").as(Fields).keys.sort!.should eq ["b", "c"]
+      # Nobody returns what was reserved.
+      stuck.get("sales.shoes.stock").should eq 6
+      stuck.after(2.seconds).write("incr", "sales.shoes.stock", 1_i64).should eq 7
+      stuck.sweep
+      stuck.get("sales.shoes.holds").as(Fields).keys.should eq ["c"]
+      stuck.check_copies
+
+      # It can be attached again.
+      again = Copy.new.lead(3_i64, stuck).attach(CLASSES)
+      again.after(2.minutes).sweep
+      again.get("sales.shoes.stock").should eq 8
+      again.check_copies
     end
 
     it "is tried again if the class fails" do

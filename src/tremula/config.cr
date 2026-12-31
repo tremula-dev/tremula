@@ -62,12 +62,12 @@ module Tremula
     # What nodes authenticate with among each other, instead of a secret in the object store.
     property peer_secret_file : String? = nil
 
-    # What objects can do, each as `PATTERN=FILE` with a component. Has to be the same for all nodes.
+    # What a new cluster attaches to objects, each as `PATTERN=FILE` with a component. After that, the cluster knows
+    # itself what is attached, and only commands change it. Only as long as it never had another node than this one,
+    # these are always used.
     property object_classes : Array(String) = Array(String).new
     # Patterns of objects that only methods can change.
     property methods_only : Array(String) = Array(String).new
-    # Gates that slots no longer ask for although this node doesn't have them, each as `PATTERN=NAME`.
-    property dropped_gates : Array(String) = Array(String).new
     # How much each call may do.
     property object_instructions : Int64 = 10_000_000_i64
     # Whether each call gets a memory of its own, which makes sure that classes don't keep anything there.
@@ -121,12 +121,13 @@ module Tremula
       raise ArgumentError.new("journal needs a store") if journal && !store
       raise ArgumentError.new("journal-sync needs a journal") if journal_sync && !(store && journal_enabled)
 
-      {object_classes => "object-class", methods_only => "methods-only", dropped_gates => "drop-gate"}.each do |list, name|
+      {object_classes => "object-class", methods_only => "methods-only"}.each do |list, name|
         raise ArgumentError.new("#{name} needs a store") unless list.empty? || store
       end
 
       settings = Cluster::Settings.new
       settings.classes = load_classes
+      settings.plugin_instances = workers
       settings.journal = journal || default_journal if journal_enabled
       settings.recovery_wait = recovery_wait_s.seconds
       settings.store_timeout = store_timeout_ms.milliseconds
@@ -153,7 +154,6 @@ module Tremula
       # Gates are asked in this order, the fastest first.
       methods_only.each { |pattern| classes.only_methods(Objects::Pattern.new(pattern)) }
       object_classes.each { |spec| classes.add(spec, limits, workers) }
-      dropped_gates.each { |spec| classes.drop(spec) }
       classes
     end
 

@@ -613,7 +613,7 @@ describe "Gates" do
     it "know what they need to know" do
       copy = SlotCopy.new(keeper("echo", report: true)).lead
       copy.write("set", "orders.1.x", 1_i64)
-      copy = SlotCopy.new(keeper("echo")).lead(from: copy)
+      copy = SlotCopy.new(Objects::Classes::NONE).lead(from: copy).attach(keeper("echo"))
       copy.try("batch", nil, value_of([["incr", "orders.1.x"], ["set", "orders.1.y.z", 1]]), as: "ann").as(Tremula::ClientError).message
         .should eq "REFUSED echo: 1 batch [x,y.z] by ann: x was 1, is 2, now true, id 32 (gate echo of orders.1)"
       copy.try("del", "orders").as(Tremula::ClientError).message.not_nil!.should start_with "REFUSED echo: 1 del [] by nobody: x was 1, is nothing"
@@ -694,7 +694,7 @@ describe "Gates" do
         # In report mode, it is let through, so that reading can fail.
         lax = SlotCopy.new(keeper(mode, report: true)).lead
         lax.write("set", "orders.1.trigger", 1_i64)
-        copy = SlotCopy.new(keeper(mode)).lead(from: lax)
+        copy = SlotCopy.new(Objects::Classes::NONE).lead(from: lax).attach(keeper(mode))
         copy.read("get", "orders.1.trigger", as: "ann").as(Tremula::ClientError).code.should eq "GATEFAILED"
         copy.check_copies
       end
@@ -807,32 +807,32 @@ describe "Gates" do
       SlotCopy.new(classes(gate)).lead(3, from: bare).refused("set", "orders.1.x", 3_i64).should be_nil
     end
 
-    it "can be dropped, or only report" do
+    it "can be detached, or only report" do
       copy = SlotCopy.new(classes(Watcher.new("orders.*"))).lead
       copy.write("set", "orders.1.x", 1_i64)
-      dropping = Objects::Classes.new
-      dropping.drop("orders.*=watcher")
-      later = SlotCopy.new(dropping).lead(2, from: copy)
+      later = SlotCopy.new(Objects::Classes::NONE).lead(2, from: copy).attach(Objects::Classes::NONE)
       later.write("set", "orders.1.x", 2_i64)
       SlotCopy.new(Objects::Classes::NONE).lead(3, from: later).write("set", "orders.1.x", 3_i64)
 
-      reporting = SlotCopy.new(classes(gate = Watcher.new("orders.*", report: true))).lead(2, from: copy)
+      reporting = SlotCopy.new(Objects::Classes::NONE).lead(2, from: copy).attach(classes(gate = Watcher.new("orders.*", report: true)))
       gate.strict = true
       reporting.write("set", "orders.1.x", 2_i64)
       {gate.asked.get, gate.refused.get, gate.failed.get}.should eq({1, 1, 0})
       SlotCopy.new(Objects::Classes::NONE).lead(3, from: reporting).write("set", "orders.1.x", 3_i64)
     end
 
-    it "are the same for the cluster, whoever has them" do
+    it "are asked in the order of the cluster, and only in the version that it has" do
       first = classes(Watcher.new("orders.*"), Watcher.new("orders.*", "second"))
-      known = first.update(Array(Objects::Plugin).new)
+      known = first.plugins
       known.map(&.key).should eq [{"orders.*", "watcher"}, {"orders.*", "second"}]
-      # Others with the same change nothing, in any order, and what differs takes the place of what was there.
-      classes(Watcher.new("orders.*", "second"), Watcher.new("orders.*")).update(known).should eq known
-      Objects::Classes::NONE.update(known).should eq known
-      changed = classes(Watcher.new("orders.*", "second", report: true)).update(known)
-      changed.map(&.report).should eq [false, true]
-      changed.map { |plugin| Objects::Plugin.from_value(plugin.to_value) }.should eq changed
+      known.map { |plugin| Objects::Plugin.from_value(plugin.to_value) }.should eq known
+      known.map(&.digest).uniq!.size.should eq 2
+      other = classes(Watcher.new("orders.*", "second"), Watcher.new("orders.*"), Watcher.new("orders.*", "third"))
+      other.arrange(known).gates.map(&.name).should eq ["watcher", "second"]
+      changed = classes(Watcher.new("orders.*"), Watcher.new("orders.*", "second", report: true))
+      changed.plugins[1].digest.should_not eq known[1].digest
+      changed.arrange(known).gates.map { |gate| {gate.name, gate.class} }.should eq [{"second", Objects::MissingGate}, {"watcher", Watcher}]
+      changed.arrange(known).missing.should eq [known[1]]
       # Nothing about them is written to the log.
       SlotCopy.new(first).lead.tap { |copy| 3.times { copy.sweep } }.last_seq.should eq 0
     end
@@ -991,7 +991,6 @@ describe "Gates" do
       config.methods_only << "locked.*"
       config.object_classes << "orders.*=#{order},mode=report,name=rules" << "users.*=#{order}"
       config.object_classes << "probe.*=#{__DIR__}/objects/probe.wasm" << "orders.*=#{__DIR__}/objects/gatekeeper.wasm,settings=#{__DIR__}/objects/mode.txt"
-      config.dropped_gates << "old.*=gate"
       gates = config.cluster_settings.classes.gates
       gates.map { |gate| {gate.pattern.text, gate.name, gate.report?} }.should eq [
         {"locked.*", "methods-only", false}, {"orders.*", "rules", true}, {"users.*", "order", false}, {"orders.*", "gatekeeper", false},
@@ -1022,7 +1021,6 @@ describe "Gates" do
       classes.add("a.*=#{gate},#{settings}", LIMITS)
       expect_raises(ArgumentError, "two plugins called gatekeeper") { classes.add("a.*=#{gate},#{settings}", LIMITS) }
       classes.add("a.*=#{gate},#{settings},name=again", LIMITS)
-      expect_raises(ArgumentError, "can't be dropped") { classes.drop("a.*=again") }
       config = Tremula::Config.new
       config.methods_only << "a.*"
       expect_raises(ArgumentError, "methods-only needs a store") { config.cluster_settings }

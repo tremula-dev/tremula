@@ -31,6 +31,11 @@ module Tremula
       getter digest : String
       @component_hash : String
       @settings_hash : String?
+      # What it was made of.
+      getter source : Bytes
+      getter settings : Bytes?
+      # Whether it isn't used any more.
+      @retired = false
       # What it can do.
       getter? methods : Bool
       getter? expires : Bool
@@ -42,7 +47,8 @@ module Tremula
       @mutex = Sync::Mutex.new
 
       # Raises if this isn't a class.
-      def initialize(@pattern : Pattern, component : Bytes, @limits : Limits = Limits.new, name : String? = nil, @settings : Bytes? = nil, ready : Int32 = 1)
+      def initialize(@pattern : Pattern, @source : Bytes, @limits : Limits = Limits.new, name : String? = nil, @settings : Bytes? = nil, ready : Int32 = 1)
+        component = @source
         @component_hash = Digest::SHA256.hexdigest(component)
         @settings_hash = @settings.try { |bytes| Digest::SHA256.hexdigest(bytes) }
         @digest = Digest::SHA256.hexdigest(&.update(component).update(@settings || Bytes.empty))[0, 12]
@@ -114,61 +120,107 @@ module Tremula
       end
 
       private def give_back(instance : Instance) : Nil
-        kept = !@limits.isolated && @mutex.synchronize { @idle.size < MAX_IDLE && @idle.push(instance) }
+        kept = !@limits.isolated && @mutex.synchronize { !@retired && @idle.size < MAX_IDLE && @idle.push(instance) }
         instance.close unless kept
+      end
+
+      # Gives back the memory of instances that are ready. Calls that are still going on aren't disturbed.
+      def retire : Nil
+        idle = @mutex.synchronize do
+          @retired = true
+          @idle.dup.tap { @idle.clear }
+        end
+        idle.each(&.close)
       end
     end
 
-    # The classes and gates that a node has. All nodes of a cluster should have the same.
+    # What is attached to objects: what a node uses, or what the options of the server say.
     class Classes
       NONE = new
 
       getter all = Array(ObjectClass).new
       # In the order in which they are asked.
       getter gates = Array(Gate).new
-      # What the cluster should no longer ask for, by pattern and name.
-      getter dropped = Set({String, String}).new
-      # Those that have something to do when parts of their objects expire.
-      getter expiring = Array(ObjectClass).new
+      # The objects of classes that have something to do when parts of them expire.
+      getter expiring = Array(Pattern).new
+      # What should be there, but isn't on this node. Those that have to be asked have a `MissingGate`.
+      getter missing = Array(Plugin).new
+
+      # Puts together `plugins` from what has been loaded, in the order that they have. If a node lacks one, it can't be
+      # asked, so everything that is up to it is refused.
+      def self.arrange(plugins : Array(Plugin), loaded : Hash(String, Loaded)) : Classes
+        result = new
+        plugins.each do |plugin|
+          pattern = Pattern.new(plugin.pattern)
+          result.expiring << pattern if plugin.expires?
+          if known = loaded[plugin.digest]?
+            known.gate.try { |gate| result.gates << gate }
+            known.object_class.try { |object_class| result.all << object_class }
+          elsif plugin.component.nil?
+            # Every node can do what is part of Tremula.
+            result.gates << MethodsGate.new(pattern)
+          else
+            result.missing << plugin
+          end
+        end
+        # What is missing comes first, because nothing else matters then.
+        result.missing.reverse_each { |plugin| result.gates.unshift(MissingGate.new(plugin)) if plugin.required? }
+        result
+      end
+
+      # The same with what these have.
+      def arrange(plugins : Array(Plugin)) : Classes
+        Classes.arrange(plugins, loaded)
+      end
+
+      # All that there is, by the digests of the plugins.
+      def loaded : Hash(String, Loaded)
+        result = Hash(String, Loaded).new
+        @gates.each { |gate| result[gate.plugin.digest] = Loaded.new(gate.as?(PluginGate).try(&.object_class), gate) unless gate.is_a?(MissingGate) }
+        @all.each { |object_class| result[object_class.plugin.digest] = Loaded.new(object_class, nil) unless object_class.gate? }
+        result
+      end
+
+      # Raises if these can't be attached together.
+      def self.check(plugins : Array(Plugin)) : Nil
+        plugins.each_with_index do |plugin, i|
+          raise ArgumentError.new("#{plugin.name} is no gate, so it can't have mode=report") if plugin.report && !plugin.checks? && !plugin.authorizes?
+          pattern = Pattern.new(plugin.pattern)
+          plugins.each(within: i + 1..) do |other|
+            if plugin.behaves? && other.behaves? && pattern.overlaps?(Pattern.new(other.pattern))
+              raise ArgumentError.new("Objects can't be of two classes: #{plugin.pattern} and #{other.pattern}")
+            end
+            raise ArgumentError.new("There are two plugins called #{plugin.name} for #{plugin.pattern}") if plugin.key == other.key
+          end
+        end
+      end
 
       # With `report`, it refuses nothing as a gate, but only counts and logs that.
       def add(object_class : ObjectClass, report : Bool = false) : Nil
-        if object_class.behaves? && (other = @all.find { |known| known.behaves? && known.pattern.overlaps?(object_class.pattern) })
-          raise ArgumentError.new("Objects can't be of two classes: #{other.pattern.text} and #{object_class.pattern.text}")
-        end
-        raise ArgumentError.new("#{object_class.name} is no gate, so it can't have mode=report") if report && !object_class.gate?
-        check_name(object_class.pattern, object_class.name)
+        Classes.check(plugins << object_class.plugin(report))
         @gates << PluginGate.new(object_class, report) if object_class.gate?
         @all << object_class
-        @expiring << object_class if object_class.expires?
+        @expiring << object_class.pattern if object_class.expires?
       end
 
       # Lets only methods change the objects.
       def only_methods(pattern : Pattern) : Nil
-        check_name(pattern, MethodsGate::NAME)
-        @gates << MethodsGate.new(pattern)
+        gate = MethodsGate.new(pattern)
+        Classes.check(plugins << gate.plugin)
+        @gates << gate
       end
 
-      private def check_name(pattern : Pattern, name : String) : Nil
-        raise ArgumentError.new("There are two plugins called #{name} for #{pattern.text}") if plugins.any?(&.key.==({pattern.text, name}))
-      end
-
-      # What this node has, as the others know it.
+      # What there is, as the cluster knows it.
       def plugins : Array(Plugin)
         @gates.map(&.plugin) + @all.reject(&.gate?).map(&.plugin)
       end
 
-      # What the cluster knows once this node has joined: what it has takes the place of what had the same name.
-      def update(known : Array(Plugin)) : Array(Plugin)
-        result = known.reject { |plugin| @dropped.includes?(plugin.key) }
-        plugins.each do |plugin|
-          if index = result.index { |other| other.key == plugin.key }
-            result[index] = plugin
-          else
-            result << plugin
-          end
+      # Yields all components and settings.
+      def each_blob(& : Bytes ->) : Nil
+        @all.each do |object_class|
+          yield object_class.source
+          object_class.settings.try { |settings| yield settings }
         end
-        result
       end
 
       # Adds a class from `PATTERN=FILE`, which can be followed by `,settings=FILE`, `,mode=report`, and
@@ -185,14 +237,6 @@ module Tremula
         add(ObjectClass.new(Pattern.new(pattern), Classes.read(file), limits, name, settings, ready), report)
       rescue ex : Awsm::Error::Base | Failure
         raise ArgumentError.new("Can't use #{name} for #{pattern}: #{ex.message}")
-      end
-
-      # Lets the cluster forget about a plugin, from `PATTERN=NAME`.
-      def drop(spec : String) : Nil
-        pattern, _, name = spec.partition('=')
-        raise ArgumentError.new("Invalid gate #{spec.inspect} (expected PATTERN=NAME)") if pattern.empty? || name.empty?
-        raise ArgumentError.new("#{spec} can't be dropped while it is configured") if plugins.any?(&.key.==({pattern, name}))
-        @dropped << {pattern, name}
       end
 
       # :nodoc:
@@ -222,6 +266,21 @@ module Tremula
 
       def empty? : Bool
         @all.empty? && @gates.empty?
+      end
+    end
+
+    # A plugin that is ready to use. What has only methods has no gate, and what is part of Tremula has no class.
+    record Loaded, object_class : ObjectClass?, gate : Gate? do
+      # From a component. Raises `ArgumentError` if that is no good, or isn't what `plugin` says.
+      def self.new(plugin : Plugin, component : Bytes, settings : Bytes?, ready : Int32 = 1) : Loaded
+        limits = Limits.new(instructions: plugin.instructions.to_u64, isolated: plugin.isolated)
+        object_class = ObjectClass.new(Pattern.new(plugin.pattern), component, limits, plugin.name, settings, ready)
+        # Another version of Tremula may find something else in it.
+        found = object_class.plugin(plugin.report)
+        raise ArgumentError.new("it is a component for #{found.interfaces.join(", ")}, not for #{plugin.interfaces.join(", ")}") unless found == plugin
+        new(object_class, object_class.gate? ? PluginGate.new(object_class, plugin.report) : nil)
+      rescue ex : Awsm::Error::Base | Failure
+        raise ArgumentError.new(ex.message)
       end
     end
   end

@@ -286,9 +286,9 @@ describe "The gate for orders" do
     copy.write("set", "orders.1.note", "long")
     # It has to be possible to read all of it, because that may become necessary.
     problem(copy, "batch", nil, more.call(498, 1)).should eq "lines: an order can't have more than 500 lines"
-    copy.slot.classes = classes
+    copy.attach(classes)
     copy.refused("set", "orders.1.note", "longer").should eq "GATEFAILED"
-    copy.slot.classes = rules
+    copy.attach(rules)
     problem(copy, "set", "orders.1.note", "longer").should be_nil
   end
 
