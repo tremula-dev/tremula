@@ -10,11 +10,13 @@ RUN crystal build src/cli.cr -o /usr/local/bin/tremula -Dexecution_context --rel
 
 # The same release as the image above is based on, whose libraries the program needs.
 FROM ubuntu:26.04
-# The base image is only built again from time to time, so it may lack fixes that are out already.
+# The base image is only built again from time to time, so it may lack fixes that are out already. Pebble comes with it and
+# belongs to no package, so nothing would update that. It starts services, which nobody needs here.
 RUN apt-get update \
   && apt-get upgrade -y \
   && apt-get install -y --no-install-recommends ca-certificates libgc1 libpcre2-8-0 libssl3t64 libyaml-0-2 libxml2-16 zlib1g \
-  && rm -rf /var/lib/apt/lists/*
+  && rm -rf /var/lib/apt/lists/* \
+  && rm -f /usr/bin/pebble
 COPY --from=build /usr/local/bin/tremula /usr/local/bin/tremula
 # Fails if a library is missing.
 RUN ["tremula", "--version"]
