@@ -431,8 +431,12 @@ describe "Planning with plugins" do
     manifest.pending = Tremula::Cluster::PluginSwitch.new("x", "n", [versions[3]], {"n" => "no"})
     manifest.cleanup = Tremula::Cluster::PluginCleanup.new("n", ["c" * 64])
     manifest.blobs.should eq Set{"2" * 64, "3" * 64, "4" * 64, "a" * 64, "b" * 64}
+    {"2", "c"}.each { |hash| manifest.uploads[hash * 64] = "#{hash * 64}-1" }
     copy = Tremula::Cluster::Manifest.decode(manifest.encode)
-    {copy.pending, copy.cleanup, copy.former}.should eq({manifest.pending, manifest.cleanup, manifest.former})
+    {copy.pending, copy.cleanup, copy.former, copy.uploads}.should eq({manifest.pending, manifest.cleanup, manifest.former, manifest.uploads})
+    # Only as long as there is a plugin that needs it.
+    manifest.note_changes(copy)
+    manifest.uploads.keys.should eq ["2" * 64]
     manifest.switch([other])
     manifest.former.should be_empty
   end

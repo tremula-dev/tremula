@@ -41,21 +41,23 @@ module Tremula
           next if plugin.component.nil? || @loaded.has_key?(plugin.digest)
           _, again_at = @unusable[plugin.digest]? || {"", 0_i64}
           next if Cluster.clock < again_at
-          load_plugin(plugin)
+          load_plugin(plugin, manifest)
           found = true
         rescue ex : ArgumentError | Storage::DamagedError | Storage::PluginStore::MissingError
           Log.error { "Can't load #{plugin.name} of #{plugin.pattern}: #{ex.message}" } unless @unusable.has_key?(plugin.digest)
           @unusable[plugin.digest] = {ex.message || "it can't be loaded", Cluster.clock + (ex.is_a?(ArgumentError) ? RELOAD_AFTER_MS : LOOK_AFTER_MS)}
         end
+      ensure
+        # Even if there are more that couldn't be read.
         @adopting.synchronize { arrange_plugins } if found
       end
 
-      private def load_plugin(plugin : Objects::Plugin) : Objects::Loaded
+      private def load_plugin(plugin : Objects::Plugin, manifest : Manifest) : Objects::Loaded
         digest = plugin.digest
         @loading.synchronize do
           @loaded[digest]? || begin
-            component = @plugin_store.get(plugin.component.not_nil!)
-            settings = plugin.settings.try { |hash| @plugin_store.get(hash) }
+            component = referred_blob(plugin.component.not_nil!, manifest)
+            settings = plugin.settings.try { |hash| referred_blob(hash, manifest) }
             loaded = compile { Objects::Loaded.new(plugin, component, settings, @settings.plugin_instances) }
             all = @loaded.dup
             all[digest] = loaded
@@ -64,6 +66,10 @@ module Tremula
             loaded
           end
         end
+      end
+
+      private def referred_blob(hash : String, manifest : Manifest) : Bytes
+        @plugin_store.get(manifest.uploads[hash]? || raise Storage::PluginStore::MissingError.new("The cluster doesn't know where #{hash} is"))
       end
 
       # Runs the block where it holds up nobody else.
@@ -133,9 +139,19 @@ module Tremula
 
       # Uploads what the options say, if they matter.
       private def offer_plugins : Nil
-        return unless @control.manifest.sole.in?("", @name)
-        @settings.classes.each_blob { |bytes| @plugin_store.put(bytes) }
+        offer_plugins(@control.manifest) if @control.manifest.sole.in?("", @name)
       end
+
+      private def offer_plugins(manifest : Manifest) : Nil
+        leaving = manifest.cleanup.try(&.blobs)
+        @settings.classes.each_blob do |bytes|
+          hash = Storage::PluginStore.digest(bytes)
+          @offered[hash] = @plugin_store.put(bytes, manifest.uploads[hash]?, leaving)
+        end
+      end
+
+      # Where the components and settings of the options are, by their hashes.
+      @offered = Hash(String, String).new
 
       # What is part of joining.
       private def prepare_plugins(draft : Manifest) : Nil
@@ -144,8 +160,11 @@ module Tremula
         draft.sole = draft.sole.in?("", @name) && names == Set{@name} ? @name : nil
         options = @settings.classes.plugins
         if draft.sole && !options.empty? && draft.pending.nil? && draft.plugins != options
-          # What they need was uploaded only if this was so before, too.
+          # What they need was uploaded only if this was so before, too, and may be about to be deleted by now.
+          leaving = draft.cleanup.try(&.blobs) || Array(String).new
+          offer_plugins(draft) if options.any?(&.blobs.any? { |hash| (name = @offered[hash]?).nil? || leaving.includes?(name) })
           draft.switch(options)
+          options.each(&.blobs.each { |hash| draft.uploads[hash] ||= @offered[hash] })
         end
         draft.ready[@id] = ready_plugins(draft)
       end

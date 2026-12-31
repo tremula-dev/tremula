@@ -721,7 +721,7 @@ module Tremula
       record Inspection, checked : Int64, refused : Int64, failed : Int64, problems : Array(Value), last : String?, term : Int64, version : UInt64
 
       # Asks all gates about up to `max` objects below `path`, after the one that is called `after`. Up to `examples` problems are
-      # described. The lock is only held for one object at a time.
+      # described. The lock is only held for one object at a time. This ends sooner after `CHECK_WORK` or `CHECK_TIME`.
       #
       # `gates` don't have to be attached yet. With `since`, only what has changed after that version is checked, if this
       # is still the same `term`.
@@ -745,31 +745,49 @@ module Tremula
         names = names.skip(names.bsearch_index { |name| name > after } || names.size) if after
         checked = refused = failed = 0_i64
         problems = Array(Value).new
-        names.first(max).each do |name|
+        work, done, started = 0_i64, 0, Time.instant
+        names.each do |name|
+          break if done >= max || work >= CHECK_WORK || started.elapsed >= CHECK_TIME
+          done += 1
           object, group = found[name]
           synchronize do
             next unless @shard.version_within(object, now)
             checked += 1
+            # Together, they can't do more than for a write.
+            effort = Effort.new
             group.each do |gate|
-              problem = inspect_object(gate, object, now) || next
+              problem = inspect_object(gate, object, now, effort) || next
               problem.code == "REFUSED" ? (refused += 1) : (failed += 1)
               problems << Hash(String, Value){"path" => name, "gate" => gate.name, "code" => problem.code, "problem" => problem.detail} if problems.size < examples
             end
+            work += MAX_WORK - effort.left
           end
         end
-        Inspection.new(checked, refused, failed, problems, names.size > max ? names[max - 1] : nil, term, version)
+        Inspection.new(checked, refused, failed, problems, names.size > done ? names[done - 1] : nil, term, version)
       end
 
-      private def inspect_object(gate : Objects::Gate, object : Shard::Path, now : Time) : ClientError?
+      # After that, the next part has to be asked for. Whoever waits for this one might take the node for dead otherwise.
+      CHECK_WORK = 100_000_000_i64
+      CHECK_TIME = 500.milliseconds
+
+      private def inspect_object(gate : Objects::Gate, object : Shard::Path, now : Time, effort : Effort) : ClientError?
         return ClientError.new("GATEFAILED", above_roots(object)) if above_roots?(object)
         problem : ClientError? = nil
         @shard.attempt do
-          invocation = Objects::Invocation.new(@shard, object, now, access: :compare)
-          refusal = gate.check(invocation, Objects::ChangeOf.new(gate.pattern.name_of(object), "inspect", [""]))
+          effort.spend(gate.overhead)
+          invocation = Objects::Invocation.new(@shard, object, now, access: :compare, allowance: effort.left)
+          refusal = begin
+            gate.check(invocation, Objects::ChangeOf.new(gate.pattern.name_of(object), "inspect", [""]))
+          ensure
+            effort.spend(invocation.work)
+          end
           problem = ClientError.new("REFUSED", "#{refusal.code}: #{refusal.message}") if refusal
           false
         rescue ex : Objects::Gate::MissingError
           problem = ClientError.new("NOGATE", ex.message || "")
+          false
+        rescue ex : LimitError
+          problem = ex
           false
         rescue ex : Objects::Failure | ClientError
           problem = ClientError.new("GATEFAILED", ex.message || "")

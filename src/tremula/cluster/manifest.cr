@@ -119,7 +119,7 @@ module Tremula
       end
     end
 
-    # Components and settings that a node is about to delete, by their hashes. Nobody may start to use them.
+    # Components and settings that a node is about to delete, by their names in the object store. Nobody may start to use them.
     record PluginCleanup, node : String, blobs : Array(String) do
       def to_value : Value
         [@node, @blobs.map(&.as(Value))] of Value
@@ -164,6 +164,8 @@ module Tremula
       property pending : PluginSwitch?
       # The digests of the plugins that each node has ready, as far as they are current or pending.
       getter ready : Hash(String, Array(String))
+      # The names in the object store of the components and settings that plugins refer to, by their hashes. See `Storage::PluginStore`.
+      getter uploads : Hash(String, String)
       property cleanup : PluginCleanup?
       # The name of the only node that there has been, whose options say what the plugins are. Empty if there was none
       # yet, and nil if they are up to commands: once there was another node, or somebody has used one.
@@ -189,6 +191,7 @@ module Tremula
         @ready = Hash(String, Array(String)).new,
         @cleanup : PluginCleanup? = nil,
         @sole : String? = "",
+        @uploads = Hash(String, String).new,
       )
       end
 
@@ -216,7 +219,7 @@ module Tremula
         plugins.all? { |plugin| plugin.component.nil? || (ready && ready.includes?(plugin.digest)) }
       end
 
-      # The components and settings that nobody may delete.
+      # The hashes of the components and settings that nobody may delete.
       def blobs : Set(String)
         (all_plugins + @former).flat_map(&.blobs).to_set
       end
@@ -236,7 +239,7 @@ module Tremula
       def copy : Manifest
         Manifest.new(
           @slots.map(&.dup), @replication_factor, @default_depth, @lease_ttl_ms, @rules.dup, @secret,
-          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format, @plugins.dup, @former.dup, @pending, @ready.dup, @cleanup, @sole
+          @nodes.dup, @indexes.dup, @epoch, @author, @failover_ms, @proposer, @format, @plugins.dup, @former.dup, @pending, @ready.dup, @cleanup, @sole, @uploads.dup
         )
       end
 
@@ -251,6 +254,8 @@ module Tremula
         used = all_plugins.map(&.digest)
         @ready.select! { |id, _| @nodes.has_key?(id) }
         @ready.transform_values!(&.select { |digest| used.includes?(digest) })
+        blobs = self.blobs
+        @uploads.select! { |hash, _| blobs.includes?(hash) }
       end
 
       def encode : Bytes
@@ -284,6 +289,9 @@ module Tremula
           map["ready"] = ready
           map["cleanup"] = @cleanup.try(&.to_value)
           map["sole"] = @sole
+          uploads = Hash(String, Value).new
+          @uploads.each { |hash, name| uploads[hash] = name }
+          map["uploads"] = uploads
         elsif !@plugins.empty? || @pending
           raise Storage::FormatError.new("Format #{@format} has no place for plugins")
         end
@@ -293,7 +301,7 @@ module Tremula
       # All that this version knows. Whatever else there may be would be lost with the next change.
       FIELDS = {
         "format", "epoch", "author", "proposer", "failover_ms", "replication_factor", "default_depth", "lease_ttl_ms", "secret", "rules", "indexes",
-        "nodes", "slots", "plugins", "former_plugins", "pending", "ready", "cleanup", "sole",
+        "nodes", "slots", "plugins", "former_plugins", "pending", "ready", "cleanup", "sole", "uploads",
       }
       NODE_FIELDS = NodeInfo.new("", "", "", 0).to_value.as(Hash(String, Value)).keys
 
@@ -345,6 +353,7 @@ module Tremula
           cleanup: map["cleanup"]?.try { |cleanup| PluginCleanup.from_value(cleanup) },
           # Format 1 doesn't say, because it has no plugins.
           sole: map.has_key?("sole") ? map["sole"].as(String?) : "",
+          uploads: map["uploads"]?.as?(Hash(String, Value)).try(&.transform_values(&.as(String))) || Hash(String, String).new,
         )
       end
 

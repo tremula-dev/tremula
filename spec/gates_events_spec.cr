@@ -95,8 +95,8 @@ describe "Events for somebody who isn't the application itself" do
     copy = SlotCopy.new(keeper("rules")).lead
     event = announced(copy, "set", "orders.1", value_of(SECRET))
     reason = -> { seen(copy, event, "ann"); "" }
-    ended = ->(copy : SlotCopy) do
-      seen(copy, event, "ann")
+    ended = ->(on : SlotCopy) do
+      seen(on, event, "ann")
       nil
   rescue ex : Ended
     ex.reason

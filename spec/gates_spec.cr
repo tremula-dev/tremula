@@ -474,10 +474,10 @@ describe "Gates" do
       copy = SlotCopy.new(keeper("rules")).lead
       copy.engine.index_create("state", "orders", "state")
       {"a" => "ann", "b" => "bob"}.each { |name, owner| copy.write("set", "orders.#{name}", value_of({"state" => "new", "owner" => owner, "secret" => 1})) }
-      query = ->(copy : SlotCopy, user : String?) do
+      query = ->(on : SlotCopy, user : String?) do
         request = Request.new("index.query", nil, "new", {"name" => "state".as(Tremula::Value)})
         request = request.by(SlotCopy.caller(nil, user)) unless user == "?"
-        copy.slot.read_part(Tremula::Commands::Dispatcher.new(copy.engine), request, copy.now)
+        on.slot.read_part(Tremula::Commands::Dispatcher.new(on.engine), request, on.now)
       end
       query.call(copy, "ann").should eq ["orders.a"]
       query.call(copy, nil).as(Array(Tremula::Value)).size.should eq 2
